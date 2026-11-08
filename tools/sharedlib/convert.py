@@ -1414,6 +1414,12 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                         continue
                     result['fde_count'] += 1
                     start, size = entry['initial_location'], entry['address_range']
+                    if role == 'executable' and size == 0:
+                        # No instruction can unwind through an empty range.
+                        # The frontend omits its CFI directives; the linker
+                        # regenerates .eh_frame_hdr from the retained FDEs.
+                        result['zero_length_fde_count'] = result.get('zero_length_fde_count', 0) + 1
+                        continue
                     sections = [s.name for s in elf.iter_sections()
                                 if s['sh_addr'] <= start < s['sh_addr'] + s['sh_size'] and s['sh_flags'] & 2]
                     names = sorted(address_names.get(start, set()))

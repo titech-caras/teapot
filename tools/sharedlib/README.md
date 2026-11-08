@@ -119,7 +119,7 @@ other warning rejects the conversion.
   `NOW`, `SYMBOLIC` under the unique-definition contract, and selected
   process-lifetime `NODELETE` are accepted; runtime unload remains unsupported.
 - CFI is regenerated, not discarded as raw stale `.eh_frame` bytes. Original
-  non-PLT FDE starts must have recovered `.cfi_startproc`; emitted objects must
+  nonempty, non-PLT FDE starts must have recovered `.cfi_startproc`; emitted objects must
   contain the corresponding FDEs. The fixture checks actual cross-library
   stack unwinding. The executable may use C++ exceptions and `__cxa_atexit`
   without an opt-in. Its `.gcc_except_table` is recovered symbolically by
@@ -128,6 +128,10 @@ other warning rejects the conversion.
   `.cfi_personality` regenerate the FDE associations. This is the existing
   whole-program Teapot mechanism. The transient copy gets no CFI or LSDA
   entries; speculative external calls roll back before entering the unwinder.
+  Executable zero-length FDEs cover no instruction and produce no CFI directives;
+  admission records their `zero_length_fde_count` when nonzero. The linker
+  regenerates `.eh_frame_hdr`. Other invalid ranges and selected-library
+  zero-length FDEs remain refused.
   The Dockerfile's DDisasm pin supplies exception-aware liveness: landing-pad
   successors retain their nonvolatile inputs, and calls retain registers the
   active CFI needs when unwinding to a caller, including an external caller.

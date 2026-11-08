@@ -22,12 +22,12 @@ To accept another version, inspect these parts and update the pins below:
 import importlib.metadata
 import re
 
-INSPECTED_REWRITING_REVISION = "6ca9a937f5807094faaa833953ef524f821227fb"
+INSPECTED_REWRITING_REVISION = "f88ce32e724be4bb5cdc5126b8be96ebc9882bc7"
 
 INSPECTED_VERSIONS = {
     "gtirb": "2.3.2",
     "gtirb-layout": "1.0.0",
-    "gtirb-rewriting": "0.4.2.dev18",
+    "gtirb-rewriting": "0.4.2.dev19",
 }
 
 _verified = set()
