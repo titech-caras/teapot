@@ -652,7 +652,7 @@ def main():
     layout = component_layout(components, args.target_identification)
     (args.out / "layout.ld").write_text(layout)
     total_guards = sum(component['guard_count'] for component in components)
-    required_linker_flags = converter.unique_export_link_flags(executable)
+    required_linker_flags = converter.executable_export_link_flags(executable)
     for index, component in enumerate(components):
         shutil.copyfile(Path(component["cache_path"]) / "component.o",
                         args.out / ("component-{:03d}.o".format(index)))

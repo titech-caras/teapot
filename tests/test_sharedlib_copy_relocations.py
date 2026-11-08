@@ -37,8 +37,24 @@ class ExternalCopyRelocationTests(unittest.TestCase):
                 ordinary = dict(executable['symbols'][0], name='ordinary', version=None)
                 executable['symbols'].append(ordinary)
                 external['symbols'].append(dict(ordinary, address=0x7000))
+                converter.validate_closure(executable, [selected], [external])
+                self.assertEqual(executable['external_interposition_exports'], ['ordinary'])
+                selected['symbols'].append(ordinary)
                 with self.assertRaisesRegex(converter.Unsupported, 'AMBIGUOUS_GLOBAL_BINDING'):
                     converter.validate_closure(executable, [selected], [external])
+
+    def test_unique_copy_provider_requires_the_same_external_object(self):
+        for binding in ('STB_GNU_UNIQUE', 'STB_LOOS'):
+            executable, selected, external = self.inputs('EM_X86_64')
+            external['symbols'][0]['binding'] = binding
+            converter.validate_closure(executable, [selected], [external])
+            for change in (dict(size=16), dict(version='OTHER'), dict(type='STT_FUNC')):
+                other = copy.deepcopy(external)
+                other['symbols'][0].update(change)
+                with self.assertRaisesRegex(converter.Unsupported, 'COPY provider'):
+                    converter.validate_closure(executable, [selected], [other])
+            with self.assertRaisesRegex(converter.Unsupported, 'COPY provider'):
+                converter.validate_closure(executable, [selected, dict(external, role='selected')], [])
 
     def test_copy_requires_external_forwarding_not_a_plain_bss_definition(self):
         for machine, isa in (('EM_X86_64', 'X64'), ('EM_AARCH64', 'ARM64'), ('EM_RISCV', 'RISCV64')):

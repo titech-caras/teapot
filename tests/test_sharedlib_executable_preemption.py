@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import gtirb
 from elftools.elf.elffile import ELFFile
@@ -15,7 +16,7 @@ from teapot.configs.runtime import is_generated_name
 
 
 class ExecutablePreemptionTests(unittest.TestCase):
-    def test_unique_identity_is_shared_only_with_external_unique_objects(self):
+    def test_executable_exports_may_overlap_only_external_definitions(self):
         symbol = dict(name='unique_data', section=1, binding='STB_LOOS',
                       type='STT_OBJECT', visibility='STV_DEFAULT', size=4)
         common = dict(machine='EM_X86_64', elf_flags=0, versions=[],
@@ -30,9 +31,27 @@ class ExecutablePreemptionTests(unittest.TestCase):
         for change in (dict(binding='STB_GLOBAL'), dict(type='STT_FUNC'),
                        dict(visibility='STV_PROTECTED')):
             other = dict(library, symbols=[dict(symbol, **change)])
-            with self.subTest(change=change), self.assertRaisesRegex(
-                    convert.Unsupported, 'AMBIGUOUS_GLOBAL_BINDING'):
+            with self.subTest(change=change):
                 convert.validate_closure(main, [], [other])
+                self.assertEqual(main['external_interposition_exports'], ['unique_data'])
+                self.assertEqual(convert.executable_export_link_flags(main),
+                                 ['--export-dynamic-symbol=unique_data'])
+        for binding in ('STB_GLOBAL', 'STB_WEAK', 'STB_LOOS'):
+            for kind in ('STT_FUNC', 'STT_OBJECT', 'STT_NOTYPE'):
+                main['symbols'] = [dict(symbol, binding=binding, type=kind)]
+                convert.validate_closure(main, [], [library])
+                expected = main['symbols'][0]
+                with patch.object(convert, 'dynamic_symbol_records', return_value=(
+                        [dict(expected, address=0x1234)], [], [])):
+                    convert.validate_linked_executable_exports(None, main)
+                for change in (dict(section='SHN_UNDEF'), dict(binding='STB_LOCAL'),
+                               dict(visibility='STV_HIDDEN'), dict(version='WRONG')):
+                    with patch.object(convert, 'dynamic_symbol_records', return_value=(
+                            [dict(expected, **change)], [], [])), self.assertRaisesRegex(
+                                convert.Unsupported, 'MISSING_EXECUTABLE_EXPORT'):
+                        convert.validate_linked_executable_exports(None, main)
+        convert.validate_closure(main, [], [dict(library, symbols=[])])
+        self.assertNotIn('external_interposition_exports', main)
 
     def test_main_preempts_got_plt_but_not_local_references(self):
         with tempfile.TemporaryDirectory() as directory:

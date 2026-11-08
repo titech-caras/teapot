@@ -83,14 +83,15 @@ def reject(code, path, detail):
     raise Unsupported('{}: {}: {}'.format(code, path, detail))
 
 
-def unique_export_link_flags(item):
-    """Keep the executable's existing GNU_UNIQUE dynamic definitions visible."""
+def executable_export_link_flags(item):
+    """Retain original exports needed by external DSOs and GNU_UNIQUE lookup."""
     if item['role'] != 'executable':
         return []
     return ['--export-dynamic-symbol=' + name for name in sorted({
         symbol['name'] for symbol in item['symbols']
         if symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS')
-        and symbol['type'] == 'STT_OBJECT' and symbol['section'] != 'SHN_UNDEF'})]
+        and symbol['type'] == 'STT_OBJECT' and symbol['section'] != 'SHN_UNDEF'}
+        | set(item.get('external_interposition_exports', ())))]
 
 
 @contextmanager
@@ -384,6 +385,25 @@ def validate_linked_copies(elf, executable):
                    for key in ('name', 'version', 'size'))]
         if len(matches) != 1 or copy['provider'] not in needed:
             reject('COPY_RELOCATION', executable['path'], 'final loader COPY lost: ' + symbol['name'])
+
+
+def validate_linked_executable_exports(elf, executable):
+    """Check that relinking retained the original external lookup identities."""
+    names = {flag.split('=', 1)[1] for flag in executable_export_link_flags(executable)}
+    if not names:
+        return
+    actual, _, _ = dynamic_symbol_records(elf)
+    for symbol in executable['symbols']:
+        if symbol['name'] not in names or symbol['section'] == 'SHN_UNDEF':
+            continue
+        keys = ('name', 'binding', 'type', 'visibility', 'version', 'version_default')
+        if symbol['type'] == 'STT_OBJECT':
+            keys += ('size',)
+        matches = [candidate for candidate in actual
+                   if isinstance(candidate['section'], int)
+                   and all(candidate.get(key) == symbol.get(key) for key in keys)]
+        if len(matches) != 1:
+            reject('MISSING_EXECUTABLE_EXPORT', executable['path'], symbol['name'])
 
 
 def selected_version_name(soname, name, version):
@@ -1499,7 +1519,7 @@ def validate_closure(executable, selected, external):
                    for candidate in item['symbols']
                    if candidate['name'] == symbol['name'] and candidate['section'] != 'SHN_UNDEF'
                    and candidate['visibility'] == 'STV_DEFAULT'
-                   and candidate['binding'] in ('STB_GLOBAL', 'STB_WEAK')
+                   and candidate['binding'] in ('STB_GLOBAL', 'STB_WEAK', 'STB_GNU_UNIQUE', 'STB_LOOS')
                    and (candidate.get('version') == symbol.get('version') if symbol.get('version')
                         else not candidate.get('version') or candidate.get('version_default'))]
         if (len(matches) != 1 or matches[0][0]['role'] != 'external'
@@ -1509,12 +1529,11 @@ def validate_closure(executable, selected, external):
                 or symbol.get('version_library') not in (None, matches[0][0]['soname'])):
             reject('COPY_RELOCATION', executable['path'], 'COPY provider is not an exact external object: ' + symbol['name'])
         copy['provider'] = matches[0][0]['soname']
-    # The executable is first in the loader scope. Admit only its strong,
-    # unversioned dynsym definition preempting one ordinary selected DSO.
-    # Executable GNU_UNIQUE objects may also share their loader-owned unique
-    # identity with external GNU_UNIQUE definitions. Selected duplicates keep
-    # the ordinary strong-definition contract below.
+    # The executable is first in the loader scope. Preserve its original
+    # exports when only external DSOs also define them. Selected duplicates
+    # keep the ordinary strong-definition contract below.
     definitions = {}
+    executable.pop('external_interposition_exports', None)
     for item in selected:
         item['executable_interpositions'] = []
     for item in [executable] + selected + external:
@@ -1538,11 +1557,8 @@ def validate_closure(executable, selected, external):
             ordinary = lambda s: (s['binding'] == 'STB_GLOBAL' and
                 s['visibility'] == 'STV_DEFAULT' and isinstance(s['section'], int) and
                 s['type'] in ('STT_FUNC', 'STT_OBJECT') and not s.get('version'))
-            if (len(main) == 1 and not dso and all(
-                    symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS')
-                    and symbol['type'] == 'STT_OBJECT' and symbol['visibility'] == 'STV_DEFAULT'
-                    for _, symbol in entries)):
-                pass  # original dynamic exports and external objects retain unique binding
+            if main and not dso:
+                executable.setdefault('external_interposition_exports', []).append(name)
             elif (len(entries) == 2 and len(main) == len(dso) == 1 and
                     ordinary(main[0][1]) and ordinary(dso[0][1]) and
                     main[0][1]['type'] == dso[0][1]['type'] and
@@ -2180,7 +2196,7 @@ def main():
         # bytes. Without this, the linker may turn load_gp's AUIPC/ADDI pair
         # into mv gp,gp, assuming the very GP value this code must initialize.
         link_policy = ['--no-relax'] if executable['machine'] == 'EM_RISCV' else []
-        link_policy += unique_export_link_flags(executable)
+        link_policy += executable_export_link_flags(executable)
         if args.riscv_profile == 'lp64-pure':
             link_policy += ['-z', 'separate-code']
         run(args.out, 'link', shlex.split(args.linker) + link_policy + [
@@ -2195,6 +2211,7 @@ def main():
             if elf['e_type'] != 'ET_EXEC' or elf['e_machine'] != executable['machine']:
                 raise RuntimeError('output is not the expected architecture/non-PIE ET_EXEC')
             validate_linked_copies(elf, executable)
+            validate_linked_executable_exports(elf, executable)
             if executable['machine'] == 'EM_RISCV':
                 validate_linked_riscv_startup(elf, output)
         if args.riscv_profile == 'lp64-pure':

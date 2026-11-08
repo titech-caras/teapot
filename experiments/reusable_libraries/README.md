@@ -141,9 +141,17 @@ alignment.
 
 If `components.json` contains `required_linker_flags`, pass every entry to the
 final linker (with `-Xlinker` before each entry when using a compiler driver).
-These preserve the executable's existing GNU_UNIQUE dynamic object exports;
+These preserve the executable's existing GNU_UNIQUE dynamic object exports and
+definitions also provided by external DSOs (executable interposition);
 the reconstructed objects retain their original binding and visibility.
 GNU_UNIQUE definitions remain unsupported in selected libraries.
+
+After the final link, validate retained COPY destinations and those original
+dynamic exports against the admission record:
+
+```sh
+PYTHONPATH=. python3 -m tools.sharedlib.validate_linked --inputs OUT/inputs.json FINAL_ELF
+```
 
 Both RV profiles use `-Wl,--no-relax` at the owned instrumented final
 compiler-driver link; pure also uses `-Wl,-z,separate-code`. These are plain

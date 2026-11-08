@@ -97,17 +97,21 @@ other warning rejects the conversion.
   `--export-dynamic-symbol` at final link; component manifests record these as
   `required_linker_flags`. The executable is first in lookup scope and is never
   unloaded, so external references retain the loader's unique-object identity.
-  Duplicate external GNU_UNIQUE object definitions keep that shared identity;
-  this does not admit selected-library duplicates or other binding kinds.
+  When the executable is the only non-external provider of a dynamic definition,
+  duplicate definitions in external DSOs retain the original executable lookup
+  precedence. Their original executable exports are also retained explicitly;
+  the final ELF is checked for the same binding, visibility, type and version.
   One ordinary selected DSO may share an unversioned strong default-visibility
   function/data definition with the executable's dynamic symbol table. Its
   GOT/PLT references bind to the executable, first in the loader lookup scope;
   the DSO's own body/data becomes local. Other duplicate shapes, including
-  `DT_SYMBOLIC` self-binding and retained external conflicts, remain refused.
+  `DT_SYMBOLIC` self-binding and selected/external conflicts, remain refused.
 - Default/local/hidden definitions, ordinary GOT/PLT calls and data relocations
   are reconstructed symbolically. Executable COPY imports require a validated
   destination, exact external provider, recovered forwarding and final loader
-  relocation. Other COPY shapes and protected/internal visibility are refused. Dynamic symbol interposition via `LD_PRELOAD`, audit
+  relocation. Providers may be GLOBAL, WEAK or GNU_UNIQUE objects of exactly
+  the requested version and size; GNU_UNIQUE lookup retains the executable copy.
+  Other COPY shapes and protected/internal visibility are refused. Dynamic symbol interposition via `LD_PRELOAD`, audit
   modules or hot-swapped providers is outside the contract.
 - External version requirements are retained with `.symver`; selected version
   definitions/references require the explicit resolver above. There is no
