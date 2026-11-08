@@ -322,7 +322,7 @@ def copy_relocation_symbol(elf, section, relocation, symbols, path, role):
     # Only identical complete identities describe one COPY destination.
     if len(matches) > 1 and all(symbol == matches[0] for symbol in matches):
         matches = matches[:1]
-    if (len(matches) != 1 or raw['type'] != 'STT_OBJECT' or raw['binding'] != 'STB_GLOBAL'
+    if (len(matches) != 1 or raw['type'] != 'STT_OBJECT' or raw['binding'] not in ('STB_GLOBAL', 'STB_WEAK')
             or raw['visibility'] != 'STV_DEFAULT' or not isinstance(raw['section'], int)
             or raw['address'] != relocation['r_offset'] or raw['size'] <= 0):
         reject('COPY_RELOCATION', path, 'COPY must name its defined, sized data destination')
@@ -345,7 +345,7 @@ def validate_copy_forwarding(module, item):
                    and isinstance(target.referent, gtirb.ProxyBlock)
                    and target.name.split('@')[0] == symbol['name']
                    and info and info.data.get(source, ())[:4] ==
-                   (symbol['size'], 'OBJECT', 'GLOBAL', 'DEFAULT')]
+                   (symbol['size'], 'OBJECT', symbol['binding'].removeprefix('STB_'), 'DEFAULT')]
         if len(matches) != 1:
             reject('COPY_RELOCATION', item['path'], 'missing external COPY forwarding: ' + symbol['name'])
 
@@ -1209,6 +1209,7 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                 reject('UNSUPPORTED_STARTUP_OR_UNWIND_SECTION', path, sec.name)
             if sec.name == '.gnu.version_d' and sec['sh_size'] and not resolve_selected_versions:
                 reject('SELECTED_SYMBOL_VERSION_DEFINITION', path, sec.name)
+        weak_objects = []
         for symbol in symbols + static:
             if symbol['type'] in ('STT_GNU_IFUNC', 'STT_LOOS'):
                 reject('IFUNC_SYMBOL', path, symbol['name'])
@@ -1238,7 +1239,11 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                         (symbol['type'] == 'STT_FUNC' and symbol['name'] == '__clang_call_terminate')))
                 if not crt_data_alias and not callback and not cxx_private and (symbol['section'] != 'SHN_UNDEF' or
                         (not preserve_weak_imports and symbol['name'].split('@')[0] not in CRT_WEAK)):
-                    reject('WEAK_BINDING', path, symbol['name'])
+                    if (role == 'executable' and symbol['type'] == 'STT_OBJECT'
+                            and symbol['visibility'] == 'STV_DEFAULT' and isinstance(symbol['section'], int)):
+                        weak_objects.append(symbol)  # Must be an actual loader COPY destination below.
+                    else:
+                        reject('WEAK_BINDING', path, symbol['name'])
             if symbol['visibility'] not in ('STV_DEFAULT', 'STV_HIDDEN'):
                 reject('UNSUPPORTED_VISIBILITY', path, symbol['name'])
         result['executable_weak_callbacks'] = sorted(set(result['executable_weak_callbacks']))
@@ -1297,6 +1302,13 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                         symbol['st_shndx'] == 'SHN_UNDEF'))
         result['relocation_types'] = dict(counts)
         result['static_relocation_types'] = dict(static_counts)
+        for symbol in weak_objects:
+            # .symtab uses name@version where .dynsym has a separate version
+            # record. All other fields must name the validated COPY object.
+            identity = dict(symbol, name=symbol['name'].split('@')[0])
+            if not any(all(copy['symbol'].get(key) == value for key, value in identity.items())
+                       for copy in result.get('copy_relocations', ())):
+                reject('WEAK_BINDING', path, symbol['name'])
         address_names = {}
         for symbol in static:
             if isinstance(symbol['section'], int):
@@ -1486,6 +1498,7 @@ def validate_closure(executable, selected, external):
         if (len(matches) != 1 or matches[0][0]['role'] != 'external'
                 or matches[0][1]['type'] != 'STT_OBJECT' or matches[0][1]['size'] != symbol['size']
                 or not isinstance(matches[0][1]['section'], int)
+                or (symbol['binding'] == 'STB_WEAK' and matches[0][0]['soname'] != 'libstdc++.so.6')
                 or symbol.get('version_library') not in (None, matches[0][0]['soname'])):
             reject('COPY_RELOCATION', executable['path'], 'COPY provider is not an exact external object: ' + symbol['name'])
         copy['provider'] = matches[0][0]['soname']

@@ -67,6 +67,9 @@ unwind entries. Static and function-local static destructors retain the
 executable's CRT lifecycle without `--preserve-selected-lifecycle`.
 Selected libraries still refuse exceptions; the other binding and loader
 restrictions in the converter contract continue to apply.
+Non-PIC executables may import libstdc++ weak typeinfo/vtable data through COPY
+relocations. These keep loader COPY semantics and require an exact external
+provider; this does not admit ordinary weak definitions or selected-library copies.
 
 Use the Dockerfile's pinned DDisasm: its liveness masks include exceptional
 successors and preserve the registers read by the active CFI at calls, including

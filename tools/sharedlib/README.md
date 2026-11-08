@@ -126,10 +126,13 @@ other warning rejects the conversion.
   validator reads Clang's PREL64 personality and LSDA references.
   GCC/Clang's hidden `DW.ref.__gxx_personality_v0`, `DW.ref._ZTI*` objects and
   `__clang_call_terminate` helper are accepted in the executable only.
-  Other binding restrictions still apply, including weak typeinfo COPY imports,
-  replaceable template definitions and GNU-unique symbols. Selected libraries
-  still refuse C++ exceptions/LSDA. Unsupported frontend diagnostics, `.ctors`
-  and `.dtors` remain refused; nonlocal jumps require the opt-in above.
+  Weak typeinfo, vtable and other data COPY imports from external `libstdc++.so.6`
+  are also accepted in the executable. They must be actual loader COPY destinations
+  with one exact external provider; the existing symbol forwarding and final COPY
+  relocation preserve the executable's copy and the DSO's binding to it. Ordinary
+  weak definitions, replaceable template definitions and GNU-unique symbols remain
+  refused. Selected libraries still refuse C++ exceptions/LSDA. Unsupported frontend
+  diagnostics, `.ctors` and `.dtors` remain refused; nonlocal jumps require the opt-in above.
 - The executable retains its original CRT, `__dso_handle`, init/fini arrays,
   static destructors and function-local static registration. It does not need
   `--preserve-selected-lifecycle`; that option extends selected-library lifecycle
