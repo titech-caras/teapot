@@ -1998,6 +1998,7 @@ def reconstruct(item, args, out, index=0, priority=None):
         for symbol in item['symbols']:
             if (symbol['section'] == 'SHN_UNDEF' or symbol['binding'] == 'STB_LOCAL' or
                     version_node_symbol(item, symbol) or
+                    any(symbol == copy['symbol'] for copy in item.get('copy_relocations', ())) or
                     symbol['name'] in item.get('executable_interpositions', ())):
                 continue
             expected = reconstructed_symbol_name(symbol, item)
