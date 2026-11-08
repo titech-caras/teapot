@@ -58,8 +58,8 @@ before instrumentation. There is no PIC instrumentation and no loadable instrume
   rollback. This covers `longjmp`, `_longjmp`, `siglongjmp`, `setcontext`, `swapcontext`, and their glibc internal
   and fortified aliases. Without the opt-in these entries are refused.
 - `--preserve-weak-imports` keeps undefined weak bindings and the original breadth-first external dependency scope.
-  Supplied but unneeded providers are not linked; replaceable weak definitions and ambiguous selected exports are still
-  refused.
+  This includes C++ imports such as `__cxa_pure_virtual`. Supplied but unneeded providers are not linked;
+  selected-library weak definitions and ambiguous selected exports are still refused.
 
 AArch64's exhaustive candidate decoder may warn while reading literal tables. Only operand diagnostics covered
 completely by recovered data blocks and, independently, by an input `OBJECT` or `$d` mapping range are accepted; any
@@ -85,9 +85,13 @@ other warning rejects the conversion.
 - Complete supplied dependency closure, unique selected SONAMEs and unambiguous
   strong global binding are required. Selected dependency cycles, unreachable
   selections, selected/external conflicting definitions, GNU-unique bindings,
-  replaceable weak definitions, and (without the explicit opt-in above)
+  selected-library weak definitions, and (without the explicit opt-in above)
   non-CRT weak imports are refused.
-  The executable's standard `data_start` alias is recognized explicitly.
+  Executable weak definitions of functions, objects and untyped symbols with
+  default or hidden visibility are accepted with their original binding. This
+  includes inline/template COMDAT definitions and compiler EH artifacts. The
+  executable comes first in glibc's normal lookup scope; `LD_DYNAMIC_WEAK` is
+  outside this contract. Existing duplicate-provider checks still apply.
   One ordinary selected DSO may share an unversioned strong default-visibility
   function/data definition with the executable's dynamic symbol table. Its
   GOT/PLT references bind to the executable, first in the loader lookup scope;
@@ -129,9 +133,9 @@ other warning rejects the conversion.
   Weak typeinfo, vtable and other data COPY imports from external `libstdc++.so.6`
   are also accepted in the executable. They must be actual loader COPY destinations
   with one exact external provider; the existing symbol forwarding and final COPY
-  relocation preserve the executable's copy and the DSO's binding to it. Ordinary
-  weak definitions, replaceable template definitions and GNU-unique symbols remain
-  refused. Selected libraries still refuse C++ exceptions/LSDA. Unsupported frontend
+  relocation preserve the executable's copy and the DSO's binding to it.
+  GNU-unique symbols remain refused. Selected libraries still refuse weak definitions
+  and C++ exceptions/LSDA. Unsupported frontend
   diagnostics, `.ctors` and `.dtors` remain refused; nonlocal jumps require the opt-in above.
 - The executable retains its original CRT, `__dso_handle`, init/fini arrays,
   static destructors and function-local static registration. It does not need

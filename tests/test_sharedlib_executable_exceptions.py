@@ -12,6 +12,26 @@ from tools.sharedlib import convert
 
 
 class ExecutableExceptionsTests(unittest.TestCase):
+    def test_compiler_template_and_inline_weak_definitions(self):
+        source = Path(__file__).parent / 'fixtures/component_weak_definitions.cpp'
+        for triple in ('x86_64-linux-gnu', 'aarch64-linux-gnu', 'riscv64-linux-gnu'):
+            for compiler in ('gcc', 'clang'):
+                cc = 'g++' if triple.startswith('x86_64') else triple + '-g++'
+                if not shutil.which(cc) or (compiler == 'clang' and not shutil.which('clang++')):
+                    continue
+                command = [cc] if compiler == 'gcc' else ['clang++', '--target=' + triple]
+                with self.subTest(triple=triple, compiler=compiler), tempfile.TemporaryDirectory() as temporary:
+                    binary = Path(temporary) / 'input'
+                    subprocess.run([*command, '-O2', '-g', '-no-pie', '-Wl,--emit-relocs',
+                                    str(source), '-o', str(binary)], check=True, capture_output=True)
+                    item = convert.inspect(binary, 'executable', preserve_weak_imports=True)
+                    definitions = {s['name']: s for s in item['static_symbols']
+                                   if s['section'] != 'SHN_UNDEF' and s['binding'] == 'STB_WEAK'}
+                    self.assertTrue({'weak_value', 'hidden_value', 'weak_notype', '_Z5twicei',
+                                     '_Z6hiddeni', '_Z7checkedIiET_S0_'} <= definitions.keys())
+                    self.assertEqual(definitions['weak_notype']['type'], 'STT_NOTYPE')
+                    self.assertEqual(definitions['_Z6hiddeni']['visibility'], 'STV_HIDDEN')
+
     @unittest.skipUnless(shutil.which('aarch64-linux-gnu-gcc'), 'AArch64 assembler unavailable')
     def test_aarch64_prel64_personality_and_lsda(self):
         assembly = '''.text
@@ -89,15 +109,17 @@ lsda: .byte 255,255,1,0
                     convert.inspect(library, 'selected', preserve_selected_lifecycle=lifecycle)
 
     @unittest.skipUnless(shutil.which('gcc'), 'gcc unavailable')
-    def test_other_hidden_weak_definitions_are_still_refused(self):
+    def test_hidden_weak_definition_binding_is_preserved(self):
         with tempfile.TemporaryDirectory() as temporary:
             source, binary = Path(temporary) / 'input.c', Path(temporary) / 'input'
             source.write_text('__attribute__((weak, visibility("hidden"))) int other = 1;\n'
                               'int main(void) { return other; }\n')
             subprocess.run(['gcc', '-no-pie', str(source), '-o', str(binary)],
                            check=True, capture_output=True)
-            with self.assertRaisesRegex(convert.Unsupported, 'WEAK_BINDING.*other'):
-                convert.inspect(binary, 'executable')
+            item = convert.inspect(binary, 'executable')
+            other = next(s for s in item['static_symbols'] if s['name'] == 'other')
+            self.assertEqual(other['binding'], 'STB_WEAK')
+            self.assertEqual(other['visibility'], 'STV_HIDDEN')
 
 
 if __name__ == '__main__':

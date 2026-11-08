@@ -64,10 +64,13 @@ class CompleteInspectPolicyTests(unittest.TestCase):
             Symbol('application_callback', binding='STB_WEAK', section=1, address=0x2000, size=4),
             Symbol('dlsym'),
         ]
-        for callbacks, lookup in ((False, False), (False, True), (True, False)):
+        for callbacks, lookup in ((False, False), (True, False)):
             with self.subTest(callbacks=callbacks, lookup=lookup), self.assertRaises(converter.Unsupported):
                 self.invoke('executable', symbols, allow_executable_weak_callbacks=callbacks,
                             allow_runtime_symbol_lookup=lookup)
+        ordinary = self.invoke('executable', symbols, allow_runtime_symbol_lookup=True)
+        self.assertEqual(ordinary['symbols'][0]['binding'], 'STB_WEAK')
+        self.assertEqual(ordinary['executable_weak_callbacks'], [])
         accepted = self.invoke(
             'executable', symbols, allow_executable_weak_callbacks=True,
             allow_runtime_symbol_lookup=True, allow_integral_constant_symbols=['.L_constant'])
@@ -82,6 +85,28 @@ class CompleteInspectPolicyTests(unittest.TestCase):
             allow_runtime_symbol_lookup=True)
         self.assertEqual(selected['executable_weak_callbacks'], ['application_callback'])
         self.assertFalse(selected['weak_callback_closure_validated'])
+
+    def test_defined_weak_symbol_types_and_visibilities_are_executable_only(self):
+        for kind in ('STT_FUNC', 'STT_OBJECT', 'STT_NOTYPE'):
+            for visibility in ('STV_DEFAULT', 'STV_HIDDEN'):
+                symbol = Symbol('definition', section=1, binding='STB_WEAK', kind=kind,
+                                visibility=visibility, address=0x2000, size=4)
+                with self.subTest(kind=kind, visibility=visibility):
+                    item = self.invoke('executable', [symbol])
+                    self.assertEqual(item['symbols'][0]['binding'], 'STB_WEAK')
+                    with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING'):
+                        self.invoke('selected', [symbol])
+                    symbol['st_other']['visibility'] = 'STV_PROTECTED'
+                    with self.assertRaises(converter.Unsupported):
+                        self.invoke('executable', [symbol])
+
+    def test_pure_virtual_weak_import_still_needs_preserve_weak_imports(self):
+        symbol = Symbol('__cxa_pure_virtual', binding='STB_WEAK')
+        with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING'):
+            self.invoke('executable', [symbol])
+        item = self.invoke('executable', [symbol], preserve_weak_imports=True)
+        self.assertEqual(item['symbols'][0]['binding'], 'STB_WEAK')
+        self.assertEqual(item['symbols'][0]['section'], 'SHN_UNDEF')
 
 if __name__ == '__main__':
     unittest.main()

@@ -1209,7 +1209,6 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                 reject('UNSUPPORTED_STARTUP_OR_UNWIND_SECTION', path, sec.name)
             if sec.name == '.gnu.version_d' and sec['sh_size'] and not resolve_selected_versions:
                 reject('SELECTED_SYMBOL_VERSION_DEFINITION', path, sec.name)
-        weak_objects = []
         for symbol in symbols + static:
             if symbol['type'] in ('STT_GNU_IFUNC', 'STT_LOOS'):
                 reject('IFUNC_SYMBOL', path, symbol['name'])
@@ -1228,22 +1227,16 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                      and symbol['type'] in ('STT_FUNC', 'STT_NOTYPE') and not symbol.get('version')))
                 if callback and role == 'selected':
                     result['executable_weak_callbacks'].append(symbol['name'])
-                # GCC/Clang emit private COMDAT indirections for the CFI
-                # personality and LSDA types, and Clang's termination helper.
-                # Hidden executable definitions cannot be interposed by DSOs.
-                cxx_private = (role == 'executable' and symbol['visibility'] == 'STV_HIDDEN'
-                    and isinstance(symbol['section'], int) and (
-                        (symbol['type'] == 'STT_OBJECT' and symbol['size'] == 8 and
-                         (symbol['name'] == 'DW.ref.__gxx_personality_v0' or
-                          symbol['name'].startswith('DW.ref._ZTI'))) or
-                        (symbol['type'] == 'STT_FUNC' and symbol['name'] == '__clang_call_terminate')))
-                if not crt_data_alias and not callback and not cxx_private and (symbol['section'] != 'SHN_UNDEF' or
+                # The executable is first in glibc's normal lookup scope;
+                # its weak definitions bind like global definitions. Keep
+                # their original binding, including C++ COMDAT definitions.
+                executable_definition = (role == 'executable'
+                    and symbol['section'] != 'SHN_UNDEF'
+                    and symbol['type'] in ('STT_FUNC', 'STT_OBJECT', 'STT_NOTYPE')
+                    and symbol['visibility'] in ('STV_DEFAULT', 'STV_HIDDEN'))
+                if not crt_data_alias and not callback and not executable_definition and (symbol['section'] != 'SHN_UNDEF' or
                         (not preserve_weak_imports and symbol['name'].split('@')[0] not in CRT_WEAK)):
-                    if (role == 'executable' and symbol['type'] == 'STT_OBJECT'
-                            and symbol['visibility'] == 'STV_DEFAULT' and isinstance(symbol['section'], int)):
-                        weak_objects.append(symbol)  # Must be an actual loader COPY destination below.
-                    else:
-                        reject('WEAK_BINDING', path, symbol['name'])
+                    reject('WEAK_BINDING', path, symbol['name'])
             if symbol['visibility'] not in ('STV_DEFAULT', 'STV_HIDDEN'):
                 reject('UNSUPPORTED_VISIBILITY', path, symbol['name'])
         result['executable_weak_callbacks'] = sorted(set(result['executable_weak_callbacks']))
@@ -1302,13 +1295,6 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                         symbol['st_shndx'] == 'SHN_UNDEF'))
         result['relocation_types'] = dict(counts)
         result['static_relocation_types'] = dict(static_counts)
-        for symbol in weak_objects:
-            # .symtab uses name@version where .dynsym has a separate version
-            # record. All other fields must name the validated COPY object.
-            identity = dict(symbol, name=symbol['name'].split('@')[0])
-            if not any(all(copy['symbol'].get(key) == value for key, value in identity.items())
-                       for copy in result.get('copy_relocations', ())):
-                reject('WEAK_BINDING', path, symbol['name'])
         address_names = {}
         for symbol in static:
             if isinstance(symbol['section'], int):

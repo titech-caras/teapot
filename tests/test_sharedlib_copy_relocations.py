@@ -77,7 +77,7 @@ class ExternalCopyRelocationTests(unittest.TestCase):
         with self.assertRaisesRegex(converter.Unsupported, 'COPY provider'):
             converter.validate_closure(executable, [selected, dict(external, role='selected')], [])
 
-    def test_nonpic_cpp_objects_and_unrelated_weak_definitions(self):
+    def test_nonpic_cpp_objects_and_executable_weak_definitions(self):
         source = Path(__file__).parent / 'fixtures/component_exception_copy.cpp'
         for triple in ('x86_64-linux-gnu', 'aarch64-linux-gnu', 'riscv64-linux-gnu'):
             for compiler in ('gcc', 'clang'):
@@ -100,8 +100,13 @@ class ExternalCopyRelocationTests(unittest.TestCase):
                     for role, flags in (('executable', ['-no-pie']), ('selected', ['-shared', '-fPIC'])):
                         subprocess.run([*command, *flags, str(weak), '-o', str(binary)],
                                        check=True, capture_output=True)
-                        with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING.*ordinary'):
-                            converter.inspect(binary, role)
+                        if role == 'executable':
+                            item = converter.inspect(binary, role)
+                            ordinary = next(s for s in item['static_symbols'] if s['name'] == 'ordinary')
+                            self.assertEqual(ordinary['binding'], 'STB_WEAK')
+                        else:
+                            with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING.*ordinary'):
+                                converter.inspect(binary, role)
 
 
 if __name__ == '__main__':

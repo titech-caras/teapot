@@ -69,7 +69,11 @@ Selected libraries still refuse exceptions; the other binding and loader
 restrictions in the converter contract continue to apply.
 Non-PIC executables may import libstdc++ weak typeinfo/vtable data through COPY
 relocations. These keep loader COPY semantics and require an exact external
-provider; this does not admit ordinary weak definitions or selected-library copies.
+provider. Executable weak definitions, including inline/template COMDATs, retain
+their original binding and are accepted by default. Undefined weak imports such
+as `__cxa_pure_virtual` require `--preserve-weak-imports`. Selected-library weak
+definitions/copies and GNU-unique objects remain refused; `LD_DYNAMIC_WEAK` is
+outside the converter contract.
 
 Use the Dockerfile's pinned DDisasm: its liveness masks include exceptional
 successors and preserve the registers read by the active CFI at calls, including
