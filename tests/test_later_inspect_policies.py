@@ -108,5 +108,24 @@ class CompleteInspectPolicyTests(unittest.TestCase):
         self.assertEqual(item['symbols'][0]['binding'], 'STB_WEAK')
         self.assertEqual(item['symbols'][0]['section'], 'SHN_UNDEF')
 
+    def test_unique_objects_are_executable_definitions_only(self):
+        for binding in ('STB_GNU_UNIQUE', 'STB_LOOS'):
+            for visibility in ('STV_DEFAULT', 'STV_HIDDEN'):
+                symbol = Symbol('unique_object', binding=binding, kind='STT_OBJECT',
+                                section=1, address=0x2000, size=4, visibility=visibility)
+                with self.subTest(binding=binding, visibility=visibility):
+                    item = self.invoke('executable', [symbol])
+                    self.assertEqual(item['symbols'][0]['binding'], binding)
+                    self.assertEqual(item['symbols'][0]['visibility'], visibility)
+                    with self.assertRaisesRegex(converter.Unsupported, 'GNU_UNIQUE_BINDING'):
+                        self.invoke('selected', [symbol])
+                    symbol['st_shndx'] = 'SHN_UNDEF'
+                    with self.assertRaisesRegex(converter.Unsupported, 'GNU_UNIQUE_BINDING'):
+                        self.invoke('executable', [symbol])
+                    symbol['st_shndx'] = 1
+                    symbol['st_info']['type'] = 'STT_FUNC'
+                    with self.assertRaisesRegex(converter.Unsupported, 'GNU_UNIQUE_BINDING'):
+                        self.invoke('executable', [symbol])
+
 if __name__ == '__main__':
     unittest.main()

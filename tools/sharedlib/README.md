@@ -84,7 +84,7 @@ other warning rejects the conversion.
   enforcement contract and are currently refused, not stripped.
 - Complete supplied dependency closure, unique selected SONAMEs and unambiguous
   strong global binding are required. Selected dependency cycles, unreachable
-  selections, selected/external conflicting definitions, GNU-unique bindings,
+  selections, selected/external conflicting definitions, selected GNU-unique bindings,
   selected-library weak definitions, and (without the explicit opt-in above)
   non-CRT weak imports are refused.
   Executable weak definitions of functions, objects and untyped symbols with
@@ -92,6 +92,13 @@ other warning rejects the conversion.
   includes inline/template COMDAT definitions and compiler EH artifacts. The
   executable comes first in glibc's normal lookup scope; `LD_DYNAMIC_WEAK` is
   outside this contract. Existing duplicate-provider checks still apply.
+  Defined GNU_UNIQUE objects are also accepted in the executable, retaining
+  binding and visibility. Its existing `.dynsym` exports are preserved with
+  `--export-dynamic-symbol` at final link; component manifests record these as
+  `required_linker_flags`. The executable is first in lookup scope and is never
+  unloaded, so external references retain the loader's unique-object identity.
+  Duplicate external GNU_UNIQUE object definitions keep that shared identity;
+  this does not admit selected-library duplicates or other binding kinds.
   One ordinary selected DSO may share an unversioned strong default-visibility
   function/data definition with the executable's dynamic symbol table. Its
   GOT/PLT references bind to the executable, first in the loader lookup scope;
@@ -134,7 +141,7 @@ other warning rejects the conversion.
   are also accepted in the executable. They must be actual loader COPY destinations
   with one exact external provider; the existing symbol forwarding and final COPY
   relocation preserve the executable's copy and the DSO's binding to it.
-  GNU-unique symbols remain refused. Selected libraries still refuse weak definitions
+  Undefined or non-object GNU-unique symbols remain refused. Selected libraries still refuse weak definitions
   and C++ exceptions/LSDA. Unsupported frontend
   diagnostics, `.ctors` and `.dtors` remain refused; nonlocal jumps require the opt-in above.
 - The executable retains its original CRT, `__dso_handle`, init/fini arrays,

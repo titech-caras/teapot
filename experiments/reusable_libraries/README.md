@@ -72,8 +72,10 @@ relocations. These keep loader COPY semantics and require an exact external
 provider. Executable weak definitions, including inline/template COMDATs, retain
 their original binding and are accepted by default. Undefined weak imports such
 as `__cxa_pure_virtual` require `--preserve-weak-imports`. Selected-library weak
-definitions/copies and GNU-unique objects remain refused; `LD_DYNAMIC_WEAK` is
-outside the converter contract.
+definitions/copies and GNU-unique objects remain refused. Defined GNU_UNIQUE
+objects in the executable retain their binding, visibility and dynamic exports;
+external GNU_UNIQUE definitions share the loader's original unique-object identity.
+`LD_DYNAMIC_WEAK` is outside the converter contract.
 
 Use the Dockerfile's pinned DDisasm: its liveness masks include exceptional
 successors and preserve the registers read by the active CFI at calls, including
@@ -136,6 +138,12 @@ wrapper archives, and after them honggfuzz's libhfuzz, which a coverage runtime 
 runtime. The script gathers every component's normal and transient code into two application-wide ranges and
 gives each component its own coverage-guard storage, based on the guard-start symbol after input-section
 alignment.
+
+If `components.json` contains `required_linker_flags`, pass every entry to the
+final linker (with `-Xlinker` before each entry when using a compiler driver).
+These preserve the executable's existing GNU_UNIQUE dynamic object exports;
+the reconstructed objects retain their original binding and visibility.
+GNU_UNIQUE definitions remain unsupported in selected libraries.
 
 Both RV profiles use `-Wl,--no-relax` at the owned instrumented final
 compiler-driver link; pure also uses `-Wl,-z,separate-code`. These are plain

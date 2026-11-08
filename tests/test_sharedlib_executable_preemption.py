@@ -15,6 +15,25 @@ from teapot.configs.runtime import is_generated_name
 
 
 class ExecutablePreemptionTests(unittest.TestCase):
+    def test_unique_identity_is_shared_only_with_external_unique_objects(self):
+        symbol = dict(name='unique_data', section=1, binding='STB_LOOS',
+                      type='STT_OBJECT', visibility='STV_DEFAULT', size=4)
+        common = dict(machine='EM_X86_64', elf_flags=0, versions=[],
+                      version_definitions=[], symbols=[symbol])
+        main = dict(common, path='/main', role='executable', soname=None,
+                    needed=['libunique.so'])
+        library = dict(common, path='/libunique.so', role='external',
+                       soname='libunique.so', needed=[])
+        self.assertEqual(convert.validate_closure(main, [], [library]), [])
+        with self.assertRaisesRegex(convert.Unsupported, 'AMBIGUOUS_GLOBAL_BINDING'):
+            convert.validate_closure(main, [dict(library, role='selected')], [])
+        for change in (dict(binding='STB_GLOBAL'), dict(type='STT_FUNC'),
+                       dict(visibility='STV_PROTECTED')):
+            other = dict(library, symbols=[dict(symbol, **change)])
+            with self.subTest(change=change), self.assertRaisesRegex(
+                    convert.Unsupported, 'AMBIGUOUS_GLOBAL_BINDING'):
+                convert.validate_closure(main, [], [other])
+
     def test_main_preempts_got_plt_but_not_local_references(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -83,6 +83,16 @@ def reject(code, path, detail):
     raise Unsupported('{}: {}: {}'.format(code, path, detail))
 
 
+def unique_export_link_flags(item):
+    """Keep the executable's existing GNU_UNIQUE dynamic definitions visible."""
+    if item['role'] != 'executable':
+        return []
+    return ['--export-dynamic-symbol=' + name for name in sorted({
+        symbol['name'] for symbol in item['symbols']
+        if symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS')
+        and symbol['type'] == 'STT_OBJECT' and symbol['section'] != 'SHN_UNDEF'})]
+
+
 @contextmanager
 def pure_refusal(path):
     """Keep explicitly invoked pure-policy failures in the structured refusal path."""
@@ -1217,7 +1227,9 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                 reject('IFUNC_SYMBOL', path, symbol['name'])
             if symbol['type'] == 'STT_TLS':
                 reject('TLS_SYMBOL', path, symbol['name'])
-            if symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS'):
+            if symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS') and not (
+                    role == 'executable' and symbol['type'] == 'STT_OBJECT'
+                    and symbol['section'] != 'SHN_UNDEF'):
                 reject('GNU_UNIQUE_BINDING', path, symbol['name'])
             if symbol['binding'] == 'STB_WEAK':
                 crt_data_alias = (role == 'executable' and symbol['name'] == 'data_start'
@@ -1493,7 +1505,9 @@ def validate_closure(executable, selected, external):
         copy['provider'] = matches[0][0]['soname']
     # The executable is first in the loader scope. Admit only its strong,
     # unversioned dynsym definition preempting one ordinary selected DSO.
-    # Other duplicate shapes, including DT_SYMBOLIC self-binding, still refuse.
+    # Executable GNU_UNIQUE objects may also share their loader-owned unique
+    # identity with external GNU_UNIQUE definitions. Selected duplicates keep
+    # the ordinary strong-definition contract below.
     definitions = {}
     for item in selected:
         item['executable_interpositions'] = []
@@ -1518,7 +1532,12 @@ def validate_closure(executable, selected, external):
             ordinary = lambda s: (s['binding'] == 'STB_GLOBAL' and
                 s['visibility'] == 'STV_DEFAULT' and isinstance(s['section'], int) and
                 s['type'] in ('STT_FUNC', 'STT_OBJECT') and not s.get('version'))
-            if (len(entries) == 2 and len(main) == len(dso) == 1 and
+            if (len(main) == 1 and not dso and all(
+                    symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS')
+                    and symbol['type'] == 'STT_OBJECT' and symbol['visibility'] == 'STV_DEFAULT'
+                    for _, symbol in entries)):
+                pass  # original dynamic exports and external objects retain unique binding
+            elif (len(entries) == 2 and len(main) == len(dso) == 1 and
                     ordinary(main[0][1]) and ordinary(dso[0][1]) and
                     main[0][1]['type'] == dso[0][1]['type'] and
                     not dso[0][0].get('symbolic_lookup')):
@@ -2155,6 +2174,7 @@ def main():
         # bytes. Without this, the linker may turn load_gp's AUIPC/ADDI pair
         # into mv gp,gp, assuming the very GP value this code must initialize.
         link_policy = ['--no-relax'] if executable['machine'] == 'EM_RISCV' else []
+        link_policy += unique_export_link_flags(executable)
         if args.riscv_profile == 'lp64-pure':
             link_policy += ['-z', 'separate-code']
         run(args.out, 'link', shlex.split(args.linker) + link_policy + [

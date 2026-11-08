@@ -25,6 +25,20 @@ driver = load('reuse_binding_driver', 'experiments/reusable_libraries/rewrite_co
 
 
 class LibraryBindingTests(unittest.TestCase):
+    def test_unique_dynamic_objects_require_export_at_final_link(self):
+        symbol = dict(name='unique_data', section=1, type='STT_OBJECT',
+                      binding='STB_LOOS', visibility='STV_DEFAULT')
+        item = dict(role='executable', symbols=[symbol], static_symbols=[
+            dict(symbol, name='private_unique')])
+        self.assertEqual(converter.unique_export_link_flags(item),
+                         ['--export-dynamic-symbol=unique_data'])
+        self.assertEqual(driver.exports(item, converter), frozenset())
+        self.assertEqual(driver.exports(item, converter, False), {'unique_data'})
+        self.assertEqual(converter.unique_export_link_flags(dict(item, role='selected')), [])
+        for binding, section in [('STB_WEAK', 1), ('STB_LOOS', 'SHN_UNDEF')]:
+            self.assertEqual(converter.unique_export_link_flags(dict(
+                item, symbols=[dict(symbol, binding=binding, section=section)])), [])
+
     def test_unrelated_executable_exports_reuse_one_object(self):
         base = dict(section=1, binding='STB_GLOBAL', visibility='STV_DEFAULT', type='STT_FUNC')
         item = dict(role='selected', soname='libtest.so', sha256='same-library',

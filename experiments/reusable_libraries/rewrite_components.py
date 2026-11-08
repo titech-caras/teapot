@@ -230,7 +230,9 @@ def exports(item, converter, functions_only=True):
                 or symbol['name'] in item.get('executable_interpositions', ())
                 or (symbol["binding"] != "STB_GLOBAL" and not (
                     item['role'] == 'executable' and
-                    symbol['name'] in item.get('executable_weak_callbacks', ())))
+                    (symbol['name'] in item.get('executable_weak_callbacks', ()) or
+                     (symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS')
+                      and symbol['type'] == 'STT_OBJECT'))))
                 or symbol["visibility"] != "STV_DEFAULT"):
             continue
         names.add(converter.reconstructed_symbol_name(symbol, item))
@@ -650,6 +652,7 @@ def main():
     layout = component_layout(components, args.target_identification)
     (args.out / "layout.ld").write_text(layout)
     total_guards = sum(component['guard_count'] for component in components)
+    required_linker_flags = converter.unique_export_link_flags(executable)
     for index, component in enumerate(components):
         shutil.copyfile(Path(component["cache_path"]) / "component.o",
                         args.out / ("component-{:03d}.o".format(index)))
@@ -662,6 +665,8 @@ def main():
                                        **mode_metadata(isa, args.mode, args.target_identification),
                                        "runtime_contract": contract_identity(args.contract),
                                        "link_support": link_support,
+                                       **({'required_linker_flags': required_linker_flags}
+                                          if required_linker_flags else {}),
                                        **({'riscv_final_link_requirements': {
                                            'status': 'required_not_linked',
                                            'profile': args.riscv_profile,
