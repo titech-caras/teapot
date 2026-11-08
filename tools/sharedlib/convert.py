@@ -907,8 +907,11 @@ def validate_linked_riscv_startup(elf, path):
     if table is None:
         reject('MISSING_LINKED_GP_METADATA', path, 'symbol table required')
     static = [sym_record(symbol) for symbol in table.iter_symbols() if symbol.name]
+    # Retained --emit-relocs entries are already applied, as in inspect().
     relocations = {relocation['r_offset']: relocation
                    for section in elf.iter_sections() if isinstance(section, RelocationSection)
+                   if not (not section['sh_flags'] & 2 and
+                           elf.get_section(section['sh_link'])['sh_type'] == 'SHT_SYMTAB')
                    for relocation in section.iter_relocations()}
     image = StartupImage(elf, static, relocations, elf.get_section_by_name('.dynsym'), path)
     image.rv_preinit(elf.get_section_by_name('.preinit_array'), static, allow_call_pair=True)
