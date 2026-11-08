@@ -211,7 +211,10 @@ attributes #0 = {{ "no-builtins" }}
             lines.pop()
         lines.append(".Lfunc_end0:")
         self._validate_function_asm(lines)
-        return "\n".join(lines)
+        # RV64 --emit-relocs retains Clang's .LBB labels in the input module.
+        # The patch assembler checks unsuffixed names before adding its local
+        # suffix, so use Teapot's reserved namespace for generated LLVM labels.
+        return re.sub(r"\.L(\w+)", r".L__teapot_dift_\1", "\n".join(lines))
 
     def _validate_function_asm(self, lines):
         """Replay patches are self-contained, except for explicit runtime globals.

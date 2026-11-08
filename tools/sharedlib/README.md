@@ -56,7 +56,7 @@ before instrumentation. There is no PIC instrumentation and no loadable instrume
   array-based startup contract. Interleaving with sibling or external libraries' lifecycles is not established.
 - `--preserve-nonlocal-jumps` allows the original libc context-restoration calls instead of redirecting them to Teapot
   rollback. This covers `longjmp`, `_longjmp`, `siglongjmp`, `setcontext`, `swapcontext`, and their glibc internal
-  and fortified aliases. Without the opt-in these entries are refused; C++ exception unwinding remains unsupported.
+  and fortified aliases. Without the opt-in these entries are refused.
 - `--preserve-weak-imports` keeps undefined weak bindings and the original breadth-first external dependency scope.
   Supplied but unneeded providers are not linked; replaceable weak definitions and ambiguous selected exports are still
   refused.
@@ -110,9 +110,30 @@ other warning rejects the conversion.
 - CFI is regenerated, not discarded as raw stale `.eh_frame` bytes. Original
   non-PLT FDE starts must have recovered `.cfi_startproc`; emitted objects must
   contain the corresponding FDEs. The fixture checks actual cross-library
-  stack unwinding. C++ exceptions/LSDA and unsupported frontend diagnostics are
-  refused; nonlocal jumps require the opt-in above. This is not universal
-  unwind support.
+  stack unwinding. The executable may use C++ exceptions and `__cxa_atexit`
+  without an opt-in. Its `.gcc_except_table` is recovered symbolically by
+  DDisasm: call-site starts, lengths, landing pads and type-table references
+  follow the original code/data blocks through rewriting, and `.cfi_lsda` /
+  `.cfi_personality` regenerate the FDE associations. This is the existing
+  whole-program Teapot mechanism. The transient copy gets no CFI or LSDA
+  entries; speculative external calls roll back before entering the unwinder.
+  The Dockerfile's DDisasm pin supplies exception-aware liveness: landing-pad
+  successors retain their nonvolatile inputs, and calls retain registers the
+  active CFI needs when unwinding to a caller, including an external caller.
+  Registers saved in slots remain free unless a landing pad or another unwind
+  rule needs their current value. AArch64 branch
+  relaxation migrates CFI boundaries with the expanded instructions; the object
+  validator reads Clang's PREL64 personality and LSDA references.
+  GCC/Clang's hidden `DW.ref.__gxx_personality_v0`, `DW.ref._ZTI*` objects and
+  `__clang_call_terminate` helper are accepted in the executable only.
+  Other binding restrictions still apply, including weak typeinfo COPY imports,
+  replaceable template definitions and GNU-unique symbols. Selected libraries
+  still refuse C++ exceptions/LSDA. Unsupported frontend diagnostics, `.ctors`
+  and `.dtors` remain refused; nonlocal jumps require the opt-in above.
+- The executable retains its original CRT, `__dso_handle`, init/fini arrays,
+  static destructors and function-local static registration. It does not need
+  `--preserve-selected-lifecycle`; that option extends selected-library lifecycle
+  handling as described above.
 - Selected library CRT callbacks, their arrays, local state and per-DSO
   `__dso_handle` are retained. Accepted callbacks must match narrow per-ISA glibc/GCC
   CRT instruction templates **and actual branch/GOT/data targets**. Names alone
@@ -155,3 +176,7 @@ The explicit ambiguity boolean enters both stage keys. Strict and opt-in lifts
 use separate cache entries. The original `lift/stderr` and lift command remain
 cached artifacts; unexplained frontend warnings are refused on fresh lifts and
 cache hits. The instrumented-component cache uses the same policy separation.
+
+Executable EH acceptance is covered by the converter source hash in both the
+ordinary-object and instrumented-component recipes. Older objects cannot be
+reused under this contract; recovered IR keeps its existing frontend identity.

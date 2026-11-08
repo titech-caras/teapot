@@ -60,6 +60,20 @@ contract is the `libcheckpoint.contract.json` beside the libcheckpoint archive o
 fingerprint enters the key, so archives with the same ABI share components; each component's record lists
 the capabilities it needs. The runtime checks these records at startup. The conversion opt-in flags are the converter's.
 
+Executable C++ exceptions and `__cxa_atexit` are accepted by default. Keep
+libstdc++, libgcc_s, libc and libm external: the original code's symbolic LSDA
+and CFI are preserved through instrumentation, while the transient copy has no
+unwind entries. Static and function-local static destructors retain the
+executable's CRT lifecycle without `--preserve-selected-lifecycle`.
+Selected libraries still refuse exceptions; the other binding and loader
+restrictions in the converter contract continue to apply.
+
+Use the Dockerfile's pinned DDisasm: its liveness masks include exceptional
+successors and preserve the registers read by the active CFI at calls, including
+callbacks from external libraries. Older masks can let instrumentation overwrite
+a value needed by a catch handler. Teapot continues to consume DDisasm's masks;
+it does not impose a separate C++ register-allocation policy.
+
 For integer-only LP64 inputs, explicitly pass `--riscv-profile lp64-pure`;
 `riscv64-lp64-pure` is then the default mode for that profile. The normal
 `riscv64` mode remains LP64D and does not accept a pure runtime. All executable,

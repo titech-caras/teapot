@@ -521,7 +521,7 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
             old_size = interval.size
             self._rewrite_interval_contents(interval, replacements)
             self._rewrite_interval_symbolic_expressions(interval, replacements)
-            self._rewrite_live_register_offsets(interval, replacements)
+            self._rewrite_instruction_offsets(interval, replacements)
             self._rewrite_interval_blocks(interval, replacements)
             self._create_missing_skip_targets(interval, replacements)
             added_symexpr_offsets = self._add_replacement_symbolic_expressions(interval, replacements)
@@ -567,30 +567,36 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
         interval.symbolic_expressions = new_symexprs
 
     @staticmethod
-    def _rewrite_live_register_offsets(interval: gtirb.ByteInterval,
-                                      replacements: List[_Replacement]) -> None:
+    def _rewrite_instruction_offsets(interval: gtirb.ByteInterval,
+                                     replacements: List[_Replacement]) -> None:
         # This relaxation edits bytes directly, bypassing RewritingContext's
-        # split/join hooks. Keep only masks belonging to surviving instructions.
-        masks = _auxdata_offsetmap.live_register_sets.get(interval.module)
-        if masks is None:
-            return
+        # split/join hooks. CFI describes instruction boundaries, including the
+        # end of a procedure: an external BL expanded to ADRP/LDR/BLR must keep
+        # its whole call inside the FDE. Masks at replaced instructions expire;
+        # CFI at their start still describes the state before the replacement.
         starts = [replacement.offset for replacement in replacements]
         ends = [start + 4 for start in starts]
         deltas = [0]
         for replacement in replacements:
             deltas.append(deltas[-1] + replacement.delta)
-        for block in interval.blocks:
-            if block not in masks:
+        for table_def, remove_replaced in (
+                (_auxdata_offsetmap.live_register_sets, True),
+                (_auxdata_offsetmap.cfi_directives, False)):
+            table = table_def.get(interval.module)
+            if table is None:
                 continue
-            before_block = deltas[bisect_left(starts, block.offset)]
-            moved = {}
-            for displacement, mask in masks[block].items():
-                position = block.offset + displacement
-                index = bisect_right(ends, position)
-                if index < len(starts) and starts[index] <= position:
+            for block in interval.blocks:
+                if block not in table:
                     continue
-                moved[displacement + deltas[index] - before_block] = mask
-            masks[block] = moved
+                before_block = deltas[bisect_left(starts, block.offset)]
+                moved = {}
+                for displacement, value in table[block].items():
+                    position = block.offset + displacement
+                    index = bisect_right(ends, position)
+                    if remove_replaced and index < len(starts) and starts[index] <= position:
+                        continue
+                    moved[displacement + deltas[index] - before_block] = value
+                table[block] = moved
 
     @staticmethod
     def _rewrite_interval_blocks(interval: gtirb.ByteInterval, replacements: List[_Replacement]) -> None:

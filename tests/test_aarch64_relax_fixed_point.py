@@ -99,6 +99,25 @@ def build_skip_case():
 
 
 class AArch64RelaxFixedPointTests(unittest.TestCase):
+    def test_external_call_growth_keeps_cfi_after_the_complete_call(self):
+        module, interval, blocks = build_layout_growth_case()
+        start = ('.cfi_startproc', [], module.uuid)
+        state = ('.cfi_def_cfa_offset', [32], module.uuid)
+        end = ('.cfi_endproc', [], module.uuid)
+        module.aux_data['cfiDirectives'] = gtirb.AuxData({
+            gtirb.Offset(blocks[1], 0): [start],
+            gtirb.Offset(blocks[1], 4): [state],
+            gtirb.Offset(blocks[3], 4): [end],
+        }, 'mapping<Offset,sequence<tuple<string,sequence<int64_t>,UUID>>>')
+        AArch64Architecture().relax_conditional_branches(module, direct_pads={})
+        self.assertEqual(blocks[1].size, 12)
+        self.assertEqual(blocks[3].size, 12)
+        self.assertEqual(module.aux_data['cfiDirectives'].data, {
+            gtirb.Offset(blocks[1], 0): [start],
+            gtirb.Offset(blocks[1], 12): [state],
+            gtirb.Offset(blocks[3], 12): [end],
+        })
+
     def test_skip_labels_are_named_by_address_not_at_random(self):
         names = []
         for _ in range(2):

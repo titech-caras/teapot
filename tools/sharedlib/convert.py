@@ -45,6 +45,7 @@ NONLOCAL_JUMPS = {'longjmp', '_longjmp', 'siglongjmp', '__longjmp', '__siglongjm
                  'setcontext', '__setcontext', 'swapcontext', '__swapcontext'}
 UNWIND_UNSUPPORTED = {'__cxa_throw', '__cxa_rethrow', '__cxa_atexit',
                       '_Unwind_Resume'} | NONLOCAL_JUMPS
+EXECUTABLE_CXX_UNWIND = {'__cxa_throw', '__cxa_rethrow', '__cxa_atexit', '_Unwind_Resume'}
 CRT_WEAK = {'__gmon_start__', '_ITM_registerTMCloneTable',
             '_ITM_deregisterTMCloneTable', '__cxa_finalize'}
 RELOCS_X64 = {1, 6, 7, 8}  # 64, GLOB_DAT, JUMP_SLOT, RELATIVE; COPY is resolved separately.
@@ -522,11 +523,21 @@ RISCV_CFI_RELOCATIONS = {
     52: (1, 6, 'sub'), 53: (1, 6, 'set'),
     54: (1, 8, 'set'), 55: (2, 16, 'set'), 56: (4, 32, 'set'), 57: (4, 32, 'pcrel'),
 }
+# Clang's AArch64 personality/LSDA encoding can use PREL64, which pyelftools
+# does not implement. The other entries are its existing AArch64 CFI recipes.
+AARCH64_CFI_RELOCATIONS = {
+    257: (8, 64, 'set'), 258: (4, 32, 'set'),
+    260: (8, 64, 'pcrel'), 261: (4, 32, 'pcrel'),
+}
 
 
 def riscv_cfi_value(kind, value, symbol, addend, place):
     """Apply one supported psABI relocation, preserving unaffected field bits."""
-    _, bits, operation = RISCV_CFI_RELOCATIONS[kind]
+    return cfi_relocation_value(RISCV_CFI_RELOCATIONS[kind], value, symbol, addend, place)
+
+
+def cfi_relocation_value(recipe, value, symbol, addend, place):
+    _, bits, operation = recipe
     mask = (1 << bits) - 1
     operand = symbol + addend
     if operation == 'add':
@@ -541,16 +552,17 @@ def riscv_cfi_value(kind, value, symbol, addend, place):
 
 
 def eh_cfi_entries(elf, path):
-    """Read CFI without skipping the RV64 ET_REL relocation/validation step.
+    """Read CFI with the target's ET_REL relocations applied for validation.
 
-    pyelftools 0.32 has no RISC-V relocation recipes. Apply the limited CFI
+    pyelftools lacks RISC-V recipes and AArch64 PREL64. Apply the limited CFI
     recipes to a private in-memory section copy before invoking its decoder.
     Original ET_REL bytes/relocations are untouched and still go to the linker.
     ET_REL code addresses remain section-relative, as in other architectures;
     this is not a final executable load-address or unwind-execution proof.
     """
-    if elf['e_machine'] != 'EM_RISCV' or elf['e_type'] != 'ET_REL':
+    if elf['e_machine'] not in ('EM_RISCV', 'EM_AARCH64') or elf['e_type'] != 'ET_REL':
         return elf.get_dwarf_info().EH_CFI_entries()
+    recipes = RISCV_CFI_RELOCATIONS if elf['e_machine'] == 'EM_RISCV' else AARCH64_CFI_RELOCATIONS
     eh_index = elf.get_section_index('.eh_frame')
     if eh_index is None:
         return []
@@ -562,15 +574,15 @@ def eh_cfi_entries(elf, path):
         symbols = elf.get_section(relocations['sh_link'])
         for relocation in relocations.iter_relocations():
             kind, offset = relocation['r_info_type'], relocation['r_offset']
-            if not relocation.is_RELA() or kind not in RISCV_CFI_RELOCATIONS:
+            if not relocation.is_RELA() or kind not in recipes:
                 reject('UNSUPPORTED_CFI_RELOCATION', path, str(kind))
             # GNU ld 2.42 subtracts S before adding A for SUB relocations,
             # unlike the psABI's V-S-A. Assembler-produced CFI uses A=0 here.
             # Do not validate a different unwind table from what that linker
             # will emit for a hand-crafted/nonstandard nonzero SUB addend.
-            if RISCV_CFI_RELOCATIONS[kind][2] == 'sub' and relocation['r_addend'] != 0:
+            if recipes[kind][2] == 'sub' and relocation['r_addend'] != 0:
                 reject('UNSUPPORTED_CFI_RELOCATION', path, 'nonzero SUB addend')
-            width, _, _ = RISCV_CFI_RELOCATIONS[kind]
+            width, _, _ = recipes[kind]
             if offset < 0 or offset + width > len(data):
                 reject('INVALID_CFI_RELOCATION', path, 'field outside .eh_frame')
             if relocation['r_info_sym'] >= symbols.num_symbols():
@@ -587,8 +599,8 @@ def eh_cfi_entries(elf, path):
             else:
                 reject('UNRESOLVED_CFI_RELOCATION', path, symbol.name)
             value = int.from_bytes(data[offset:offset + width], 'little')
-            relocated = riscv_cfi_value(kind, value, address, relocation['r_addend'],
-                                       eh['sh_addr'] + offset)
+            relocated = cfi_relocation_value(recipes[kind], value, address, relocation['r_addend'],
+                                             eh['sh_addr'] + offset)
             data[offset:offset + width] = relocated.to_bytes(width, 'little')
     dwarf = elf.get_dwarf_info(relocate_dwarf_sections=False)
     dwarf.eh_frame_sec = dwarf.eh_frame_sec._replace(stream=io.BytesIO(data))
@@ -1173,6 +1185,11 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                        any(s['section'] != 'SHN_UNDEF' for s in lookup)):
             reject('RUNTIME_SYMBOL_LOOKUP', path, ', '.join(sorted(all_names & LOOKUP)))
         unsupported_unwind = set(UNWIND_UNSUPPORTED)
+        if role == 'executable':
+            # Executables retain their CRT, __dso_handle and init/fini arrays.
+            # DDisasm's symbolic LSDA and CFI follow the normal code through
+            # the same rewrite/print path used by whole-program Teapot.
+            unsupported_unwind -= EXECUTABLE_CXX_UNWIND
         if preserve_selected_lifecycle:
             unsupported_unwind.discard('__cxa_atexit')
         if preserve_nonlocal_jumps:
@@ -1185,7 +1202,8 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                        'selected Arm/RV GNU properties require an explicit preserved enforcement contract')
             if sec['sh_flags'] & 0x400:
                 reject('TLS_SECTION', path, sec.name)
-            unsupported_startup = sec.name in {'.gcc_except_table', '.ctors', '.dtors'} or \
+            unsupported_startup = sec.name in {'.ctors', '.dtors'} or \
+                (sec.name == '.gcc_except_table' and role != 'executable') or \
                 (sec.name == '.preinit_array' and not rv_executable)
             if unsupported_startup and sec['sh_size']:
                 reject('UNSUPPORTED_STARTUP_OR_UNWIND_SECTION', path, sec.name)
@@ -1209,7 +1227,16 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                      and symbol['type'] in ('STT_FUNC', 'STT_NOTYPE') and not symbol.get('version')))
                 if callback and role == 'selected':
                     result['executable_weak_callbacks'].append(symbol['name'])
-                if not crt_data_alias and not callback and (symbol['section'] != 'SHN_UNDEF' or
+                # GCC/Clang emit private COMDAT indirections for the CFI
+                # personality and LSDA types, and Clang's termination helper.
+                # Hidden executable definitions cannot be interposed by DSOs.
+                cxx_private = (role == 'executable' and symbol['visibility'] == 'STV_HIDDEN'
+                    and isinstance(symbol['section'], int) and (
+                        (symbol['type'] == 'STT_OBJECT' and symbol['size'] == 8 and
+                         (symbol['name'] == 'DW.ref.__gxx_personality_v0' or
+                          symbol['name'].startswith('DW.ref._ZTI'))) or
+                        (symbol['type'] == 'STT_FUNC' and symbol['name'] == '__clang_call_terminate')))
+                if not crt_data_alias and not callback and not cxx_private and (symbol['section'] != 'SHN_UNDEF' or
                         (not preserve_weak_imports and symbol['name'].split('@')[0] not in CRT_WEAK)):
                     reject('WEAK_BINDING', path, symbol['name'])
             if symbol['visibility'] not in ('STV_DEFAULT', 'STV_HIDDEN'):
