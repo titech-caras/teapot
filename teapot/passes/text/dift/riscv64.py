@@ -53,8 +53,8 @@ class RISCV64TextDiftPropagationLLVMPass(TextDiftLLVMBase):
         llvm.initialize_all_asmprinters()
         self.target_triple = target_triple
         self.TARGET_FEATURES = self.PURE_TARGET_FEATURES
-        self.target_machine = llvm.Target.from_triple(target_triple).create_target_machine(
-            features=self.TARGET_FEATURES, opt=3, codemodel="small", abiname="lp64")
+        self.target_machine = self._create_llvm_target_machine(
+            llvm.Target.from_triple(target_triple), features=self.TARGET_FEATURES, opt=3, codemodel="small", abiname="lp64")
         self._init_llvm_pass_manager()
 
     def _validate_function_asm(self, lines):
