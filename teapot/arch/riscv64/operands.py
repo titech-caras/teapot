@@ -152,7 +152,9 @@ class RISCV64OperandMixin:
 
     def _pcrel_address_snippet(self, addr_reg, symexpr: gtirb.SymAddrConst) -> str:
         if gtirb.SymbolicExpression.Attribute.GOT in symexpr.attributes:
-            modifier = "got_pcrel_hi"
+            # A TPREL GOT slot is an Initial-Exec thread-local reference.
+            modifier = ("tls_ie_pcrel_hi" if gtirb.SymbolicExpression.Attribute.TPREL in symexpr.attributes
+                        else "got_pcrel_hi")
         elif gtirb.SymbolicExpression.Attribute.TLSGD in symexpr.attributes:
             modifier = "tls_gd_pcrel_hi"
         elif (
@@ -233,6 +235,12 @@ class RISCV64OperandMixin:
                 {gtirb.SymbolicExpression.Attribute.PCREL,
                  gtirb.SymbolicExpression.Attribute.HI}.issubset(mem_symexpr.attributes)):
             return self._pcrel_address_snippet(addr_reg, mem_symexpr)
+        if (
+                isinstance(mem_symexpr, gtirb.SymAddrConst) and
+                {gtirb.SymbolicExpression.Attribute.TPREL,
+                 gtirb.SymbolicExpression.Attribute.LO}.issubset(mem_symexpr.attributes)):
+            # A Local-Exec access at a TP offset of a thread-local variable.
+            return f"addi {addr_reg}, tp, %tprel_lo({self._symbolic_reference(mem_symexpr)})\n"
         if (
                 isinstance(mem_symexpr, gtirb.SymAddrConst) and
                 gtirb.SymbolicExpression.Attribute.LO in mem_symexpr.attributes and

@@ -34,7 +34,7 @@ FROM scratch AS ddisasm-src
 ADD --keep-git-dir=true https://github.com/lin-toto/ddisasm.git#ec9215ac4bb37a2c27463dca76c4ecef65d7b8bb /
 
 FROM scratch AS rewriting-src
-ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-rewriting.git#f88ce32e724be4bb5cdc5126b8be96ebc9882bc7 /
+ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-rewriting.git#f848f7165b2fb0349e8c2a8a616b01898cce58bb /
 
 FROM --platform=linux/amd64 ubuntu:24.04 AS frontend-build-base
 ENV DEBIAN_FRONTEND=noninteractive
@@ -206,7 +206,7 @@ COPY --from=rewriting-src / /tmp/gtirb-rewriting/
 # setuptools-scm cannot derive gtirb-rewriting's version. The fallback uses the
 # inspected public version and a checked prefix of the pinned Git revision;
 # tagged builds may emit a different abbreviation length for that same revision.
-ARG GTIRB_REWRITING_VERSION=0.4.2.dev19+gf88ce32
+ARG GTIRB_REWRITING_VERSION=0.4.2.dev20+gf848f71
 # The fork stages, the requirements.txt pins and the version above must agree, or
 # the image installs other forks than `pip install -r requirements.txt` would.
 # Only a stage's Git HEAD is compared, not its working tree. A stage without

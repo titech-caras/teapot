@@ -52,21 +52,30 @@ class ExecutableTlsTests(unittest.TestCase):
         with self.assertRaisesRegex(convert.Unsupported, '^TLS_SECTION'):
             convert.inspect(self.root / 'libprovider.so', 'selected')
 
-    def test_dynamic_tls_models_are_refused(self):
-        # Turn the executable's IE GOT relocation into a General-Dynamic DTPMOD64.
+    def patched_ie_relocation(self, name, entry):
+        """The executable with its IE GOT relocation replaced by entry(offset, info, addend)."""
         original = self.executable('main')
-        patched = self.root / 'dtpmod'
         data = bytearray(original.read_bytes())
         with original.open('rb') as stream:
             elf = ELFFile(stream)
             dyn = elf.get_section_by_name('.rela.dyn')
             index = next(i for i, r in enumerate(dyn.iter_relocations()) if r['r_info_type'] == 18)
-            offset = dyn['sh_offset'] + index * dyn['sh_entsize'] + 8
-        info = struct.unpack_from('<Q', data, offset)[0]
-        struct.pack_into('<Q', data, offset, (info & ~0xffffffff) | 16)
-        patched.write_bytes(bytes(data))
+            position = dyn['sh_offset'] + index * dyn['sh_entsize']
+        struct.pack_into('<QQq', data, position, *entry(*struct.unpack_from('<QQq', data, position)))
+        (self.root / name).write_bytes(bytes(data))
+        return self.root / name
+
+    def test_dynamic_tls_models_are_refused(self):
+        # A General-Dynamic DTPMOD64 in place of the IE GOT relocation.
+        patched = self.patched_ie_relocation('dtpmod', lambda o, i, a: (o, (i & ~0xffffffff) | 16, a))
         with self.assertRaisesRegex(convert.Unsupported, '^UNSUPPORTED_TLS_MODEL'):
             convert.inspect(patched, 'executable')
+
+    def test_only_an_all_zero_none_relocation_is_admitted(self):
+        # GNU ld leaves an all-zero R_*_NONE for an IE GOT slot it resolved statically.
+        convert.inspect(self.patched_ie_relocation('none', lambda o, i, a: (0, 0, 0)), 'executable')
+        with self.assertRaisesRegex(convert.Unsupported, '^UNSUPPORTED_RELOCATION'):
+            convert.inspect(self.patched_ie_relocation('none-at', lambda o, i, a: (o, 0, 0)), 'executable')
 
     @unittest.skipUnless(shutil.which('aarch64-linux-gnu-gcc'), 'requires an AArch64 compiler')
     def test_section_anchors_are_not_variables(self):

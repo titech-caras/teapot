@@ -1328,7 +1328,11 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                     reject('UNSUPPORTED_TLS_MODEL', path, 'dynamic TLS relocation {} (General/Local-Dynamic or '
                            'TLSDESC); only Local-Exec and Initial-Exec are supported'.format(rtype))
                 elif rtype not in architecture['relocations'] and not (
-                        role == 'executable' and rtype == architecture['tls_ie']):
+                        role == 'executable' and rtype == architecture['tls_ie']) and not (
+                        # GNU ld leaves an all-zero R_*_NONE for an Initial-Exec
+                        # GOT slot it resolved statically; the loader ignores it.
+                        role == 'executable' and rtype == 0 and not relocation['r_offset']
+                        and not relocation['r_info'] and not relocation.entry.get('r_addend', 0)):
                     reject('UNSUPPORTED_RELOCATION', path, str(rtype))
                 relocations[relocation['r_offset']] = dict(relocation.entry)
                 if machine == 'EM_AARCH64' and any(
