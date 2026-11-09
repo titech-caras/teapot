@@ -424,6 +424,10 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     recorded = ["key.json", "lift.gtirb", "instrumented.gtirb", "raw.S", "component.o",
                 "selected-version-bindings.json", "compaction.json",
                 "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json"]
+    if isa == 'RISCV64':
+        from teapot.arch.riscv64.relocation_audit import audit_branch_relocations
+        dump(directory / 'branch-range-audit.json', audit_branch_relocations(directory / 'component.o'))
+        recorded.append('branch-range-audit.json')
     if assembly.name != "raw.S":
         recorded.append(assembly.name)
     if args.preserve_selected_lifecycle:
