@@ -45,7 +45,7 @@ class ExecutableTlsTests(unittest.TestCase):
         record = convert.inspect(self.executable('main'), 'executable')
         layout = record['tls_layout']
         self.assertEqual((layout['filesz'], layout['memsz']), (8, 12))
-        self.assertEqual({name for name, _ in layout['symbols']}, {'local_init', 'local_zero', 'own_ie'})
+        self.assertEqual({name for name, _, _ in layout['symbols']}, {'local_init', 'local_zero', 'own_ie'})
         self.assertEqual(record['relocation_types'].get(18), 1)  # R_X86_64_TPOFF64 for external_tls
 
     def test_selected_library_tls_stays_refused(self):
@@ -91,9 +91,25 @@ class ExecutableTlsTests(unittest.TestCase):
             names = {s.name for s in elf.get_section_by_name('.symtab').iter_symbols() if s['st_info']['type'] == 'STT_TLS'}
             layout = convert.tls_layout(elf)
         self.assertTrue(any(name.startswith('.LANCHOR') for name in names))
-        kept = {name for name, _ in layout['symbols']}
+        kept = {name for name, _, _ in layout['symbols']}
         self.assertLessEqual({'local_init', 'local_zero', 'own_ie'}, kept)
         self.assertFalse(any(name.startswith('.L') for name in kept))
+
+    def test_disambiguated_duplicate_names_keep_the_layout(self):
+        # Two files each define a static __thread "dup"; the frontend renames
+        # the second one dup_disambig_<address>_<n> in the reconstruction.
+        def build(name, second):
+            (self.root / 'one.c').write_text('static __thread int dup = 1; int one(void) { return ++dup; }\n')
+            (self.root / 'two.c').write_text(f'static __thread int {second} = 2; int two(void) {{ return ++{second}; }}\n'
+                                             'int one(void); int main(void) { return one() + two(); }\n')
+            output = self.root / name
+            subprocess.run(['gcc', '-O2', '-no-pie', str(self.root / 'one.c'), str(self.root / 'two.c'), '-o', str(output)],
+                           check=True, capture_output=True)
+            return output
+        record = convert.inspect(build('dup', 'dup'), 'executable')
+        self.assertEqual([name for name, _, _ in record['tls_layout']['symbols']], ['dup', 'dup'])
+        with build('renamed', 'dup_disambig_0x405004_0').open('rb') as stream:
+            convert.validate_linked_tls(ELFFile(stream), record)
 
     def test_linked_layout_must_match(self):
         original = self.executable('main')
