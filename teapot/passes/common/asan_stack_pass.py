@@ -38,7 +38,7 @@ class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
         self.visit_functions(functions, self.section)
 
     def visit_function(self, function: Function):
-        if any(name == "main" for name in function_symbol_names(function)) or is_blacklisted_function(function):
+        if any(name == "main" for name in function_symbol_names(function)) or is_blacklisted_function(function, getattr(self, "ifunc_resolver_index", None)):
             return
 
         if not self.arch.return_address_is_stack_resident():

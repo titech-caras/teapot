@@ -248,7 +248,7 @@ class TransientDiftReplayMixin:
 
     def visit_function(self, function):
         # Blacklisting suppresses propagation, not the existing gadget checks.
-        self.propagate = not is_blacklisted_function(function)
+        self.propagate = not is_blacklisted_function(function, getattr(self, "ifunc_resolver_index", None))
         InstVisitorPassMixin.visit_function(self, function)
 
     def visit_code_block(self, block, function=None):

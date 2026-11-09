@@ -190,7 +190,7 @@ class TextIndirectBranchTransformPass(VisitorPassMixin):
         return callers
 
     def visit_function(self, function: Function):
-        if is_blacklisted_function(function):
+        if is_blacklisted_function(function, getattr(self, "ifunc_resolver_index", None)):
             return
 
         if self.arch.indirect_transform_uses_live_registers() and self.reg_manager is not None:

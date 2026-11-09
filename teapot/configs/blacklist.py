@@ -43,7 +43,20 @@ def function_symbol_names(function):
     return names
 
 
-def is_gnu_ifunc_resolver(function) -> bool:
+def ifunc_resolver_index(module):
+    """Snapshot IFUNC referents for one pass, before any patches are applied.
+
+    Rebuild at begin_module: both symbol metadata and referents can change
+    between passes. No snapshot is reused by a subsequent pass invocation.
+    """
+    info = module.aux_data.get("elfSymbolInfo")
+    blocks = frozenset(getattr(symbol, "referent", None)
+                       for symbol, row in (info.data.items() if info else ())
+                       if len(row) > 1 and row[1] == "GNU_IFUNC")
+    return module, blocks
+
+
+def is_gnu_ifunc_resolver(function, resolver_index=None) -> bool:
     """Return whether an ELF GNU_IFUNC symbol resolves through this function.
 
     IFUNC resolvers run while the dynamic loader is still applying
@@ -62,20 +75,14 @@ def is_gnu_ifunc_resolver(function) -> bool:
     if module is None:
         return False
 
-    elf_symbol_info = module.aux_data.get("elfSymbolInfo")
-    if elf_symbol_info is None:
-        return False
-
-    for symbol, info in elf_symbol_info.data.items():
-        if (getattr(symbol, "referent", None) in entry_blocks and
-                len(info) > 1 and info[1] == "GNU_IFUNC"):
-            return True
-    return False
+    if resolver_index is None or resolver_index[0] is not module:
+        resolver_index = ifunc_resolver_index(module)
+    return bool(entry_blocks & resolver_index[1])
 
 
-def is_blacklisted_function(function) -> bool:
+def is_blacklisted_function(function, resolver_index=None) -> bool:
     return (any(is_blacklisted_function_name(name) for name in function_symbol_names(function)) or
-            is_gnu_ifunc_resolver(function))
+            is_gnu_ifunc_resolver(function, resolver_index))
 
 
 # These preserve rollback's fault handlers, independently of DIFT being enabled.
