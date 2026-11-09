@@ -1088,6 +1088,8 @@ def frontend_argv(args, item, irpath):
     command = [args.ddisasm, item['path'], '--ir', irpath, '-j', str(args.jobs)]
     if args.allow_ambiguous_data_pointers:
         command.append('--allow-ambiguous-data-pointers')
+    if getattr(args, 'relocation_complete_data', False):
+        command.append('--relocation-complete-data')
     return command
 
 
@@ -2093,6 +2095,8 @@ def main():
                         help='explicitly retain executable-defined weak function callbacks after full binding-closure validation')
     parser.add_argument('--allow-runtime-symbol-lookup', action='store_true', default=False,
                         help='allow executable/selected-DSO loader imports; dynamically loaded code stays uninstrumented')
+    parser.add_argument('--relocation-complete-data', action='store_true', default=False,
+                        help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
     parser.add_argument('--source-provenance', default='{}',
@@ -2149,6 +2153,7 @@ def main():
             'allow_executable_weak_callbacks': args.allow_executable_weak_callbacks,
             'allow_runtime_symbol_lookup': args.allow_runtime_symbol_lookup,
             'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers,
+            "relocation_complete_data": getattr(args, "relocation_complete_data", False),
             'executable': executable['sha256'],
             'selected_order': [(i['soname'], i['sha256']) for i in selected],
             'external_order': [(i['soname'], i['sha256']) for i in external],
@@ -2162,6 +2167,7 @@ def main():
         manifest = {'contract': CONTRACT, 'script_sha256': sha(__file__),
                     'allow_runtime_symbol_lookup': args.allow_runtime_symbol_lookup,
                     'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers,
+                    "relocation_complete_data": getattr(args, "relocation_complete_data", False),
                     'executable': executable, 'selected': selected, 'external': external,
                     'selected_dependency_order': [item['soname'] for item in selected],
                     'selected_initialization_order': initialization_order,
@@ -2235,6 +2241,7 @@ def main():
             dump(args.out / 'result.json', {'status': 'ordinary_link_ready_not_yet_behavior_verified',
                 'allow_runtime_symbol_lookup': args.allow_runtime_symbol_lookup,
                 'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers,
+                "relocation_complete_data": getattr(args, "relocation_complete_data", False),
                 'elf_type': elf['e_type'], 'needed': needed,
                 'monolith_sha256': sha(output), 'archive_sha256': sha(archive),
                 'archive_members': [{'name': p.name, 'sha256': sha(p), 'type': 'ET_REL'} for p in members]})

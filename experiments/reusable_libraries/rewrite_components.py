@@ -437,6 +437,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     result = {"component_id": component_id, "role": item["role"], "input_sha256": item["sha256"],
               "allow_runtime_symbol_lookup": item.get("allow_runtime_symbol_lookup", False),
               "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
+              "relocation_complete_data": getattr(args, "relocation_complete_data", False),
               "allow_executable_weak_callbacks": args.allow_executable_weak_callbacks,
               "executable_weak_callbacks": sorted(item.get('executable_weak_callbacks', ())),
               **mode_metadata(isa, args.mode, args.target_identification),
@@ -548,6 +549,8 @@ def main():
                         help="explicitly retain executable weak callbacks after full binding-closure validation")
     parser.add_argument('--allow-runtime-symbol-lookup', action='store_true', default=False,
                         help='allow executable/selected-DSO loader imports; dynamically loaded code stays uninstrumented')
+    parser.add_argument('--relocation-complete-data', action='store_true', default=False,
+                        help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
     args = parser.parse_args()
@@ -636,6 +639,7 @@ def main():
                "conversion_options": conversion_options,
                "allow_runtime_symbol_lookup": args.allow_runtime_symbol_lookup,
                "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
+               "relocation_complete_data": getattr(args, "relocation_complete_data", False),
                "dift_layout": args.mode_layout, 'isa': isa,
                'component_targets_sha256': sha(args.teapot / 'experiments/reusable_libraries/targets.py'),
                'pointer_contract_producer_sha256': sha(args.teapot / 'tools/sharedlib/aarch64_return_abi.py')}
@@ -666,6 +670,7 @@ def main():
                                            "loaded modules are uninstrumented; merged selected definitions need not be discoverable"
                                            if args.allow_runtime_symbol_lookup else "no alternate runtime symbol lookup"),
                                        "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
+                                       "relocation_complete_data": getattr(args, "relocation_complete_data", False),
                                        **mode_metadata(isa, args.mode, args.target_identification),
                                        "runtime_contract": contract_identity(args.contract),
                                        "link_support": link_support,
@@ -680,6 +685,7 @@ def main():
     print(json.dumps({"components": len(components), "cache_hits": sum(c["cache_hit"] for c in components),
                       "allow_runtime_symbol_lookup": args.allow_runtime_symbol_lookup,
                       "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
+                      "relocation_complete_data": getattr(args, "relocation_complete_data", False),
                       "total_guards": total_guards}), flush=True)
 
 
