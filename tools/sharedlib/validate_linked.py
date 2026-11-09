@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Validate loader COPY destinations and executable exports after component linking."""
+"""Validate loader COPY destinations, executable exports and the TLS layout after component linking."""
 import argparse
 import json
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
-from tools.sharedlib.convert import validate_linked_copies, validate_linked_executable_exports
+from tools.sharedlib.convert import validate_linked_copies, validate_linked_executable_exports, validate_linked_tls
 
 
 def main():
@@ -19,6 +19,7 @@ def main():
         elf = ELFFile(stream)
         validate_linked_copies(elf, executable)
         validate_linked_executable_exports(elf, executable)
+        validate_linked_tls(elf, executable)
 
 
 if __name__ == '__main__':

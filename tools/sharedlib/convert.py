@@ -52,14 +52,19 @@ RELOCS_X64 = {1, 6, 7, 8}  # 64, GLOB_DAT, JUMP_SLOT, RELATIVE; COPY is resolved
 ARCHITECTURES = {
     'EM_X86_64': {'name': 'x64', 'relocations': RELOCS_X64, 'copy': 5,
                  'relative': 8, 'got': 6, 'plt': 7, 'emulation': 'elf_x86_64',
-                 'interpreter': '/lib64/ld-linux-x86-64.so.2'},
+                 'interpreter': '/lib64/ld-linux-x86-64.so.2', 'tls_ie': 18, 'tls_dynamic': {16, 17, 36}},
     'EM_AARCH64': {'name': 'aarch64', 'relocations': {257, 1025, 1026, 1027},
                    'copy': 1024, 'relative': 1027, 'got': 1025, 'plt': 1026,
-                   'emulation': 'aarch64linux', 'interpreter': '/lib/ld-linux-aarch64.so.1'},
+                   'emulation': 'aarch64linux', 'interpreter': '/lib/ld-linux-aarch64.so.1',
+                   'tls_ie': 1030, 'tls_dynamic': {1028, 1029, 1031}},
     'EM_RISCV': {'name': 'riscv64', 'relocations': {2, 3, 5}, 'copy': 4,
                  'relative': 3, 'got': 2, 'plt': 5, 'emulation': 'elf64lriscv',
-                 'interpreter': '/lib/ld-linux-riscv64-lp64d.so.1'},
+                 'interpreter': '/lib/ld-linux-riscv64-lp64d.so.1', 'tls_ie': 11, 'tls_dynamic': {6, 7, 8, 9, 12}},
 }
+# An executable's own thread-local storage uses the Local-Exec and Initial-Exec
+# models only: 'tls_ie' is the TP-offset GOT relocation of an IE access.
+# General/Local-Dynamic and TLSDESC ('tls_dynamic': DTPMOD, DTPREL/DTPOFF and
+# TLSDESC relocations) are refused; shared objects with TLS stay external.
 
 # Known x64 glibc/GCC CRT bodies. Only RIP-relative operands and cross-function
 # branch displacements vary; their actual targets are checked separately. This
@@ -1235,7 +1240,7 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
             if machine != 'EM_X86_64' and sec.name == '.note.gnu.property' and sec['sh_size']:
                 reject('UNSUPPORTED_PROPERTY_CONTRACT', path,
                        'selected Arm/RV GNU properties require an explicit preserved enforcement contract')
-            if sec['sh_flags'] & 0x400:
+            if sec['sh_flags'] & 0x400 and role != 'executable':
                 reject('TLS_SECTION', path, sec.name)
             unsupported_startup = sec.name in {'.ctors', '.dtors'} or \
                 (sec.name == '.gcc_except_table' and role != 'executable') or \
@@ -1247,7 +1252,7 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
         for symbol in symbols + static:
             if symbol['type'] in ('STT_GNU_IFUNC', 'STT_LOOS'):
                 reject('IFUNC_SYMBOL', path, symbol['name'])
-            if symbol['type'] == 'STT_TLS':
+            if symbol['type'] == 'STT_TLS' and role != 'executable':
                 reject('TLS_SYMBOL', path, symbol['name'])
             if symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS') and not (
                     role == 'executable' and symbol['type'] == 'STT_OBJECT'
@@ -1319,7 +1324,11 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                     symbol = copy_relocation_symbol(elf, sec, relocation, symbols, path, role)
                     result.setdefault('copy_relocations', []).append({
                         'address': relocation['r_offset'], 'symbol': symbol})
-                elif rtype not in architecture['relocations']:
+                elif rtype in architecture['tls_dynamic']:
+                    reject('UNSUPPORTED_TLS_MODEL', path, 'dynamic TLS relocation {} (General/Local-Dynamic or '
+                           'TLSDESC); only Local-Exec and Initial-Exec are supported'.format(rtype))
+                elif rtype not in architecture['relocations'] and not (
+                        role == 'executable' and rtype == architecture['tls_ie']):
                     reject('UNSUPPORTED_RELOCATION', path, str(rtype))
                 relocations[relocation['r_offset']] = dict(relocation.entry)
                 if machine == 'EM_AARCH64' and any(
@@ -1463,7 +1472,39 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                 reject('UNWIND_DECODE', path, str(error))
         result['static_symbols'] = static
         result['input_data_regions'] = arm64_input_data_regions(elf, static)
+        layout = tls_layout(elf)
+        if layout:
+            result['tls_layout'] = layout
         return result
+
+
+def tls_layout(elf):
+    """The thread-pointer offsets of an executable's TLS block: PT_TLS sizes,
+    alignment and start misalignment, its initialization image, and every
+    defined TLS symbol's template offset. Equal layouts give every variable the
+    same TP offset, so numeric TP offsets in code stay valid."""
+    segment = next((s for s in elf.iter_segments() if s['p_type'] == 'PT_TLS'), None)
+    if segment is None:
+        return None
+    symtab = elf.get_section_by_name('.symtab')
+    symbols = sorted([s.name, s['st_value']] for s in (symtab.iter_symbols() if symtab else ())
+                     if s['st_info']['type'] == 'STT_TLS' and s['st_shndx'] != 'SHN_UNDEF')
+    return {'filesz': segment['p_filesz'], 'memsz': segment['p_memsz'], 'align': segment['p_align'],
+            'misalignment': segment['p_vaddr'] % max(segment['p_align'], 1),
+            'image_sha256': hashlib.sha256(segment.data()).hexdigest(), 'symbols': symbols}
+
+
+def validate_linked_tls(elf, executable):
+    """The final link must keep the executable's TLS layout: no TLS of the
+    runtime or sanitizer joins its block, and no variable moves. The
+    reconstruction may add symbols (_TLS_MODULE_BASE_), never move one."""
+    original, linked = executable.get('tls_layout'), tls_layout(elf)
+    same = (original is None) == (linked is None)
+    if original and linked:
+        missing = Counter(map(tuple, original['symbols'])) - Counter(map(tuple, linked['symbols']))
+        same = not missing and all(original[k] == linked[k] for k in original if k != 'symbols')
+    if not same:
+        raise ValueError('linked TLS layout differs from the original executable: {} != {}'.format(linked, original))
 
 
 def validate_closure(executable, selected, external):
