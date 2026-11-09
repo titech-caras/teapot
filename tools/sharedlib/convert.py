@@ -1487,8 +1487,11 @@ def tls_layout(elf):
     if segment is None:
         return None
     symtab = elf.get_section_by_name('.symtab')
+    # .L names are assembler-local labels kept by --emit-relocs (GCC's .LANCHOR
+    # section anchors), not variables; the reconstruction drops them.
     symbols = sorted([s.name, s['st_value']] for s in (symtab.iter_symbols() if symtab else ())
-                     if s['st_info']['type'] == 'STT_TLS' and s['st_shndx'] != 'SHN_UNDEF')
+                     if s['st_info']['type'] == 'STT_TLS' and s['st_shndx'] != 'SHN_UNDEF'
+                     and not s.name.startswith('.L'))
     return {'filesz': segment['p_filesz'], 'memsz': segment['p_memsz'], 'align': segment['p_align'],
             'misalignment': segment['p_vaddr'] % max(segment['p_align'], 1),
             'image_sha256': hashlib.sha256(segment.data()).hexdigest(), 'symbols': symbols}

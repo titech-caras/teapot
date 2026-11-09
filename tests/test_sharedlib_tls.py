@@ -68,6 +68,24 @@ class ExecutableTlsTests(unittest.TestCase):
         with self.assertRaisesRegex(convert.Unsupported, '^UNSUPPORTED_TLS_MODEL'):
             convert.inspect(patched, 'executable')
 
+    @unittest.skipUnless(shutil.which('aarch64-linux-gnu-gcc'), 'requires an AArch64 compiler')
+    def test_section_anchors_are_not_variables(self):
+        # GCC's AArch64 .LANCHOR section anchors stay in .symtab with --emit-relocs.
+        source = self.root / 'anchors.c'
+        source.write_text(EXECUTABLE.replace('EXTRA', '').replace('external_tls', '0').replace(
+            'extern __thread int 0 __attribute__((tls_model("initial-exec")));', ''))
+        output = self.root / 'anchors'
+        subprocess.run(['aarch64-linux-gnu-gcc', '-O2', '-no-pie', '-Wl,--emit-relocs', str(source), '-o', str(output)],
+                       check=True, capture_output=True)
+        with output.open('rb') as stream:
+            elf = ELFFile(stream)
+            names = {s.name for s in elf.get_section_by_name('.symtab').iter_symbols() if s['st_info']['type'] == 'STT_TLS'}
+            layout = convert.tls_layout(elf)
+        self.assertTrue(any(name.startswith('.LANCHOR') for name in names))
+        kept = {name for name, _ in layout['symbols']}
+        self.assertLessEqual({'local_init', 'local_zero', 'own_ie'}, kept)
+        self.assertFalse(any(name.startswith('.L') for name in kept))
+
     def test_linked_layout_must_match(self):
         original = self.executable('main')
         record = convert.inspect(original, 'executable')

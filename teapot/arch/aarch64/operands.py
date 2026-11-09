@@ -194,6 +194,10 @@ class AArch64OperandMixin:
             return None
         if gtirb.SymbolicExpression.Attribute.LO12 not in symexpr.attributes:
             return None
+        if gtirb.SymbolicExpression.Attribute.TPREL in symexpr.attributes:
+            # An Initial-Exec GOT slot (:gottprel_lo12:) has no ADD relocation.
+            # Keep the encoded page offset; the slot's GOT page holds no tags.
+            return None
 
         disp = f":lo12:{symexpr.symbol.name}"
         if symexpr.offset > 0:
