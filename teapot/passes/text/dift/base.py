@@ -21,6 +21,7 @@ from teapot.configs.runtime import (
 )
 from teapot.configs.slots import ScratchpadSlots
 from teapot.passes.common.dift.base import DiftPassBase
+from teapot.passes.text.dift.llvm_compile_worker import compile_assembly
 
 
 TEXT_DIFT_CAPTURE_SCRATCH_SAVE_OFFSET = ScratchpadSlots.TEXT_DIFT_CAPTURE_SCRATCH_SAVE
@@ -109,11 +110,7 @@ class TextDiftLLVMBase(DiftPassBase):
         if key in _LLVM_ASSEMBLY_CACHE:
             _LLVM_ASSEMBLY_CACHE.move_to_end(key)
             return _LLVM_ASSEMBLY_CACHE[key]
-        module = self._parse_and_optimize_llvm(ir)
-        try:
-            assembly = self.target_machine.emit_assembly(module)
-        finally:
-            module.close()
+        assembly = compile_assembly(ir, self._llvm_target_key, pipeline)
         _LLVM_ASSEMBLY_CACHE[key] = assembly
         if len(_LLVM_ASSEMBLY_CACHE) > _LLVM_ASSEMBLY_CACHE_LIMIT:
             _LLVM_ASSEMBLY_CACHE.popitem(last=False)

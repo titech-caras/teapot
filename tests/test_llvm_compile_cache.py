@@ -21,11 +21,11 @@ class LLVMCompileCacheTests(unittest.TestCase):
 
     def test_exact_reuse_across_instances_and_pipeline_changes(self):
         first, second = self.compiler(), self.compiler()
-        with patch.object(first, '_parse_and_optimize_llvm', wraps=first._parse_and_optimize_llvm) as parse:
+        with patch.object(base, 'compile_assembly', wraps=base.compile_assembly) as parse:
             expected = first._compile_llvm_assembly(IR)
             self.assertEqual(first._compile_llvm_assembly(IR), expected)
             self.assertEqual(parse.call_count, 1)
-        with patch.object(second, '_parse_and_optimize_llvm', wraps=second._parse_and_optimize_llvm) as parse:
+        with patch.object(base, 'compile_assembly', wraps=base.compile_assembly) as parse:
             self.assertEqual(second._compile_llvm_assembly(IR), expected)
             self.assertEqual(parse.call_count, 0)
             second._compile_llvm_assembly(IR + '\n')
@@ -42,7 +42,7 @@ class LLVMCompileCacheTests(unittest.TestCase):
             module = obj._parse_and_optimize_llvm(IR)
             expected = obj.target_machine.emit_assembly(module)
             module.close()
-            with patch.object(obj, '_parse_and_optimize_llvm', wraps=obj._parse_and_optimize_llvm) as parse:
+            with patch.object(base, 'compile_assembly', wraps=base.compile_assembly) as parse:
                 self.assertEqual(obj._compile_llvm_assembly(IR), expected)
                 self.assertEqual(parse.call_count, 1)
         self.assertEqual(len(base._LLVM_ASSEMBLY_CACHE), 4)
@@ -52,7 +52,7 @@ class LLVMCompileCacheTests(unittest.TestCase):
         with patch.object(base, '_LLVM_ASSEMBLY_CACHE_LIMIT', 1):
             expected = obj._compile_llvm_assembly(IR)
             obj._compile_llvm_assembly(IR + '\n')
-            with patch.object(obj, '_parse_and_optimize_llvm', wraps=obj._parse_and_optimize_llvm) as parse:
+            with patch.object(base, 'compile_assembly', wraps=base.compile_assembly) as parse:
                 self.assertEqual(obj._compile_llvm_assembly(IR), expected)
                 self.assertEqual(parse.call_count, 1)
             self.assertEqual(len(base._LLVM_ASSEMBLY_CACHE), 1)
