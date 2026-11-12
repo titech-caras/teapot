@@ -11,7 +11,7 @@ from gtirb_rewriting import Assembler
 from elftools.elf.elffile import ELFFile
 
 from teapot.arch.aarch64.architecture import AArch64Architecture
-from teapot.arch.aarch64.transfer_audit import audit_transfers
+from teapot.arch.aarch64.transfer_audit import audit_binary, audit_transfers
 from teapot.passes.common.aarch64_preserving_transfers import TRANSFER_SLOT
 from teapot.preprocess.copy_section import set_elf_section_properties
 
@@ -162,6 +162,20 @@ class PreservingTransfersTests(unittest.TestCase):
                         self.assertTrue(thunks, 'must reproduce an actual linker veneer')
                     ran = subprocess.run([qemu, str(path)], capture_output=True, timeout=10)
                     self.assertEqual(ran.returncode, 0 if fixed else 1, ran.stderr)
+                    original = path.read_bytes()
+                    if fixed:
+                        report = audit_binary(path, strip_relocs=True)
+                        self.assertTrue(report['removed_static_relocation_sections'])
+                        self.assertLess(path.stat().st_size, len(original))
+                        ran = subprocess.run([qemu, str(path)], capture_output=True, timeout=10)
+                        self.assertEqual(ran.returncode, 0, ran.stderr)
+                        with path.open('rb') as stream:
+                            with self.assertRaisesRegex(ValueError, 'requires final linking with --emit-relocs'):
+                                audit_transfers(ELFFile(stream))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'without an IP restore'):
+                            audit_binary(path, strip_relocs=True)
+                        self.assertEqual(path.read_bytes(), original)
 
 
 if __name__ == '__main__':

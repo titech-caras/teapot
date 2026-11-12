@@ -2,7 +2,9 @@
 import argparse
 from bisect import bisect_right
 import json
+import shutil
 import struct
+import subprocess
 
 from elftools.elf.elffile import ELFFile
 
@@ -83,12 +85,30 @@ def audit_transfers(elf):
             'register_neutral_island_paths': islands, 'instrumented_ranges': ranges}
 
 
+def audit_binary(path, *, strip_relocs=False):
+    """Audit first, then optionally remove only non-loaded link-time relocations."""
+    with open(path, 'rb') as stream:
+        elf = ELFFile(stream)
+        result = audit_transfers(elf)
+        sections = [section.name for section in elf.iter_sections()
+                    if section['sh_type'] == 'SHT_RELA' and not section['sh_flags'] & 2]
+    if strip_relocs and 'instrumented_ranges' in result and sections:
+        objcopy = shutil.which('aarch64-linux-gnu-objcopy') or shutil.which('llvm-objcopy')
+        if objcopy is None:
+            raise RuntimeError('stripping audited relocations requires AArch64 or LLVM objcopy')
+        subprocess.run([objcopy, *('--remove-section=' + name for name in sections),
+                        str(path)], check=True)
+        result['removed_static_relocation_sections'] = sections
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--strip-relocs', action='store_true',
+                        help='Remove non-loaded link-time relocations after the audit passes')
     parser.add_argument('binary')
     args = parser.parse_args()
-    with open(args.binary, 'rb') as stream:
-        print(json.dumps(audit_transfers(ELFFile(stream)), indent=2))
+    print(json.dumps(audit_binary(args.binary, strip_relocs=args.strip_relocs), indent=2))
 
 
 if __name__ == '__main__':
