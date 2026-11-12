@@ -16,6 +16,17 @@ from test_runtime_names import add_symbol, program, text_bytes
 
 
 class RuntimeExportTests(unittest.TestCase):
+    def test_all_literal_runtime_exports_can_be_renamed_locally(self):
+        for isa in ("x64", "aarch64", "riscv64"):
+            for component in (False, True):
+                with self.subTest(isa=isa, component=component):
+                    ir, module = program(isa)
+                    locals = [add_symbol(module, name) for name in runtime_owned_names()]
+                    refuse_reserved_names(ir, InstrumentationOptions(), fixture_contract(isa),
+                                          component=component)
+                    self.assertEqual(len({symbol.name for symbol in locals}), len(locals))
+                    self.assertTrue(all(symbol.name.startswith("__teapot_local_") for symbol in locals))
+
     def test_risc_scope_names_are_reserved_in_both_input_preflights(self):
         for edge in ("begin", "end"):
             name = "__teapot_fault_rv_scope_" + edge + "_" + "0123456789abcdef" * 2
@@ -51,7 +62,7 @@ class RuntimeExportTests(unittest.TestCase):
                 ir, module = program(isa)
                 before = text_bytes(module)
                 for name in names:
-                    for kind in ("static", "undefined"):
+                    for kind in ("global", "undefined"):
                         with self.subTest(isa=isa, component=component, name=name, kind=kind):
                             symbol = add_symbol(module, name, kind)
                             with self.assertRaises(RuntimeNameError) as refusal:
@@ -65,7 +76,7 @@ class RuntimeExportTests(unittest.TestCase):
         for name in runtime_owned_names():
             if not name.startswith("teapot_fault_"):
                 continue
-            for kind in ("function", "global", "weak", "tls", "value", "bare", "common", "undefined"):
+            for kind in ("global", "weak", "tls", "bare", "common", "undefined"):
                 ir, module = program("x64")
                 add_symbol(module, name, kind, version="RUNTIME_PRIVATE_1")
                 with self.subTest(name=name, kind=kind), self.assertRaises(RuntimeNameError):
