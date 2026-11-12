@@ -45,11 +45,16 @@ class RiscvPcrelRewritingTests(unittest.TestCase):
         and shutil.which(os.environ.get("PPRINTER_PATH", "gtirb-pprinter")),
         "local frontend/printer and RISC-V toolchains required")
     def test_frontend_nop_rewrite_roundtrip_runs(self):
-        for bits in (32, 64):
+        for bits, spill in ((32, False), (32, True), (64, False), (64, True)):
             for compressed in (False, True):
-                with self.subTest(bits=bits, compressed=compressed), tempfile.TemporaryDirectory() as directory:
+                with self.subTest(bits=bits, compressed=compressed, spill=spill), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     source = root / "pair.S"
+                    spill_code = (
+                        f"addi sp,sp,-16; {'sd' if bits == 64 else 'sw'} t0,0(sp); "
+                        f"{'ld' if bits == 64 else 'lw'} t1,0(sp); addi sp,sp,16"
+                        if spill else ""
+                    )
                     source.write_text(f"""
 .option {'rvc' if compressed else 'norvc'}
 .option norelax
@@ -58,13 +63,14 @@ class RiscvPcrelRewritingTests(unittest.TestCase):
 .type _start,@function
 _start:
     auipc t0,%pcrel_hi(value)
+    {spill_code}
     j low
 decoy:
     auipc t0,%pcrel_hi(other)
     addi t0,t0,%pcrel_lo(decoy)
     j done
 low:
-    lbu a0,%pcrel_lo(_start)(t0)
+    lbu a0,%pcrel_lo(_start)({'t1' if spill else 't0'})
     li a7,93
     ecall
 done:
@@ -78,6 +84,8 @@ other: .byte 99
 """)
                     flags = [f"-march=rv{bits}imac", f"-mabi={'ilp32' if bits == 32 else 'lp64'}",
                              "-nostdlib", "-static", "-no-pie", "-Wl,--no-relax,--build-id=none"]
+                    if spill:
+                        flags.append("-Wl,--emit-relocs")
                     binary = root / "original"
                     subprocess.run(["riscv64-linux-gnu-gcc", *flags, str(source), "-o", str(binary)],
                                    check=True, capture_output=True)
@@ -119,6 +127,8 @@ other: .byte 99
             0: gtirb.SymAddrConst(0, target, {attrs.HI, attrs.PCREL}),
             4: gtirb.SymAddrConst(0, entry, {attrs.LO, attrs.PCREL}),
         })
+        proof_name = "riscvRelocationBackedPcrelAnchors"
+        module.aux_data[proof_name] = gtirb.AuxData({entry}, "set<UUID>")
 
         @patch_constraints()
         def prefix(_ctx):
@@ -145,6 +155,8 @@ other: .byte 99
                         self.assertEqual(anchor.byte_interval.contents[anchor.offset] & 0x7f, 0x17)
                         self.assertIsNot(expression.symbol, entry)
             self.assertEqual(len(lows), 2)
+            proven = {getattr(s, "uuid", s) for s in module.aux_data[proof_name].data}
+            self.assertTrue(all(low.symbol.uuid in proven for low in lows))
             stream = io.BytesIO()
             ir.save_protobuf_file(stream)
             stream.seek(0)
