@@ -1594,6 +1594,37 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
         return result
 
 
+def tls_image_pointers(elf, segment, symtab):
+    """Retained absolute relocations to uniquely named, defined non-TLS symbols."""
+    absolute = {'EM_X86_64': 1, 'EM_AARCH64': 257, 'EM_RISCV': 2}.get(elf['e_machine'])
+    if elf.elfclass != 64 or absolute is None or symtab is None:
+        return []
+    data, pointers = segment.data(), []
+    byteorder = 'little' if elf.little_endian else 'big'
+    for section in elf.iter_sections():
+        if not isinstance(section, RelocationSection) or not section.is_RELA() or section['sh_flags'] & 2:
+            continue
+        table = elf.get_section(section['sh_link'])
+        target = elf.get_section(section['sh_info']) if section['sh_info'] else None
+        if (table['sh_type'] != 'SHT_SYMTAB' or table['sh_offset'] != symtab['sh_offset']
+                or target is None or not target['sh_flags'] & 0x400):
+            continue
+        for relocation in section.iter_relocations():
+            offset = relocation['r_offset'] - segment['p_vaddr']
+            if relocation['r_info_type'] != absolute or not 0 <= offset <= len(data) - 8:
+                continue
+            symbol = table.get_symbol(relocation['r_info_sym'])
+            if (not symbol.name or not isinstance(symbol['st_shndx'], int) or symbol['st_shndx'] == 0
+                    or symbol['st_info']['type'] == 'STT_TLS'
+                    or len(symtab.get_symbol_by_name(symbol.name) or []) != 1):
+                continue
+            value = int.from_bytes(data[offset:offset + 8], byteorder)
+            if value == symbol['st_value'] + relocation['r_addend']:
+                pointers.append({'offset': offset, 'symbol': symbol.name,
+                                 'addend': relocation['r_addend'], 'value': value})
+    return pointers
+
+
 def tls_layout(elf):
     """The thread-pointer offsets of an executable's TLS block: PT_TLS sizes,
     alignment and start misalignment, its initialization image, and every
@@ -1609,9 +1640,38 @@ def tls_layout(elf):
     symbols = sorted([s.name.split('_disambig_')[0], s['st_value'], s['st_size']]
                      for s in (symtab.iter_symbols() if symtab else ())
                      if s['st_info']['type'] == 'STT_TLS' and s['st_shndx'] != 'SHN_UNDEF' and s['st_size'])
-    return {'filesz': segment['p_filesz'], 'memsz': segment['p_memsz'], 'align': segment['p_align'],
-            'misalignment': segment['p_vaddr'] % max(segment['p_align'], 1),
-            'image_sha256': hashlib.sha256(segment.data()).hexdigest(), 'symbols': symbols}
+    layout = {'filesz': segment['p_filesz'], 'memsz': segment['p_memsz'], 'align': segment['p_align'],
+              'misalignment': segment['p_vaddr'] % max(segment['p_align'], 1),
+              'image_sha256': hashlib.sha256(segment.data()).hexdigest(), 'symbols': symbols}
+    pointers = tls_image_pointers(elf, segment, symtab)
+    if pointers:
+        layout['image_pointers'] = pointers
+    return layout
+
+
+def tls_initial_image_matches(elf, original, linked):
+    pointers = original.get('image_pointers', ())
+    if not pointers:
+        return original['image_sha256'] == linked['image_sha256']
+    symtab = elf.get_section_by_name('.symtab')
+    if symtab is None:
+        return False
+    segment = next(s for s in elf.iter_segments() if s['p_type'] == 'PT_TLS')
+    data = bytearray(segment.data())
+    byteorder = 'little' if elf.little_endian else 'big'
+    for pointer in pointers:
+        symbols = symtab.get_symbol_by_name(pointer['symbol']) or []
+        offset = pointer['offset']
+        if (len(symbols) != 1 or not isinstance(symbols[0]['st_shndx'], int)
+                or symbols[0]['st_shndx'] == 0 or symbols[0]['st_info']['type'] == 'STT_TLS'
+                or not 0 <= offset <= len(data) - 8):
+            return False
+        if int.from_bytes(data[offset:offset + 8], byteorder) != symbols[0]['st_value'] + pointer['addend']:
+            return False
+        # Rebase only verified pointers for the original byte-image comparison.
+        # Every other initialized byte is still covered by the original hash.
+        data[offset:offset + 8] = pointer['value'].to_bytes(8, byteorder)
+    return hashlib.sha256(data).hexdigest() == original['image_sha256']
 
 
 def validate_linked_tls(elf, executable):
@@ -1622,7 +1682,9 @@ def validate_linked_tls(elf, executable):
     same = (original is None) == (linked is None)
     if original and linked:
         missing = Counter(map(tuple, original['symbols'])) - Counter(map(tuple, linked['symbols']))
-        same = not missing and all(original[k] == linked[k] for k in original if k != 'symbols')
+        same = not missing and all(original[k] == linked[k] for k in original
+                                   if k not in ('symbols', 'image_sha256', 'image_pointers'))
+        same = same and tls_initial_image_matches(elf, original, linked)
     if not same:
         raise ValueError('linked TLS layout differs from the original executable: {} != {}'.format(linked, original))
 
