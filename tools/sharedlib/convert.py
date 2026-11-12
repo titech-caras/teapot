@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 import gtirb
 from elftools.elf.elffile import ELFFile
@@ -1011,6 +1012,106 @@ def frontend_data_warning_proof(module, item, address):
             'recovered_data_blocks': sorted((b.address, b.size) for b in blocks)}
 
 
+def frontend_mapping_symbol_witness(module, item, symbols):
+    """Match the original .eh_frame labels and exclude even lost ELF references."""
+    indexes = module.aux_data['elfSymbolTabIdxInfo'].data
+    selected, moved = {}, {}
+    with Path(item['path']).open('rb') as stream:
+        elf = ELFFile(stream)
+        for symbol in symbols:
+            if not indexes.get(symbol):
+                return {}
+            for table, index in indexes[symbol]:
+                original = elf.get_section_by_name(table).get_symbol(index)
+                if (table != '.symtab' or original.name != symbol.name or original['st_size']
+                        or original['st_info']['type'] != 'STT_NOTYPE'
+                        or original['st_info']['bind'] != 'STB_LOCAL'
+                        or not isinstance(original['st_shndx'], int) or original['st_shndx'] == 0):
+                    return {}
+                selected[table, index] = symbol.name
+                section = elf.get_section(original['st_shndx'])
+                if original['st_value'] < section['sh_addr']:
+                    if section.name != '.eh_frame':
+                        return {}
+                    moved.setdefault(symbol.name, []).append(dict(
+                        table=table, index=index, address=original['st_value'],
+                        section='.eh_frame', section_start=section['sh_addr']))
+        for section in elf.iter_sections():
+            if isinstance(section, RelocationSection):
+                table = elf.get_section(section['sh_link']).name
+                for relocation in section.iter_relocations():
+                    moved.pop(selected.get((table, relocation['r_info_sym'])), None)
+    return moved
+
+
+def frontend_unused_symbol_proofs(module, item, diagnostics):
+    """Inert local labels only; a name alone is not a symbol identity or proof."""
+    from teapot.arch import module_isa_name
+
+    if module is None or module.file_format != gtirb.Module.FileFormat.ELF:
+        return {}
+    names = set(re.findall(
+        r'WARNING: (?:Moving symbol to first block of section|Found integral symbol pointing into existing block):\s*(\S+)',
+        diagnostics))
+    info = module.aux_data.get('elfSymbolInfo')
+    indexes = module.aux_data.get('elfSymbolTabIdxInfo')
+    if not names or info is None or indexes is None:
+        return {}
+    groups = {name: list(module.symbols_named(name)) for name in names}
+    symbols = {s for group in groups.values() for s in group}
+    used = {s for bi in module.byte_intervals for expression in bi.symbolic_expressions.values()
+            for s in expression.symbols if s in symbols}
+    ids = {s.uuid: s for s in symbols}
+
+    def references(value):
+        if isinstance(value, gtirb.Node):
+            if value.uuid in ids:
+                used.add(ids[value.uuid])
+        elif isinstance(value, gtirb.Offset):
+            references(value.element_id)
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                references(key)
+                references(child)
+        elif isinstance(value, (tuple, list, set)):
+            for child in value:
+                references(child)
+        elif isinstance(value, uuid.UUID) and value in ids:
+            used.add(ids[value])
+
+    # ELF bookkeeping describes a symbol; every other UUID use is conservatively
+    # a reference, including CFI, forwarding, function names and unknown schemas.
+    for key, aux in module.aux_data.items():
+        if key not in ('elfSymbolInfo', 'elfSymbolTabIdxInfo') and any(
+                kind in aux.type_name for kind in ('UUID', 'Offset')):
+            references(aux.data)
+    proofs, mappings = {}, []
+    original_names = {s['name'] for s in item.get('static_symbols', ())}
+    original_names.update(s['name'] for s in item.get('symbols', ()))
+    for name, group in groups.items():
+        if not group or any(s in used or info.data.get(s, ())[:4] not in (
+                (0, 'NOTYPE', 'LOCAL', 'DEFAULT'), (0, 'NONE', 'LOCAL', 'DEFAULT')) for s in group):
+            continue
+        if re.fullmatch(r'\$d\.[0-9]+', name) and module_isa_name(module) in ('ARM64', 'RISCV64'):
+            if any(isinstance(s.referent, gtirb.DataBlock) and s.referent.section.name == '.eh_frame'
+                   and s.referent.address == s.referent.section.address for s in group):
+                mappings.extend(group)
+        elif re.fullmatch(r'\.L_[0-9a-f]+', name) and len(group) == 1:
+            symbol, = group
+            if (symbol.value == int(name[3:], 16) and not symbol.at_end and indexes.data.get(symbol) == []
+                    and name not in original_names and info.data[symbol][4] == 0
+                    and any(b.address < symbol.value < b.address + b.size
+                            for b in module.byte_blocks_on(symbol.value))):
+                proofs[name] = dict(category='unreferenced-integral-symbol', symbol=name,
+                                    address=symbol.value, evidence='unused inferred local label')
+    if mappings:
+        for name, witness in frontend_mapping_symbol_witness(module, item, mappings).items():
+            proofs[name] = dict(category='unreferenced-mapping-symbol', symbol=name,
+                                evidence='unused local mapping labels; original ELF has no references',
+                                moved_input_symbols=witness)
+    return proofs
+
+
 def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_data_pointers=False):
     """Distinguish failed candidate decodes of proven data from lost instructions.
 
@@ -1018,12 +1119,14 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
     Its CIMM message is immediately followed by the addressed type-64 message;
     that exact pair can share the same evidence. Only the exact N52 grouped
     override diagnostic is admitted by the explicit opt-in. It is an unproven
-    heuristic, never a frontend_data_warning_proof. All other warnings fail.
+    heuristic, never a frontend_data_warning_proof. Inert local symbol warnings
+    need a separate reference/identity proof. All other warnings fail.
     """
     if type(allow_ambiguous_data_pointers) is not bool:
         reject('FRONTEND_POLICY', item['path'], 'explicit boolean policy required')
     lines = diagnostics.splitlines()
     accepted = []
+    unused_symbols = None
     pattern = r'WARNING: unhandled operand at (\d+), op type:(\d+)'
     grouped = (r'\t([^\t\r\n]+): ([1-9][0-9]*) word\(s\); first at 0x([0-9a-f]+) '
                r'\(([1-9][0-9]*) bytes, value 0x([0-9a-f]+)\)')
@@ -1074,6 +1177,15 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
                              'diagnostic': message, 'evidence': 'caller named integral authorization',
                              'constant_value_preservation_claimed': False})
             continue
+        moved = re.fullmatch(r'WARNING: Moving symbol to first block of section:\s*(\S+)', message)
+        if integral or moved:
+            if unused_symbols is None:
+                unused_symbols = frontend_unused_symbol_proofs(module, item, diagnostics)
+            proof = unused_symbols.get((integral or moved)[1])
+            expected = 'unreferenced-integral-symbol' if integral else 'unreferenced-mapping-symbol'
+            if proof is not None and proof['category'] == expected:
+                accepted.append(dict(proof, diagnostic=message))
+                continue
         match = re.fullmatch(pattern, message)
         if message == 'WARNING: unsupported CIMM operand' and index < len(lines):
             following = re.fullmatch(pattern, lines[index].strip())
