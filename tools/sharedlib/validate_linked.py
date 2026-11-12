@@ -7,6 +7,7 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 
 from tools.sharedlib.convert import validate_linked_copies, validate_linked_executable_exports, validate_linked_tls
+from teapot.arch.aarch64.transfer_audit import audit_transfers
 
 
 def main():
@@ -20,6 +21,7 @@ def main():
         validate_linked_copies(elf, executable)
         validate_linked_executable_exports(elf, executable)
         validate_linked_tls(elf, executable)
+        audit_transfers(elf)
 
 
 if __name__ == '__main__':

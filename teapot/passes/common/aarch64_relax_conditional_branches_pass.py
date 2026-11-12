@@ -12,6 +12,9 @@ from teapot.arch.aarch64.architecture import AArch64Architecture
 from teapot.arch.aarch64.operands import aarch64_register_number
 from teapot.passes.mixins import VisitorPassMixin
 from teapot.passes.mixins.visitor_pass_mixin import block_order
+from teapot.passes.common.aarch64_preserving_transfers import (
+    PreservingTransfers, SUB_SP, ADD_SP, SAVE_TEMP, LOAD_TEMP, TRANSFER_SLOT, RET_IP, words,
+)
 from teapot.utils.misc import (
     conditional_branch_edge, distinguish_edges, get_or_insert_symbol, new_label_name)
 
@@ -51,11 +54,8 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
 
     def __init__(self, decoder: GtirbInstructionDecoder, *, direct_pads):
         self.decoder = decoder
-        # Label after a normal-text pad -> the pad's symbol (TextIndirectBranchTransformPass).
-        # Direct-entry label -> its pad. A relaxed branch to such a label must
-        # not become an indirect branch that skips the pad, so the caller always
-        # says which labels there are (an empty mapping when there are none).
-        self.direct_pads = direct_pads
+        # Kept in the pass API for callers. Trusted continuations retain the
+        # exact original direct target, including entries after marker pads.
         self.relaxed_instructions = 0
 
     def begin_module(self, module: gtirb.Module, functions, rewriting_ctx: RewritingContext) -> None:
@@ -65,6 +65,13 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
         forwarding = module.aux_data.get("symbolForwarding")
         self.symbol_forwarding = forwarding.data if forwarding is not None else {}
         sections = sorted(module.sections, key=_section_order)
+        self.preserving = PreservingTransfers(module)
+        # Cross-section distances are chosen by the final linker. In a large
+        # image protect all internal cross-section transfers, including the
+        # trampoline's jump AFTER restoring the original x16.
+        self.large_image = sum(interval.size for section in sections
+                               if gtirb.Section.Flag.Executable in section.flags
+                               for interval in section.byte_intervals) >= self._branch_range('b')
         self.code_block_by_address = {
             block.address: block
             for section in sections
@@ -72,11 +79,10 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
             if block.address is not None
         }
         for section in sections:
-            if section.name == ".teapot_trampolines":
-                continue
             if gtirb.Section.Flag.Executable in section.flags:
                 self.visit_code_blocks(section)
         self._apply_replacements()
+        self.preserving.apply(self.replacements_by_interval)
         print(
             f"[teapot] AArch64RelaxConditionalBranchesPass relaxed {self.relaxed_instructions} instructions",
             flush=True,
@@ -105,11 +111,16 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
         target = self._branch_target(block, instructions, instruction_idx, inst_offset)
         if target is None:
             return
+        if target.symbol.name.startswith('.L__teapot_ip_continue'):
+            return  # the fixed, local skip over an eight-byte restore landing
         if target.address is None:
             self._relax_external_direct_branch(block, instruction, inst_offset, target)
             return
 
-        if not self._branch_out_of_range(block, inst_offset, instruction.mnemonic, target.address):
+        cross_section = (self.large_image and isinstance(target.symbol.referent, gtirb.CodeBlock)
+                         and target.symbol.referent.byte_interval.section is not block.byte_interval.section)
+        if not cross_section and not self._branch_out_of_range(
+                block, inst_offset, instruction.mnemonic, target.address):
             return
 
         if self._relax_direct_branch(block, instruction, inst_offset, target):
@@ -135,46 +146,48 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
 
     def _relax_direct_branch(self, block: gtirb.CodeBlock, instruction, inst_offset: int,
                              target: _BranchTarget) -> bool:
-        """Replace an out-of-range B/BL with the standard IP0 long-branch sequence.
+        """Preserve IP0 through a private restoring landing, without a veneer.
 
-        AAPCS64 reserves x16/IP0 for linker-generated veneers at inter-procedure
-        branches. Materializing the exact symbolic target at the original branch
-        site avoids relying on section-wide veneer placement while preserving BL's
-        link-register behavior (BLR writes x30; BR does not).
+        IP1 is restored before the transfer; NZCV is untouched. RET x16 is the runtime's existing
+        trusted-continuation mechanism: it has no BTI landing requirement and
+        does not add an application indirect target. Calls set LR explicitly.
         """
         mnemonic = instruction.mnemonic.lower()
         if mnemonic not in ("b", "bl"):
             return False
-        pad = self.direct_pads.get(target.symbol)
-        if pad is not None and target.addend == 0:
-            # BR/BLR is an indirect branch: it must land on the pad, the only
-            # landing there (a BTI marker in the guarded modes), not after it.
-            target = _BranchTarget(pad, 0, pad.referent.address)
-        if mnemonic == "b" and not self._is_function_entry_target(target):
-            # IP0 is reserved for veneers at inter-procedure boundaries, but a
-            # local intra-procedure branch may legitimately keep x16 live.
+        if not isinstance(target.symbol.referent, gtirb.CodeBlock):
             return False
-
-        branch = 0xD63F0200 if mnemonic == "bl" else 0xD61F0200
-        replacement = self._encode_adrp_add(16) + branch.to_bytes(4, "little")
-        self.replacements_by_interval.setdefault(block.byte_interval, []).append(_Replacement(
+        if self.preserving.scratchpad is None:
+            # The production pipeline imports this runtime symbol. Small
+            # standalone IR fixtures only need it when a transfer grows long.
+            self.preserving.scratchpad = gtirb.Symbol(
+                'scratchpad', payload=gtirb.ProxyBlock(module=self.module), module=self.module)
+        scratch = _BranchTarget(self.preserving.scratchpad, TRANSFER_SLOT, None)
+        landing = _BranchTarget(self.preserving.landing(target), 0, None)
+        replacement = words(SUB_SP, SAVE_TEMP, 0x90000011, 0xf9000230, LOAD_TEMP, ADD_SP)
+        replacement += self._encode_adrp_add(16)
+        expressions = [(8, scratch, {gtirb.SymbolicExpression.Attribute.PAGE}),
+                       (12, scratch, {gtirb.SymbolicExpression.Attribute.LO12}),
+                       (24, landing, {gtirb.SymbolicExpression.Attribute.PAGE}),
+                       (28, landing, {gtirb.SymbolicExpression.Attribute.LO12})]
+        continuation = None
+        if mnemonic == 'bl':
+            continuation = gtirb.Symbol(
+                name=new_label_name(self.module, '.L__teapot_ip_return', block),
+                payload=gtirb.CodeBlock(size=0), module=self.module)
+            expressions.append((32, _BranchTarget(continuation, 0, None), set()))
+            replacement += words(0x1000001e)  # ADR x30, continuation
+        replacement += words(RET_IP)
+        edit = _Replacement(
             offset=block.offset + inst_offset,
             bytes=replacement,
-            symbolic_expressions=(
-                (0, target, {gtirb.SymbolicExpression.Attribute.PAGE}),
-                (4, target, {gtirb.SymbolicExpression.Attribute.LO12}),
-            ),
-        ))
+            symbolic_expressions=tuple(expressions),
+        )
+        self.replacements_by_interval.setdefault(block.byte_interval, []).append(edit)
+        if continuation is not None:
+            self.preserving.returns.append((block.byte_interval, edit, continuation))
         self.relaxed_instructions += 1
         return True
-
-    def _is_function_entry_target(self, target: _BranchTarget) -> bool:
-        if target.addend != 0 or not isinstance(target.symbol.referent, gtirb.CodeBlock):
-            return False
-        function_entries = self.module.aux_data.get("functionEntries")
-        if function_entries is None:
-            return False
-        return any(target.symbol.referent in entries for entries in function_entries.data.values())
 
     def _relax_external_direct_branch(self, block: gtirb.CodeBlock, instruction,
                                       inst_offset: int, target: _BranchTarget) -> bool:

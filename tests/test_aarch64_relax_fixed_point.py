@@ -160,13 +160,13 @@ class AArch64RelaxFixedPointTests(unittest.TestCase):
         ):
             AArch64Architecture().relax_conditional_branches(module, direct_pads={})
 
-        self.assertEqual(blocks[-1].offset, 48)
+        self.assertEqual(blocks[-1].offset, 88)
         self.assertEqual(
-            interval.contents[:12],
-            bytes.fromhex("100000901002009100023fd6"),
+            interval.contents[36:40],
+            bytes.fromhex("00025fd6"),  # trusted RET x16, after saving IP0 and setting LR
         )
 
-    def test_relaxed_branch_to_a_direct_label_lands_on_the_pad(self):
+    def test_relaxed_branch_keeps_the_exact_direct_entry_after_restoring_ip(self):
         # bl body; b body; pad: nop; body: ret. Direct transfers name the label
         # after the pad; relaxed into BLR/BR, they are indirect and must land
         # on the pad itself.
@@ -210,10 +210,14 @@ class AArch64RelaxFixedPointTests(unittest.TestCase):
         ):
             arch.relax_conditional_branches(module, direct_pads={label: pad})
 
-        # Both became ADRP/ADD/BR(L) through IP0, to the pad.
-        self.assertEqual(len(interval.symbolic_expressions), 4)
-        self.assertEqual({expression.symbol for expression in interval.symbolic_expressions.values()},
-                         {pad})
+        # Both trusted continuations share a private restore, then enter the
+        # original direct label. The public pad is still intact at its symbol.
+        self.assertEqual(interval.contents[blocks[2].offset:blocks[2].offset + 4],
+                         (0xD503201F).to_bytes(4, 'little'))
+        landing = interval.symbolic_expressions[24].symbol.referent
+        self.assertIs(interval.symbolic_expressions[blocks[1].offset + 24].symbol.referent, landing)
+        self.assertEqual(landing.offset + landing.size, label.referent.offset)
+        self.assertNotIn(pad, {e.symbol for e in interval.symbolic_expressions.values()})
 
 
 if __name__ == "__main__":
