@@ -160,9 +160,9 @@ class AArch64RelaxFixedPointTests(unittest.TestCase):
         ):
             AArch64Architecture().relax_conditional_branches(module, direct_pads={})
 
-        self.assertEqual(blocks[-1].offset, 88)
+        self.assertEqual(blocks[-1].offset, 72)
         self.assertEqual(
-            interval.contents[36:40],
+            interval.contents[20:24],
             bytes.fromhex("00025fd6"),  # trusted RET x16, after saving IP0 and setting LR
         )
 
@@ -214,7 +214,7 @@ class AArch64RelaxFixedPointTests(unittest.TestCase):
         # original direct label. The public pad is still intact at its symbol.
         self.assertEqual(interval.contents[blocks[2].offset:blocks[2].offset + 4],
                          (0xD503201F).to_bytes(4, 'little'))
-        landing = interval.symbolic_expressions[24].symbol.referent
+        landing = interval.symbolic_expressions[8].symbol.referent
         self.assertIs(interval.symbolic_expressions[blocks[1].offset + 24].symbol.referent, landing)
         self.assertEqual(landing.offset + landing.size, label.referent.offset)
         self.assertNotIn(pad, {e.symbol for e in interval.symbolic_expressions.values()})

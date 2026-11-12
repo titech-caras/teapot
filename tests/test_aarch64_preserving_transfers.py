@@ -115,7 +115,7 @@ class PreservingTransfersTests(unittest.TestCase):
                     self.command([printer, '--ir', path.with_suffix('.gtirb'),
                                   '--asm', path.with_suffix('.S'), '--keep-all'])
                     with path.with_suffix('.S').open('a') as stream:
-                        stream.write('''
+                        stream.write(f'''
                         .text
                         .global _start
                         _start:
@@ -134,7 +134,7 @@ class PreservingTransfersTests(unittest.TestCase):
                         checkpoint_value: .quad 0x1234
                         .bss
                         .balign 16
-                        .zero 8388608 + 4096
+                        .zero {16384 if call else 8388608 + 4096}
                         stack_top:
                         .global scratchpad
                         scratchpad: .zero 1048576

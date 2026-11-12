@@ -164,18 +164,26 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
                 'scratchpad', payload=gtirb.ProxyBlock(module=self.module), module=self.module)
         scratch = _BranchTarget(self.preserving.scratchpad, TRANSFER_SLOT, None)
         landing = _BranchTarget(self.preserving.landing(target), 0, None)
-        replacement = words(SUB_SP, SAVE_TEMP, 0x90000011, 0xf9000230, LOAD_TEMP, ADD_SP)
+        if mnemonic == 'bl':
+            # BL overwrites LR, so it is a proven-dead address temporary. Calls
+            # need neither a shadow-stack access nor a temporary IP1 spill.
+            replacement = words(0x9000001e, 0xf90003d0)  # ADRP x30; STR x16,[x30]
+            scratch_offset = 0
+        else:
+            replacement = words(SUB_SP, SAVE_TEMP, 0x90000011, 0xf9000230, LOAD_TEMP, ADD_SP)
+            scratch_offset = 8
+        landing_offset = len(replacement)
         replacement += self._encode_adrp_add(16)
-        expressions = [(8, scratch, {gtirb.SymbolicExpression.Attribute.PAGE}),
-                       (12, scratch, {gtirb.SymbolicExpression.Attribute.LO12}),
-                       (24, landing, {gtirb.SymbolicExpression.Attribute.PAGE}),
-                       (28, landing, {gtirb.SymbolicExpression.Attribute.LO12})]
+        expressions = [(scratch_offset, scratch, {gtirb.SymbolicExpression.Attribute.PAGE}),
+                       (scratch_offset + 4, scratch, {gtirb.SymbolicExpression.Attribute.LO12}),
+                       (landing_offset, landing, {gtirb.SymbolicExpression.Attribute.PAGE}),
+                       (landing_offset + 4, landing, {gtirb.SymbolicExpression.Attribute.LO12})]
         continuation = None
         if mnemonic == 'bl':
             continuation = gtirb.Symbol(
                 name=new_label_name(self.module, '.L__teapot_ip_return', block),
                 payload=gtirb.CodeBlock(size=0), module=self.module)
-            expressions.append((32, _BranchTarget(continuation, 0, None), set()))
+            expressions.append((len(replacement), _BranchTarget(continuation, 0, None), set()))
             replacement += words(0x1000001e)  # ADR x30, continuation
         replacement += words(RET_IP)
         edit = _Replacement(
