@@ -83,7 +83,7 @@ class UnusedSymbolDiagnosticsTests(unittest.TestCase):
         with patch.object(converter, 'frontend_mapping_symbol_witness', return_value={'$d.1': [1]}):
             proof, = converter.validate_frontend_diagnostics(module, item, text)
             self.assertEqual(proof['category'], 'unreferenced-mapping-symbol')
-            # One name can describe many local symbols; every identity must be inert.
+            # A duplicate without complete ELF identity bookkeeping is still refused.
             duplicate = gtirb.Symbol(symbol.name, payload=0x10000, module=module)
             interval.symbolic_expressions[0] = gtirb.SymAddrConst(0, duplicate)
             with self.assertRaises(converter.Unsupported):
@@ -97,6 +97,23 @@ class UnusedSymbolDiagnosticsTests(unittest.TestCase):
             proof, = converter.validate_frontend_diagnostics(module, item, text)
             self.assertEqual(proof['category'], 'unreferenced-mapping-symbol')
             module.aux_data['archInfo'].data['ISA'] = 'RISCV32'
+            with self.assertRaises(converter.Unsupported):
+                converter.validate_frontend_diagnostics(module, item, text)
+
+    def test_referenced_same_name_lsda_does_not_reference_moved_label(self):
+        module, item, moved, interval, text = self.fixture(mapping=True)
+        section = gtirb.Section(name='.gcc_except_table', module=module)
+        data = gtirb.ByteInterval(address=0x20000, contents=bytes(4), section=section)
+        actual = gtirb.Symbol(moved.name, payload=gtirb.DataBlock(size=4, byte_interval=data),
+                              module=module)
+        module.aux_data['elfSymbolInfo'].data[actual] = (0, 'NOTYPE', 'LOCAL', 'DEFAULT', 2)
+        module.aux_data['elfSymbolTabIdxInfo'].data[actual] = [('.symtab', 2)]
+        interval.symbolic_expressions[0] = gtirb.SymAddrConst(0, actual)
+        with patch.object(converter, 'frontend_mapping_symbol_witness',
+                          return_value={moved.name: [1]}):
+            proof, = converter.validate_frontend_diagnostics(module, item, text)
+            self.assertEqual(proof['category'], 'unreferenced-mapping-symbol')
+            interval.symbolic_expressions[0] = gtirb.SymAddrConst(0, moved)
             with self.assertRaises(converter.Unsupported):
                 converter.validate_frontend_diagnostics(module, item, text)
 

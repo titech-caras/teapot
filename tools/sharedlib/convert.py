@@ -1028,11 +1028,11 @@ def frontend_mapping_symbol_witness(module, item, symbols):
                         or original['st_info']['bind'] != 'STB_LOCAL'
                         or not isinstance(original['st_shndx'], int) or original['st_shndx'] == 0):
                     return {}
-                selected[table, index] = symbol.name
                 section = elf.get_section(original['st_shndx'])
                 if original['st_value'] < section['sh_addr']:
                     if section.name != '.eh_frame':
                         return {}
+                    selected[table, index] = symbol.name
                     moved.setdefault(symbol.name, []).append(dict(
                         table=table, index=index, address=original['st_value'],
                         section='.eh_frame', section_start=section['sh_addr']))
@@ -1089,14 +1089,16 @@ def frontend_unused_symbol_proofs(module, item, diagnostics):
     original_names = {s['name'] for s in item.get('static_symbols', ())}
     original_names.update(s['name'] for s in item.get('symbols', ()))
     for name, group in groups.items():
-        if not group or any(s in used or info.data.get(s, ())[:4] not in (
+        if not group or any(info.data.get(s, ())[:4] not in (
                 (0, 'NOTYPE', 'LOCAL', 'DEFAULT'), (0, 'NONE', 'LOCAL', 'DEFAULT')) for s in group):
             continue
         if re.fullmatch(r'\$d\.[0-9]+', name) and module_isa_name(module) in ('ARM64', 'RISCV64'):
-            if any(isinstance(s.referent, gtirb.DataBlock) and s.referent.section.name == '.eh_frame'
-                   and s.referent.address == s.referent.section.address for s in group):
+            moved = [s for s in group if isinstance(s.referent, gtirb.DataBlock)
+                     and s.referent.section.name == '.eh_frame'
+                     and s.referent.address == s.referent.section.address]
+            if moved and not any(s in used for s in moved):
                 mappings.extend(group)
-        elif re.fullmatch(r'\.L_[0-9a-f]+', name) and len(group) == 1:
+        elif re.fullmatch(r'\.L_[0-9a-f]+', name) and len(group) == 1 and group[0] not in used:
             symbol, = group
             if (symbol.value == int(name[3:], 16) and not symbol.at_end and indexes.data.get(symbol) == []
                     and name not in original_names and info.data[symbol][4] == 0
@@ -1107,7 +1109,7 @@ def frontend_unused_symbol_proofs(module, item, diagnostics):
     if mappings:
         for name, witness in frontend_mapping_symbol_witness(module, item, mappings).items():
             proofs[name] = dict(category='unreferenced-mapping-symbol', symbol=name,
-                                evidence='unused local mapping labels; original ELF has no references',
+                                evidence='unused moved mapping labels; original ELF has no references to these identities',
                                 moved_input_symbols=witness)
     return proofs
 

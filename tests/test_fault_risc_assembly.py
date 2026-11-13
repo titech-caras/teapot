@@ -90,11 +90,11 @@ class RiscAssemblyScopeTests(unittest.TestCase):
         for isa, storage, extra in (("RISCV64", "asan", ["-mno-relax", "-Wa,-mno-relax"]),
                                      ("ARM64", "mte", ["-march=armv8.5-a+memtag"]),
                                      ("X64", "asan", [])):
-            expected = ["cc", "-c", "raw.S", "-o", "component.o", *extra]
+            expected = ["cc", "-c", "-Wa,--fatal-warnings", "raw.S", "-o", "component.o", *extra]
             self.assertEqual(component_assembler_argv(plain, "cc", "raw.S", "component.o", isa, storage), expected)
         owned, _ = self.emitted()
         self.assertEqual(component_assembler_argv(owned, "cc", "raw.S", "component.o", "RISCV64", "asan"),
-                         ["cc", "-c", "raw.S", "-o", "component.o", "-mno-relax", "-Wa,-mno-relax",
+                         ["cc", "-c", "-Wa,--fatal-warnings", "raw.S", "-o", "component.o", "-mno-relax", "-Wa,-mno-relax",
                           "-Wa,--no-pad-sections"])
 
     def test_preassembly_clis_report_only_metadata_selected_flag(self):

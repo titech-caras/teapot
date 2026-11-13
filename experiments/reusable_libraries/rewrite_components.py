@@ -64,7 +64,7 @@ def dump(path, value):
 
 def component_assembler_argv(module, compiler, assembly, output, isa, tag_storage):
     from teapot.fault_risc_assembly import fault_risc_assembler_flags
-    return [compiler, "-c", assembly, "-o", output,
+    return [compiler, "-c", "-Wa,--fatal-warnings", assembly, "-o", output,
             *(['-mno-relax', '-Wa,-mno-relax'] if isa == 'RISCV64' else []),
             *(['-march=armv8.5-a+memtag'] if tag_storage == 'mte' else []),
             *fault_risc_assembler_flags(module)]
