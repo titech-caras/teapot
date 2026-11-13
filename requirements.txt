@@ -2,7 +2,7 @@ capstone==6.0.0a11
 # teapot/utils/dependencies.py: the deterministic layout and the ordered GTIRB writer use private parts
 # of gtirb 2.3.2, gtirb-layout 1.0.0 and the gtirb-rewriting commit below, and refuse other versions.
 gtirb>=2.0.0
-gtirb-rewriting @ git+https://github.com/lin-toto/gtirb-rewriting.git@f848f7165b2fb0349e8c2a8a616b01898cce58bb
+gtirb-rewriting @ git+https://github.com/lin-toto/gtirb-rewriting.git@ad3cf2a9e4f519508120b03a68319f6442aa7693
 gtirb-functions>=1.0.9
 gtirb-capstone>=1.1.2
 # LLVM 22: text DIFT uses opaque pointers and the new pass manager.
