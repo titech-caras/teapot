@@ -229,6 +229,24 @@ class RISCV64OperandMixin:
         stack_adjustment = stack_adjustment or 0
 
         mem_symexpr = kwargs.get("mem_symexpr")
+        if kwargs.get("live_base") and isinstance(mem_symexpr, gtirb.SymAddrConst):
+            attrs = gtirb.SymbolicExpression.Attribute
+            if attrs.LO not in mem_symexpr.attributes:
+                raise ValueError("RISC-V memory displacement requires a LO relocation")
+            base_name = self.mem_operand_base_name(inst, mem_operand)
+            normalized = abi.normalize_register_name(base_name)
+            if normalized in saved_reg_offsets:
+                asm = self.load_address(addr_reg, f"scratchpad+{saved_reg_offsets[normalized]}")
+                asm += f"ld {addr_reg}, 0({addr_reg})\n"
+                base_name = str(addr_reg)
+            else:
+                asm = ""
+            modifier = ("pcrel_lo" if attrs.PCREL in mem_symexpr.attributes else
+                        "tprel_lo" if attrs.TPREL in mem_symexpr.attributes else "lo")
+            asm += f"addi {addr_reg}, {base_name}, %{modifier}({self._symbolic_reference(mem_symexpr)})\n"
+            if normalized == "sp" and stack_adjustment:
+                asm += self.add_constant_from_base(addr_reg, addr_reg, tmp_reg, stack_adjustment)
+            return asm
         if isinstance(mem_symexpr, gtirb.SymAddrConst) and (
                 gtirb.SymbolicExpression.Attribute.GOT in mem_symexpr.attributes or
                 gtirb.SymbolicExpression.Attribute.TLSGD in mem_symexpr.attributes or

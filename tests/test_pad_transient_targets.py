@@ -591,7 +591,8 @@ class PadTransientTargetsTests(unittest.TestCase):
         for arch in (AArch64Architecture(), AArch64BTIArchitecture(), AArch64BTIPACArchitecture(),
                      X64Architecture(), RISCV64Architecture()):
             with self.subTest(arch=type(arch).__name__):
-                pad, = arch.transient_pad_passes(section, None, RewriteState())
+                pad, = (p for p in arch.transient_pad_passes(section, None, RewriteState())
+                        if isinstance(p, PadTransientTargetsPass))
                 self.assertTrue(pad.pad_return_sites)
                 self.assertEqual(pad.marker_words, tuple(arch.transient_pad_words()))
         self.assertEqual(AArch64BTIPACArchitecture().transient_pad_words(), (0xd50324df, 0xd280a29f))
