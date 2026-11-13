@@ -188,3 +188,13 @@ Fresh lifts refuse unexplained frontend warnings.
 - Restore points are placed from each component's standalone liveness. Near the ROB limit, instruction counters,
   and so which reports appear, can therefore differ from a whole-program rewrite of the same program.
 - No nested speculation, no parallel execution and no constructor ordering beyond the converter's contract.
+
+
+For x64 final links, the generated `layout.ld` places libcheckpoint's existing
+instrumentation-state preinit before ASan's preinit. ASan can call executable
+exports such as `pthread_key_create` before main; the DIFT shadow must already
+exist at that point. This keeps the program's original interposition and leaves
+checkpoint enabling at main. `validate_linked` rejects an instrumented x64 ELF
+whose runtime preinit is not first. For standalone Teapot output, add
+`-Wl,-T,/path/to/teapot/scripts/X64EarlyRuntime.ld` to the final link. Existing
+component objects can be relinked with that script, without rewriting them.

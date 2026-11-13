@@ -748,6 +748,8 @@ def component_layout(components, target_identification='software'):
     # runtime's __start_/__stop_ walk refers to them.
     layout += ["    __guard_end__teapot__ = .; }",
                "  teapot_contract : ALIGN(8) { KEEP(*(teapot_contract)) }", "} INSERT AFTER .data;"]
+    if any(component.get('isa') == 'X64' for component in components):
+        layout.append((Path(_ROOT) / 'scripts/X64EarlyRuntime.ld').read_text())
     return "\n".join(layout) + "\n"
 
 
