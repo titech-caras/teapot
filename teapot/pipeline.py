@@ -694,10 +694,12 @@ class TeapotPipeline:
 
     def _run_pad_passes(self):
         """Arch pad passes for the freshly made speculative copy (design step 5)."""
-        pass_manager = PassManager()
+        # Commit entry replacements before inserting markers and recording
+        # their owners; a replacement may split or retarget an input block.
         for arch_pass in self.arch.transient_pad_passes(self.transient_section, self.decoder, self.state):
+            pass_manager = PassManager()
             pass_manager.add(arch_pass)
-        self._run_pass_manager(pass_manager, "transient-pads")
+            self._run_pass_manager(pass_manager, "transient-pads")
 
     def _run_anchor_passes(self):
         """Move pads that later copy-writing passes displaced off block starts."""

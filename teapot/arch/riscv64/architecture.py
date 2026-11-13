@@ -45,10 +45,10 @@ class RISCV64Architecture(
 
     def transient_pad_passes(self, transient_section, decoder, state):
         from teapot.passes.preprocessing.riscv64_local_pcrel_pass import RISCV64LocalPcrelPass
-        # Register entry pads first so they precede replacements at offset 0.
-        # Both passes inspect the fresh copy in the same rewriting transaction.
-        return [*super().transient_pad_passes(transient_section, decoder, state),
-                RISCV64LocalPcrelPass(transient_section, decoder, self)]
+        # Rematerialize on the fresh input blocks, then mark the resulting
+        # entries. Replacements can split or retarget a block at offset zero.
+        return [RISCV64LocalPcrelPass(transient_section, decoder, self),
+                *super().transient_pad_passes(transient_section, decoder, state)]
 
     def preprocess_passes(self, *, text_section, transient_section,
                           text_transient_mapping, landing_pad_targets,

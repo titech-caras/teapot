@@ -76,6 +76,40 @@ class RiscvTransientPcrelTests(unittest.TestCase):
                             anchor = expression.symbol.referent
                             self.assertIs(anchor.section, normalization.section)
 
+    def test_marked_block_start_rematerialization_keeps_marker_first(self):
+        from teapot.pipeline import TeapotPipeline
+        from teapot.rewrite_state import RewriteState
+
+        for instruction in ('sw a1,0(s6)', 'lw a0,0(s6)', 'addi a0,s6,0',
+                            'jalr zero,s6,0', 'jalr ra,s6,0'):
+            with self.subTest(instruction=instruction):
+                ir, module, _, local = self.fixture(instruction)
+                first, target = sorted((b for b in local.section.code_blocks if b.size),
+                                       key=lambda b: b.offset)
+                # The LO is the whole marked block. A call must end there,
+                # with its return site in the following block.
+                tail = gtirb.CodeBlock(offset=target.offset + 4, size=target.size - 4,
+                                       byte_interval=target.byte_interval)
+                target.size = 4
+                for blocks in module.aux_data['functionBlocks'].data.values():
+                    if target in blocks:
+                        blocks.add(tail)
+                ir.cfg.add(gtirb.Edge(target, tail, gtirb.Edge.Label(gtirb.Edge.Type.Fallthrough)))
+                ir.cfg.add(gtirb.Edge(first, target,
+                                     gtirb.Edge.Label(gtirb.Edge.Type.Branch, direct=False)))
+                pipeline = TeapotPipeline(ir)
+                pipeline.module, pipeline.arch = module, RISCV64Architecture()
+                pipeline.abi = pipeline.arch.abi
+                pipeline.transient_section, pipeline.decoder = local.section, local.decoder
+                pipeline.state, pipeline.reg_manager = RewriteState(), None
+                pipeline.state.text_targets.disable('no normal-text instrumentation in this fixture')
+                with redirect_stdout(io.StringIO()):
+                    pipeline._run_pad_passes()
+                    self.assertIn(target.uuid, pipeline.state.pads.require('test').padded_blocks)
+                    self.assertEqual(bytes(target.contents)[:8], pipeline.arch.nop_bytes)
+                    pipeline._run_anchor_passes()
+                    pipeline._verify_target_markers()
+
     @unittest.skipUnless(all(shutil.which(x) for x in ('riscv64-linux-gnu-gcc', 'qemu-riscv64')),
                          'RV64 compiler and emulator required')
     def test_rematerialized_uses_preserve_carried_base_and_other_registers(self):
