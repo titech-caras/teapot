@@ -4,7 +4,9 @@ from capstone import CS_OP_MEM
 
 import gtirb
 from gtirb_capstone.instructions import GtirbInstructionDecoder
+from gtirb_functions import Function
 from gtirb_rewriting import Pass
+from gtirb_rewriting._modify import make_modify_cache, split_block
 from gtirb_rewriting._modify.edit import edit_byte_interval
 
 from teapot.arch.aarch64.control_flow import AARCH64_CALL_MNEMONICS
@@ -265,6 +267,26 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                             not isinstance(edge.source, gtirb.CodeBlock) or edge.source not in context[0]):
                         return None
                     parents.append(edge.source)
+                if any(e.label is not None and e.label.type == gtirb.Edge.Type.Return
+                       for e in current.incoming_edges):
+                    # No-return pruning can remove the caller fallthrough even
+                    # when explicit return edges still name this continuation.
+                    # Recover only the physical continuation of an actual BL;
+                    # scanning it below still applies the register's call ABI.
+                    returns = [e for e in current.incoming_edges if e.label is not None and
+                               e.label.type == gtirb.Edge.Type.Return]
+                    for caller in module.code_blocks_on(current.address - 1):
+                        if caller not in context[0] or caller.address + caller.size != current.address:
+                            continue
+                        body = decoded(caller)
+                        if not body or body[-1].mnemonic not in AARCH64_CALL_MNEMONICS:
+                            continue
+                        callees = [e.target for e in caller.outgoing_edges if e.label is not None and
+                                   e.label.type == gtirb.Edge.Type.Call and isinstance(e.target, gtirb.CodeBlock)]
+                        if returns and any(all(e.source in members for e in returns) and
+                                           any(c in members for c in callees)
+                                           for members in module.aux_data['functionBlocks'].data.values()):
+                            parents.append(caller)
                 if not parents:
                     return None
                 pending.extend((parent, len(decoded(parent))) for parent in parents)
@@ -279,60 +301,103 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         copies/escapes and unknown exits rather than widening only one user of
         an array. The recognized loads are the only permitted reads.
         """
-        def call_input_effect(block, index, register, active=frozenset()):
-            # Do not infer argument counts from a function's name. Inspect a
-            # resolved callee before any read/copy/unknown transfer. True means
-            # killed on every path, False means unread but may survive, and
-            # None means no proof. A surviving value stays tracked at return.
-            if index != len(decoded(block)) - 1 or len(active) >= 32:
+        call_effects = {}
+
+        def call_input_effect(block, index, register, tail=False):
+            # Effects form a lattice: unproved < preserved < killed. Solve
+            # the finite read-before-write graph to a greatest fixed point;
+            # read-free loops are safe, without a path-depth heuristic.
+            def combine(values):
+                return None if any(v is None for v in values) else all(values)
+
+            def targets(current):
+                return [(e.target, 0) for e in current.outgoing_edges if e.label is not None and
+                        e.label.type == gtirb.Edge.Type.Call]
+
+            roots = ([(e.target, 0) for e in block.outgoing_edges] if tail else targets(block))
+            if index != len(decoded(block)) - 1:
                 return None
-            targets = [e.target for e in block.outgoing_edges if e.label is not None and
-                       e.label.type == gtirb.Edge.Type.Call]
-            if not targets:
-                return None
-
-            def combine(effects):
-                return None if any(e is None for e in effects) else all(effects)
-
-            def discards(current, visiting):
-                if current in visiting or len(visiting) >= 32:
-                    return None
-                if isinstance(current, gtirb.ProxyBlock):
-                    # Linux libc's void-argument errno accessor returns a new
-                    # pointer in x0. Other volatile registers can survive, so
-                    # keep tracking them in the caller. This is a system ABI
-                    # summary, not an OpenSSL-function exception.
-                    if register <= 18 and {s.name for s in current.references} == {'__errno_location'}:
-                        return register == 0
-                    return None
-                if not isinstance(current, gtirb.CodeBlock):
-                    return None
-                instructions = decoded(current)
-                if not instructions or sum(i.size for i in instructions) != current.size:
-                    return None
-                visiting = visiting | {current}
-                for offset, inst in enumerate(instructions):
-                    reads, writes = inst.regs_access()
-                    if register in {aarch64_register_number(inst.reg_name(r)) for r in reads}:
-                        return None
-                    if inst.mnemonic in AARCH64_CALL_MNEMONICS:
-                        effect = call_input_effect(current, offset, register, visiting)
-                        if effect is not False:
-                            return effect
-                    if inst.mnemonic in ('svc', 'hvc', 'smc'):
-                        return None
-                    if inst.mnemonic in ('ret', 'retaa', 'retab'):
-                        return False
-                    if register in {aarch64_register_number(inst.reg_name(r)) for r in writes}:
-                        return True
-                successors = [edge for edge in current.outgoing_edges
-                              if edge.label is None or edge.label.type != gtirb.Edge.Type.Call]
-                if not successors or any(edge.label is None or edge.label.type not in
-                        (gtirb.Edge.Type.Branch, gtirb.Edge.Type.Fallthrough) for edge in successors):
-                    return None
-                return combine([discards(edge.target, visiting) for edge in successors])
-
-            return combine([discards(target, active) for target in targets])
+            if not roots:
+                return False if decoded(block)[index].mnemonic == 'blr' and 9 <= register <= 15 else None
+            cached = call_effects.setdefault(register, {})
+            graph, reverse = {}, {}
+            pending = list(roots)
+            while pending:
+                key = pending.pop()
+                if key in graph:
+                    continue
+                current, start = key
+                children, continuation = [], None
+                value = None
+                if key in cached:
+                    value = cached[key]
+                elif isinstance(current, gtirb.ProxyBlock):
+                    names = {symbol.name for symbol in current.references}
+                    # Public AAPCS64 interfaces have no x9-x15 parameters.
+                    # Do not infer a clobber: keep the value tracked at return.
+                    if 9 <= register <= 15:
+                        value = bool(names) and names <= {
+                            'exit', '_exit', 'abort', '__assert_fail', '__stack_chk_fail', 'siglongjmp'}
+                    elif register == 8 and names and names <= {
+                            'strlen', 'malloc', 'free', 'realloc', 'memcpy', 'memmove',
+                            'sprintf', 'fprintf', 'fputs', 'fwrite', 'putc', 'gcvt',
+                            'closedir', '__ctype_b_loc'}:
+                        # These C/POSIX interfaces return scalars or void;
+                        # none accepts an indirect aggregate result slot.
+                        value = False
+                    elif register <= 18 and names == {'__errno_location'}:
+                        value = register == 0
+                elif isinstance(current, gtirb.CodeBlock):
+                    instructions = decoded(current)
+                    if instructions and sum(i.size for i in instructions) == current.size:
+                        for offset in range(start, len(instructions)):
+                            inst = instructions[offset]
+                            reads, writes = inst.regs_access()
+                            if register in {aarch64_register_number(inst.reg_name(r)) for r in reads}:
+                                break
+                            if inst.mnemonic in AARCH64_CALL_MNEMONICS:
+                                children = targets(current) if offset == len(instructions)-1 else []
+                                if children:
+                                    continuation = (current, offset+1)
+                                    break
+                                if inst.mnemonic == 'blr' and 9 <= register <= 15:
+                                    continue
+                                break
+                            if inst.mnemonic in ('svc', 'hvc', 'smc'):
+                                break
+                            if inst.mnemonic == 'brk':
+                                value = True
+                                break
+                            if inst.mnemonic in ('ret', 'retaa', 'retab'):
+                                value = False
+                                break
+                            if register in {aarch64_register_number(inst.reg_name(r)) for r in writes}:
+                                value = True
+                                break
+                        else:
+                            edges = [e for e in current.outgoing_edges if e.label is None or
+                                     e.label.type != gtirb.Edge.Type.Call]
+                            if edges and all(e.label is not None and e.label.type in
+                                    (gtirb.Edge.Type.Branch, gtirb.Edge.Type.Fallthrough) for e in edges):
+                                children = [(e.target, 0) for e in edges]
+                graph[key] = (value, children, continuation)
+                for child in children + ([continuation] if continuation else []):
+                    reverse.setdefault(child, set()).add(key)
+                    pending.append(child)
+            effects = {key: True for key in graph}
+            work = set(graph)
+            while work:
+                key = work.pop()
+                value, children, continuation = graph[key]
+                if children:
+                    value = combine([effects[c] for c in children])
+                    if value is False and continuation is not None:
+                        value = effects[continuation]
+                if effects[key] is not value:
+                    effects[key] = value
+                    work.update(reverse.get(key, ()))
+            cached.update(effects)
+            return combine([effects[key] for key in roots])
 
         for root in roots:
             context = self._function(module, root[0])
@@ -382,6 +447,19 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                                     register, root[0].address, inst.address))
                         break
                 else:
+                    edges = list(block.outgoing_edges)
+                    if (instructions and instructions[-1].mnemonic == 'b' and len(edges) == 1 and
+                            edges[0].label is not None and edges[0].label.type == gtirb.Edge.Type.Branch and
+                            edges[0].label.direct and not edges[0].label.conditional and
+                            context is not None and edges[0].target not in context[0] and
+                            any(edges[0].target in entries for entries in
+                                module.aux_data['functionEntries'].data.values())):
+                        # A direct tail call to a known entry has no local
+                        # continuation. Prove its input use just like BL, but
+                        # do not let a preserved x0/x1 escape as a return value.
+                        effect = call_input_effect(block, len(instructions)-1, register, tail=True)
+                        if effect is True or (effect is False and register not in (0, 1)):
+                            continue
                     successors = []
                     for edge in block.outgoing_edges:
                         if edge.label is not None and edge.label.type == gtirb.Edge.Type.Call:
@@ -408,10 +486,19 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         index_register = (load_word >> 16) & 31
         # Address setup between the guard and load preserves the bound unless
         # it changes the indexed register or transfers control.
-        for inst in decoded(block)[:index]:
+        copied_word = False
+        for inst in reversed(decoded(block)[:index]):
             writes = {aarch64_register_number(inst.reg_name(r)) for r in inst.regs_access()[1]}
-            if index_register in writes or inst.mnemonic not in (
-                    'nop', 'adr', 'adrp', 'add', 'mov', 'movk', 'movn', 'movz'):
+            word = int.from_bytes(inst.bytes, 'little')
+            if index_register in writes:
+                # MOV Wd,Wn transfers the checked unsigned value and clears
+                # the high half of Xd. Follow that rename back to CMP Wn.
+                if (word & 0xffe0ffe0 != 0x2a0003e0 or word & 31 != index_register or
+                        (word >> 16) & 31 == 31):
+                    return None
+                index_register = (word >> 16) & 31
+                copied_word = True
+            elif inst.mnemonic not in ('nop', 'adr', 'adrp', 'add', 'mov', 'movk', 'movn', 'movz'):
                 return None
         counts = set()
         for edge in block.incoming_edges:
@@ -424,9 +511,9 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             compare = instructions[-2]
             word = int.from_bytes(compare.bytes, 'little')
             if (compare.mnemonic != 'cmp' or word & 0xffc0001f != 0x7100001f or
-                    (word >> 5) & 31 != (load_word >> 16) & 31):
+                    (word >> 5) & 31 != index_register):
                 return None
-            if extension in (3, 7):
+            if extension in (3, 7) and not copied_word:
                 # Clang indexes with Xn after defining Wn just before CMP.
                 # A W comparison alone says nothing about Xn's high half.
                 if len(instructions) < 3 or not any(
@@ -438,9 +525,9 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                        for e in edge.source.outgoing_edges):
                 return None
             counts.add(((word >> 10) & 4095) + 1)
-        return next(iter(counts)) if len(counts) == 1 and max(counts) <= 256 else None
+        return next(iter(counts)) if len(counts) == 1 and max(counts) <= (65536 if load_word >> 30 == 1 else 256) else None
 
-    def _recover_table(self, module, block, address, base, count, signed, pending_symbols, width=1):
+    def _recover_table(self, module, block, address, base, count, signed, pending_symbols, width=1, pending_returns=None):
         if count is None:
             raise ValueError('partial byte jump table lacks a proven unsigned index bound at ' + hex(address))
         context = self._function(module, block)
@@ -471,8 +558,25 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             candidates = [b for b in targets if isinstance(b, gtirb.CodeBlock) and
                           b in context[0] and b.address == destination]
             if len(candidates) != 1:
-                raise ValueError('partial byte jump-table target lacks matching intrafunction CFG evidence')
-            target = candidates[0]
+                # A bounded switch may enter the final RET of another case,
+                # skipping its value setup. DDisasm can leave that RET inside
+                # a larger block and omit this one switch edge. Prove exactly
+                # this fixed-width terminal instruction, not arbitrary code.
+                owners = [b for b in module.code_blocks_on(destination) if b in context[0] and
+                          b.address < destination == b.address + b.size - 4 and
+                          (destination - b.address) % 4 == 0 and
+                          bytes(b.contents[-4:]) == bytes.fromhex('c0035fd6')]
+                if len(owners) != 1 or pending_returns is None:
+                    raise ValueError('partial byte jump-table target lacks matching intrafunction CFG evidence')
+                key = (owners[0], destination)
+                if key not in pending_returns:
+                    detached = gtirb.ByteInterval(address=destination, contents=bytes.fromhex('c0035fd6'))
+                    anchor = gtirb.CodeBlock(size=4, byte_interval=detached)
+                    pending_returns[key] = (anchor, set())
+                target, dispatches = pending_returns[key]
+                dispatches.add(block)
+            else:
+                target = candidates[0]
             expression = interval.symbolic_expressions.get(position)
             if expression is not None:
                 if (not isinstance(expression, gtirb.SymAddrAddr) or expression.scale != 4 or
@@ -523,6 +627,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         allowed_references = set()
         allowed_loads = set()
         pending_symbols = {}
+        pending_returns = {}
         replacements = []
         table_roots = {}
         for block in module.code_blocks:
@@ -608,7 +713,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                         raise ValueError('incompatible code bases for shared byte jump table')
                     if table is None or (count is not None and len(table['entries']) < count):
                         recovered = self._recover_table(module, block, address, base_expression.symbol,
-                                                        count, signed, pending_symbols, width)
+                                                        count, signed, pending_symbols, width, pending_returns)
                         if table is not None:
                             recovered['consumers'] = table['consumers']
                             recovered['signed'] = table['signed']
@@ -698,6 +803,14 @@ class WidenAArch64ByteJumpTablesPass(Pass):
 
         # Validate everything before changing any bytes. Code edits preserve
         # instruction count, register dependencies, CFG, and liveness offsets.
+        if pending_returns:
+            with make_modify_cache(module, Function.build_functions(module)) as cache:
+                for (owner, address), (anchor, dispatches) in pending_returns.items():
+                    _, target, _ = split_block(cache, owner, address - owner.address)
+                    pending_symbols[anchor].referent = target
+                    for dispatch in dispatches:
+                        module.ir.cfg.add(gtirb.Edge(dispatch, target,
+                            gtirb.Edge.Label(gtirb.Edge.Type.Branch, direct=False)))
         for symbol in pending_symbols.values():
             module.symbols.add(symbol)
             if 'elfSymbolInfo' in module.aux_data:
