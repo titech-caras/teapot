@@ -722,6 +722,21 @@ class WidenByteJumpTablesTests(unittest.TestCase):
                 WidenAArch64ByteJumpTablesPass().end_module(module, [])
                 self.assertEqual([block.size for block in entries], [4, 4])
 
+    def test_clang_sxtw_between_target_add_and_branch(self):
+        # Gobmk schedules SXTW X8,W2 after computing the target in X9.
+        # The same scheduling slot must still reject a target-register write.
+        for destination in (8, 9):
+            with self.subTest(destination=destination):
+                _, module, source, _, entries, _ = self.fixture(signed=False)
+                word = 0x93407c40 | destination  # SXTW Xd,W2.
+                edit_byte_interval(source.byte_interval, 20, 0, word.to_bytes(4, 'little'))
+                before = bytes(source.contents)
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertEqual([block.size for block in entries],
+                                 [4, 4] if destination == 8 else [1, 1])
+                if destination == 9:
+                    self.assertEqual(bytes(source.contents), before)
+
     def test_constant_move_between_load_and_code_base(self):
         _, module, source, _, entries, _ = self.fixture(signed=False)
         edit_byte_interval(source.byte_interval, 12, 0, bytes.fromhex('e0031faa'))

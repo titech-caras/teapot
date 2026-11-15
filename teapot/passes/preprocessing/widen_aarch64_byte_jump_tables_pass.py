@@ -666,7 +666,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                         break
                     writes = {aarch64_register_number(candidate.reg_name(r))
                               for r in candidate.regs_access()[1]}
-                    if (candidate.mnemonic not in ('nop', 'mov', 'movk', 'movn', 'movz', 'adr', 'adrp', 'add') or
+                    if (candidate.mnemonic not in ('nop', 'mov', 'movk', 'movn', 'movz', 'adr', 'adrp', 'add', 'sxtw') or
                             target_register in writes):
                         break
                 if branch is None:
