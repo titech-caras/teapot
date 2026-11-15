@@ -8,6 +8,7 @@ from elftools.elf.elffile import ELFFile
 
 from tools.sharedlib.convert import validate_linked_copies, validate_linked_executable_exports, validate_linked_tls
 from teapot.arch.aarch64.transfer_audit import audit_binary
+from teapot.arch.aarch64.narrow_table_audit import audit_narrow_tables
 
 
 def validate_x64_preinit(elf):
@@ -39,6 +40,9 @@ def main():
         validate_linked_executable_exports(elf, executable)
         validate_linked_tls(elf, executable)
         validate_x64_preinit(elf)
+        narrow_fields = audit_narrow_tables(elf)
+        if narrow_fields:
+            print(f'AArch64 signed narrow table fields verified: {narrow_fields}')
     report = audit_binary(args.binary, strip_relocs=not args.keep_audit_relocs)
     if 'instrumented_ranges' in report:
         print(json.dumps(report, indent=2))

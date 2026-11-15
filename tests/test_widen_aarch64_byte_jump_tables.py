@@ -19,11 +19,12 @@ from test_live_register_preservation import make_module
 class WidenByteJumpTablesTests(unittest.TestCase):
     @contextmanager
     def assert_left_narrow(self, module):
+        intervals = list(module.byte_intervals)
         def snapshot():
-            message = module._to_protobuf()
-            # The pass discards input-only pointer-return proof metadata.
-            message.aux_data.pop('teapotAArch64PointerReturnsV1', None)
-            return message.SerializeToString(deterministic=True)
+            # A retained signed table now gains link-only audit anchors. Its
+            # original bytes, symbolic expressions and CFG must stay intact.
+            return ([(bi, bi.size, bytes(bi.contents), dict(bi.symbolic_expressions))
+                     for bi in intervals], set(module.ir.cfg))
         before = snapshot()
         yield
         self.assertEqual(snapshot(), before)
@@ -758,6 +759,67 @@ class WidenByteJumpTablesTests(unittest.TestCase):
                 self.assertEqual(bytes(data.contents[:4]), b'\xff' * 4)
                 self.assertEqual(entries[0].size, 4)
                 self.assertTrue(any(e.target is correct.referent for e in source.outgoing_edges))
+
+    def test_signed_byte_lifted_as_unsigned_with_padding(self):
+        for padding in (bytes.fromhex('1f2003d5') * 2, bytes.fromhex('000020d4') * 2):
+            with self.subTest(padding=padding.hex()):
+                ir, module, source, data, entries, after = self.fixture(True, True)
+                correct = data.symbolic_expressions[0].symbol1
+                base = data.symbolic_expressions[0].symbol2
+                data.contents = b'\xff\0end'
+                data.size = len(data.contents)
+                entries[0].size = entries[1].size = 1
+                entries[1].offset = 1
+                after.referent.offset = 2
+                module.aux_data['symbolicExpressionSizes'].data = {gtirb.Offset(data, i): 1 for i in (0, 1)}
+                source.byte_interval.contents[16:20] = (0x8b298909).to_bytes(4, 'little')
+                wrong_interval = gtirb.ByteInterval(address=correct.referent.address + 0x400,
+                    contents=padding + bytes.fromhex('c0035fd6'), section=source.byte_interval.section)
+                wrong_block = gtirb.CodeBlock(offset=8, size=4, byte_interval=wrong_interval)
+                wrong = gtirb.Symbol('unsigned_wrong_case', payload=wrong_block, module=module)
+                data.symbolic_expressions[0] = gtirb.SymAddrAddr(4, 0, wrong, base)
+                key = next(iter(module.aux_data['functionBlocks'].data))
+                module.aux_data['functionBlocks'].data[key].update({correct.referent, base.referent})
+                if padding[:4] != bytes.fromhex('1f2003d5'):
+                    with self.assertRaisesRegex(ValueError, 'disagrees with its original lookup'):
+                        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                    continue
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertIs(data.symbolic_expressions[0].symbol1, correct)
+                self.assertEqual(bytes(data.contents[:4]), b'\xff' * 4)
+                self.assertEqual(entries[0].size, 4)
+                self.assertTrue(any(e.target is correct.referent for e in source.outgoing_edges))
+
+    def test_wrong_signed_halfword_is_repaired_in_stay_narrow_fallback(self):
+        from unittest.mock import patch
+        for wrong in (False, True):
+            with self.subTest(wrong=wrong):
+                _, module, source, data, entries, after = self.fixture(True, True)
+                correct = data.symbolic_expressions[0].symbol1
+                base = data.symbolic_expressions[0].symbol2
+                data.contents = b'\xff\xff\0\0end'
+                data.size = len(data.contents)
+                entries[0].size = entries[1].size = 2
+                entries[1].offset = 2
+                after.referent.offset = 4
+                data.symbolic_expressions[2] = data.symbolic_expressions.pop(1)
+                module.aux_data['symbolicExpressionSizes'].data = {gtirb.Offset(data, i): 2 for i in (0, 2)}
+                source.byte_interval.contents[8:12] = (0x78685929).to_bytes(4, 'little')
+                source.byte_interval.contents[16:20] = (0x8b29a909).to_bytes(4, 'little')
+                if wrong:
+                    bi = gtirb.ByteInterval(address=correct.referent.address + 0x40000,
+                        contents=bytes.fromhex('c0035fd6'), section=source.byte_interval.section)
+                    target = gtirb.CodeBlock(size=4, byte_interval=bi)
+                    symbol = gtirb.Symbol('wrong_unsigned', payload=target, module=module)
+                    data.symbolic_expressions[0] = gtirb.SymAddrAddr(4, 0, symbol, base)
+                key = next(iter(module.aux_data['functionBlocks'].data))
+                module.aux_data['functionBlocks'].data[key].update({correct.referent, base.referent})
+                with patch.object(WidenAArch64ByteJumpTablesPass, '_validate_base_uses',
+                                  side_effect=ValueError('unproved byte jump-table base exit')):
+                    WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertEqual([b.size for b in entries], [2, 2])
+                self.assertIs(data.symbolic_expressions[0].symbol1, correct)
+                self.assertTrue(any(s.name == '.teapot_narrow_table_audit' for s in module.sections))
 
     def test_clang_moves_between_target_add_and_branch(self):
         for inserted in ('e0031faae103c0f2', '200000d000fc1791'):

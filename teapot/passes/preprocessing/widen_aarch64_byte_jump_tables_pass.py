@@ -604,11 +604,12 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         return table
 
     def _signed_halfword_target(self, module, table, position, expression, pending_symbols):
-        """Repair a lifted unsigned interpretation of a proven SXTH lookup."""
-        if table['width'] != 2 or table['signed'] != {True}:
+        """Repair a lifted unsigned interpretation of a proven SXTB/SXTH lookup."""
+        if table['width'] not in (1, 2) or table['signed'] != {True}:
             return None
-        raw = int.from_bytes(table['interval'].contents[position:position + 2], 'little')
-        if raw < 0x8000:
+        bits = 8 * table['width']
+        raw = int.from_bytes(table['interval'].contents[position:position + table['width']], 'little')
+        if raw < (1 << (bits - 1)):
             return None
         base = symbol_address(expression.symbol2)
         unsigned = base + 4 * raw
@@ -625,7 +626,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             bi = intervals[0]
             if bytes(bi.contents[unsigned - bi.address:old - bi.address]) != bytes.fromhex('1f2003d5') * ((old - unsigned) // 4):
                 return None
-        destination = base + 4 * (raw - 0x10000)
+        destination = base + 4 * (raw - (1 << bits))
         targets = list(module.code_blocks_at(destination))
         if len(targets) != 1:
             return None
@@ -641,18 +642,70 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             symbol = pending_symbols[target]
         return gtirb.SymAddrAddr(4, 0, symbol, expression.symbol2)
 
+    def _repair_narrow_tables(self, module):
+        from teapot.arch.aarch64.narrow_table_audit import add_narrow_table_audit
+        widths = module.aux_data.get('symbolicExpressionSizes')
+        if widths is None:
+            return
+        pending, edits, edges, records = {}, [], set(), []
+        # Data resizing moves expression offsets, but retains expression objects.
+        positions = {id(e): (bi, pos) for bi in module.byte_intervals
+                     for pos, e in bi.symbolic_expressions.items()}
+        for table in self._narrow_tables.values():
+            if True not in table['signed']:
+                continue
+            for _, expression in table['entries']:
+                where = positions.get(id(expression))
+                if where is None:
+                    continue  # Replaced by a proven widened expression.
+                interval, position = where
+                width = widths.data.get(gtirb.Offset(interval, position))
+                if width not in (1, 2):
+                    continue
+                raw = int.from_bytes(interval.contents[position:position + width], 'little', signed=True)
+                difference = symbol_address(expression.symbol1) - symbol_address(expression.symbol2)
+                if difference != raw * 4:
+                    if table['proven_dispatches'] != table['dispatches']:
+                        raise ValueError('unproved table provenance for signed narrow repair at ' + hex(interval.address + position))
+                    current = dict(table, interval=interval)
+                    fixed = self._signed_halfword_target(module, current, position, expression, pending)
+                    if fixed is None:
+                        raise ValueError('unproved signed narrow jump-table target at ' + hex(interval.address + position))
+                    edits.append((interval, position, fixed))
+                    for dispatch in table['dispatches']:
+                        edges.add((dispatch, fixed.symbol1.referent))
+                    expression = fixed
+                records.append((interval, position, width, expression.symbol1, expression.symbol2))
+        # No field or CFG changes until every retained table has been checked.
+        for symbol in pending.values():
+            module.symbols.add(symbol)
+            if 'elfSymbolInfo' in module.aux_data:
+                module.aux_data['elfSymbolInfo'].data[symbol] = (0, 'NOTYPE', 'LOCAL', 'DEFAULT', 1)
+        for interval, position, expression in edits:
+            interval.symbolic_expressions[position] = expression
+        for dispatch, target in edges:
+            module.ir.cfg.add(gtirb.Edge(dispatch, target, gtirb.Edge.Label(gtirb.Edge.Type.Branch, direct=False)))
+        if records:
+            add_narrow_table_audit(module, records)
+            print('[teapot] repaired {} retained signed narrow fields; auditing {} fields at final link'.format(
+                len(edits), len(records)), flush=True)
+
     def end_module(self, module, functions):
         # Failed proofs only exclude widening. Retry the read-only planning
         # phase so no edits/symbols from an excluded table can leak through.
         # Shared or unknown consumers are still checked before any resize.
         excluded = set()
+        self._narrow_tables = {}
         while True:
             try:
-                return self._widen(module, functions, excluded)
+                self._widen(module, functions, excluded)
+                break
             except _LeaveNarrow as proof:
                 assert proof.consumers - excluded
                 excluded.update(proof.consumers)
                 print('[teapot] leaving narrow jump table unchanged: ' + proof.reason, flush=True)
+
+        self._repair_narrow_tables(module)
 
     def _widen(self, module, functions, excluded):
         if module.isa != gtirb.Module.ISA.ARM64:
@@ -744,10 +797,25 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                             not isinstance(base_expression.symbol.referent, gtirb.CodeBlock) or
                             symbol_address(base_expression.symbol) is None):
                         raise ValueError('unproved code base for byte jump table at ' + hex(load.address))
+                    signed = extended and bool((add_word >> 13) & 4)
+                    # Record sign evidence even if the table base or its later
+                    # lifetime is not strong enough to permit resizing. The
+                    # expressions themselves identify the associated code base.
+                    for candidate in tables.values():
+                        if (candidate['width'] == width and
+                                symbol_address(candidate['base']) == symbol_address(base_expression.symbol)):
+                            key = (candidate['interval'], candidate['start'])
+                            saved = self._narrow_tables.setdefault(key, dict(candidate, signed=set(), dispatches=set(),
+                                                                           proven_dispatches=set()))
+                            saved['signed'].add(signed)
+                            saved['dispatches'].add(block)
                     reaching = self._reaching_address(module, block, load_index, table_reg, decoded, spills=allowed_loads)
                     if reaching is None:
                         raise ValueError('unproved table base for byte jump table at ' + hex(load.address))
                     address, references, roots = reaching
+                    if (tables.get(address) is not None and tables[address]['width'] == width and
+                            symbol_address(tables[address]['base']) == symbol_address(base_expression.symbol)):
+                        self._narrow_tables[(tables[address]['interval'], tables[address]['start'])]['proven_dispatches'].add(block)
                     count = self._index_bound(block, load_index, load_word, decoded)
                     signed = extended and bool((add_word >> 13) & 4)
                     table = tables.get(address)
