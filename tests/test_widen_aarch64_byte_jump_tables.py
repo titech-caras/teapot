@@ -513,6 +513,19 @@ class WidenByteJumpTablesTests(unittest.TestCase):
                     self.assertTrue(any(target in members for members in module.aux_data['functionBlocks'].data.values()))
                     self.assertEqual([b.size for b in entries], [4, 4])
 
+    def test_unsigned_bound_on_taken_ls_edge(self):
+        for condition in (9, 8):  # B.LS proves the taken edge; B.HI does not.
+            with self.subTest(condition=condition):
+                ir, module, _, guard, dispatch, _, entries, _, _ = self.loop_fixture(partial=True)
+                bi = guard.byte_interval
+                bi.contents[guard.offset+4:guard.offset+8] = (0x54000020 | condition).to_bytes(4, 'little')
+                for edge in list(guard.outgoing_edges):
+                    ir.cfg.discard(edge)
+                    kind = gtirb.Edge.Type.Branch if edge.target is dispatch else gtirb.Edge.Type.Fallthrough
+                    ir.cfg.add(gtirb.Edge(guard, edge.target, gtirb.Edge.Label(kind, True, True)))
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertEqual([b.size for b in entries], [4, 4] if condition == 9 else [1, 1])
+
     def test_unsigned_guard_copied_to_x_index(self):
         _, module, _, guard, dispatch, _, entries, _, _ = self.loop_fixture(partial=True)
         # CMP W0,#1; B.HI, then MOV W8,W0 before the X8 indexed lookup.

@@ -502,11 +502,17 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                 return None
         counts = set()
         for edge in block.incoming_edges:
-            if (edge.label is None or edge.label.type != gtirb.Edge.Type.Fallthrough or
-                    not edge.label.conditional or not isinstance(edge.source, gtirb.CodeBlock)):
+            if (edge.label is None or not edge.label.conditional or
+                    not isinstance(edge.source, gtirb.CodeBlock)):
                 return None
             instructions = decoded(edge.source)
-            if len(instructions) < 2 or instructions[-1].mnemonic != 'b.hi':
+            if len(instructions) < 2:
+                return None
+            taken = (edge.label.type == gtirb.Edge.Type.Branch and edge.label.direct
+                     and instructions[-1].mnemonic == 'b.ls')
+            fallthrough = (edge.label.type == gtirb.Edge.Type.Fallthrough
+                           and instructions[-1].mnemonic == 'b.hi')
+            if not (taken or fallthrough):
                 return None
             compare = instructions[-2]
             word = int.from_bytes(compare.bytes, 'little')
@@ -520,8 +526,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                         instructions[-3].reg_name(r) == 'w' + str(index_register)
                         for r in instructions[-3].regs_access()[1]):
                     return None
-            if not any(e.label is not None and e.label.type == gtirb.Edge.Type.Branch and
-                       e.label.conditional and e.label.direct and e.target is not block
+            if not any(e.label is not None and e.label.type == (gtirb.Edge.Type.Fallthrough if taken else gtirb.Edge.Type.Branch) and
+                       e.label.conditional and (taken or e.label.direct) and e.target is not block
                        for e in edge.source.outgoing_edges):
                 return None
             counts.add(((word >> 10) & 4095) + 1)
