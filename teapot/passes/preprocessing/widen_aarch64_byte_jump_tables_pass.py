@@ -603,6 +603,44 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             table['entries'].append((position, expression))
         return table
 
+    def _signed_halfword_target(self, module, table, position, expression, pending_symbols):
+        """Repair a lifted unsigned interpretation of a proven SXTH lookup."""
+        if table['width'] != 2 or table['signed'] != {True}:
+            return None
+        raw = int.from_bytes(table['interval'].contents[position:position + 2], 'little')
+        if raw < 0x8000:
+            return None
+        base = symbol_address(expression.symbol2)
+        unsigned = base + 4 * raw
+        old = symbol_address(expression.symbol1)
+        # DDisasm can advance the erroneous unsigned destination over NOP
+        # padding. Require that exact explanation for the lifted expression.
+        if old < unsigned or (old - unsigned) % 4:
+            return None
+        if old != unsigned:
+            intervals = [bi for bi in module.byte_intervals if bi.address is not None and
+                         bi.address <= unsigned < old <= bi.address + len(bi.contents)]
+            if len(intervals) != 1:
+                return None
+            bi = intervals[0]
+            if bytes(bi.contents[unsigned - bi.address:old - bi.address]) != bytes.fromhex('1f2003d5') * ((old - unsigned) // 4):
+                return None
+        destination = base + 4 * (raw - 0x10000)
+        targets = list(module.code_blocks_at(destination))
+        if len(targets) != 1:
+            return None
+        target = targets[0]
+        for dispatch in table['dispatches']:
+            context = self._function(module, dispatch)
+            if context is None or target not in context[0]:
+                return None
+        symbol = next((s for s in target.references if not s.at_end), None)
+        if symbol is None:
+            if target not in pending_symbols:
+                pending_symbols[target] = gtirb.Symbol('.L__teapot_signed_table_' + target.uuid.hex, payload=target)
+            symbol = pending_symbols[target]
+        return gtirb.SymAddrAddr(4, 0, symbol, expression.symbol2)
+
     def end_module(self, module, functions):
         # Failed proofs only exclude widening. Retry the read-only planning
         # phase so no edits/symbols from an excluded table can leak through.
@@ -734,6 +772,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                         replacements.append((block.byte_interval, position, word.to_bytes(4, 'little')))
                     table['consumers'].append(load.address)
                     table['signed'].add(signed)
+                    table.setdefault('dispatches', set()).add(block)
                     allowed_references.update(references)
                     allowed_loads.add((block, load_index, table_reg))
                     table_roots.setdefault(address, set()).update(roots)
@@ -770,6 +809,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
 
         entries = []
         data_owners = set()
+        repaired_edges = set()
         padding = []
         alignments = module.aux_data.get('alignment')
         alignments = alignments.data if alignments is not None else {}
@@ -789,7 +829,13 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                 if (int.from_bytes(interval.contents[position:position + table['width']], 'little') != value & ((1 << bits) - 1) or
                         any(not (-(1 << (bits - 1)) <= value < (1 << (bits - 1)) if signed else 0 <= value < (1 << bits))
                             for signed in table['signed'])):
-                    raise ValueError('byte jump-table expression disagrees with its original lookup')
+                    repaired = self._signed_halfword_target(module, table, position, expression, pending_symbols)
+                    if repaired is None:
+                        raise ValueError('byte jump-table expression disagrees with its original lookup')
+                    for dispatch in table['dispatches']:
+                        repaired_edges.add((dispatch, repaired.symbol1.referent))
+                    expression = repaired
+                    value = (symbol_address(expression.symbol1) - symbol_address(expression.symbol2)) // 4
                 entries.append((interval, position, expression, value, table['width']))
 
             # Scaled AArch64 LO12 loads require 2/4/8/16-byte alignment even
@@ -809,6 +855,9 @@ class WidenAArch64ByteJumpTablesPass(Pass):
 
         # Validate everything before changing any bytes. Code edits preserve
         # instruction count, register dependencies, CFG, and liveness offsets.
+        for dispatch, target in repaired_edges:
+            module.ir.cfg.add(gtirb.Edge(dispatch, target,
+                gtirb.Edge.Label(gtirb.Edge.Type.Branch, direct=False)))
         if pending_returns:
             with make_modify_cache(module, Function.build_functions(module)) as cache:
                 for (owner, address), (anchor, dispatches) in pending_returns.items():

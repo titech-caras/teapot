@@ -727,6 +727,38 @@ class WidenByteJumpTablesTests(unittest.TestCase):
                 self.assertEqual(instructions[2].mnemonic, 'ldr')
                 self.assertIn(('sxtw' if signed else 'uxtw') + ' #2', instructions[4].op_str)
 
+    def test_signed_halfword_lifted_as_unsigned_with_padding(self):
+        for padding in (bytes.fromhex('1f2003d5') * 2, bytes.fromhex('000020d4') * 2):
+            with self.subTest(padding=padding.hex()):
+                ir, module, source, data, entries, after = self.fixture(True, True)
+                correct = data.symbolic_expressions[0].symbol1
+                base = data.symbolic_expressions[0].symbol2
+                data.contents = b'\xff\xff\0\0end'
+                data.size = len(data.contents)
+                entries[0].size = entries[1].size = 2
+                entries[1].offset = 2
+                after.referent.offset = 4
+                data.symbolic_expressions[2] = data.symbolic_expressions.pop(1)
+                module.aux_data['symbolicExpressionSizes'].data = {gtirb.Offset(data, i): 2 for i in (0, 2)}
+                source.byte_interval.contents[8:12] = (0x78685929).to_bytes(4, 'little')
+                source.byte_interval.contents[16:20] = (0x8b29a909).to_bytes(4, 'little')
+                wrong_interval = gtirb.ByteInterval(address=correct.referent.address + 0x40000,
+                    contents=padding + bytes.fromhex('c0035fd6'), section=source.byte_interval.section)
+                wrong_block = gtirb.CodeBlock(offset=8, size=4, byte_interval=wrong_interval)
+                wrong = gtirb.Symbol('unsigned_wrong_case', payload=wrong_block, module=module)
+                data.symbolic_expressions[0] = gtirb.SymAddrAddr(4, 0, wrong, base)
+                key = next(iter(module.aux_data['functionBlocks'].data))
+                module.aux_data['functionBlocks'].data[key].update({correct.referent, base.referent})
+                if padding[:4] != bytes.fromhex('1f2003d5'):
+                    with self.assertRaisesRegex(ValueError, 'disagrees with its original lookup'):
+                        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                    continue
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertIs(data.symbolic_expressions[0].symbol1, correct)
+                self.assertEqual(bytes(data.contents[:4]), b'\xff' * 4)
+                self.assertEqual(entries[0].size, 4)
+                self.assertTrue(any(e.target is correct.referent for e in source.outgoing_edges))
+
     def test_clang_moves_between_target_add_and_branch(self):
         for inserted in ('e0031faae103c0f2', '200000d000fc1791'):
             with self.subTest(inserted=inserted):
