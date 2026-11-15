@@ -389,6 +389,19 @@ def validate_linked_copies(elf, executable):
         symbol = copy['symbol']
         matches = [candidate for candidate in actual if all(candidate.get(key) == symbol.get(key)
                    for key in ('name', 'version', 'size'))]
+        if not matches:
+            # Preserve the original lookup identity at the COPY destination too;
+            # an ordinary definition or an unrelated copied object is insufficient.
+            destinations = [candidate for candidate in symbols
+                            if all(candidate.get(key) == symbol.get(key) for key in
+                                   ('name', 'version', 'size', 'type', 'binding', 'visibility'))
+                            and isinstance(candidate['section'], int)]
+            matches = [candidate for candidate in actual
+                       if candidate['name'] in copy.get('provider_aliases', ())
+                       and all(candidate.get(key) == symbol.get(key) for key in ('version', 'size'))
+                       and candidate.get('version_library') in (None, copy['provider'])
+                       and any(all(candidate[key] == destination[key] for key in
+                                   ('address', 'section', 'size')) for destination in destinations)]
         if len(matches) != 1 or copy['provider'] not in needed:
             reject('COPY_RELOCATION', executable['path'], 'final loader COPY lost: ' + symbol['name'])
 
@@ -1756,6 +1769,24 @@ def validate_closure(executable, selected, external):
                 or symbol.get('version_library') not in (None, matches[0][0]['soname'])):
             reject('COPY_RELOCATION', executable['path'], 'COPY provider is not an exact external object: ' + symbol['name'])
         copy['provider'] = matches[0][0]['soname']
+        provider, definition = matches[0]
+        # Linkers may choose another public name for the same loader object.
+        # Record only exact, uniquely resolved aliases in the admitted provider.
+        copy['provider_aliases'] = []
+        for alias in provider['symbols']:
+            if (alias['visibility'] != 'STV_DEFAULT' or
+                    alias['binding'] not in ('STB_GLOBAL', 'STB_WEAK') or
+                    any(alias.get(key) != definition.get(key) for key in
+                        ('address', 'section', 'size', 'type', 'version'))):
+                continue
+            owners = [candidate for name, item in providers.items() if name in reachable
+                      for candidate in item['symbols']
+                      if candidate['name'] == alias['name'] and candidate['section'] != 'SHN_UNDEF'
+                      and candidate.get('version') == alias.get('version')
+                      and candidate['visibility'] == 'STV_DEFAULT']
+            if len(owners) == 1:
+                copy['provider_aliases'].append(alias['name'])
+
     # The executable is first in the loader scope. Preserve its original
     # exports when only external DSOs also define them. Selected duplicates
     # keep the ordinary strong-definition contract below.
