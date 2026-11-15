@@ -89,7 +89,25 @@ class X64TextDiftPropagationLLVMPass(TextDiftLLVMBase, X64DiftOperandHelpers):
             and len(effects.regs_write) == 0
         )
 
+    @staticmethod
+    def _lower_high_byte_extracts(asm):
+        # LLVM can extract byte 1 of a packed tag word through AH/BH/CH/DH.
+        # The allocated scratch GPR need not have an encodable high-byte view.
+        # Save the word on the private replay stack and load byte 1 instead.
+        # PUSH/MOVZX/LEA preserve flags and the source (unless also the target).
+        # The existing spill wrapper owns RSP. Skip the SysV red zone so
+        # this temporary does not overwrite LLVM leaf-function spill slots.
+        pattern = r"(?m)^(\s*)movzb([wlq])\s+%([abcd])h,\s*(%[a-z0-9]+)\s*$"
+        def lower(match):
+            _, width, source, destination = match.groups()
+            return ("leaq -128(%rsp), %rsp\n"
+                    f"pushq %r{source}x\n"
+                    f"movzb{width} 1(%rsp), {destination}\n"
+                    "leaq 136(%rsp), %rsp")
+        return re.sub(pattern, lower, asm)
+
     def _get_register_usage(self, asm):
+        asm = self._lower_high_byte_extracts(asm)
         regs = {
             self.rewriting_ctx._abi.get_register(r)
             for r in re.findall("%([0-9a-zA-Z]+)", asm)
@@ -136,7 +154,7 @@ class X64TextDiftPropagationLLVMPass(TextDiftLLVMBase, X64DiftOperandHelpers):
                                            scratch_plan=None):
         @patch_constraints(scratch_registers=len(registers.registers), clobbers_flags=True)
         def patch(ctx: InsertionContext):
-            asm = assembly.strip()
+            asm = self._lower_high_byte_extracts(assembly).strip()
             if registers.has_reg_spill:
                 asm = f"""
                     movq %rsp, old_rsp
