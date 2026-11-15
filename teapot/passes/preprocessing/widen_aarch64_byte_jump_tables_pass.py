@@ -652,8 +652,6 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         positions = {id(e): (bi, pos) for bi in module.byte_intervals
                      for pos, e in bi.symbolic_expressions.items()}
         for table in self._narrow_tables.values():
-            if True not in table['signed']:
-                continue
             for _, expression in table['entries']:
                 where = positions.get(id(expression))
                 if where is None:
@@ -662,9 +660,11 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                 width = widths.data.get(gtirb.Offset(interval, position))
                 if width not in (1, 2):
                     continue
-                raw = int.from_bytes(interval.contents[position:position + width], 'little', signed=True)
+                raw = int.from_bytes(interval.contents[position:position + width], 'little', signed=table['signed'] == {True})
                 difference = symbol_address(expression.symbol1) - symbol_address(expression.symbol2)
                 if difference != raw * 4:
+                    if table['signed'] != {True}:
+                        raise ValueError('contradictory narrow jump-table extension at ' + hex(interval.address + position))
                     if table['proven_dispatches'] != table['dispatches']:
                         raise ValueError('unproved table provenance for signed narrow repair at ' + hex(interval.address + position))
                     current = dict(table, interval=interval)
@@ -675,7 +675,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                     for dispatch in table['dispatches']:
                         edges.add((dispatch, fixed.symbol1.referent))
                     expression = fixed
-                records.append((interval, position, width, expression.symbol1, expression.symbol2))
+                for signed in table['signed']:
+                    records.append((interval, position, width, expression.symbol1, expression.symbol2, signed))
         # No field or CFG changes until every retained table has been checked.
         for symbol in pending.values():
             module.symbols.add(symbol)
