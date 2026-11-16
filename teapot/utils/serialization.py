@@ -5,6 +5,9 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 import os
+import gzip
+from pathlib import Path
+import struct
 from typing import Iterable, Union
 
 import gtirb
@@ -166,3 +169,59 @@ def save_protobuf_ordered(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"]) ->
     with open(path, "wb") as stream:
         stream.write(GTIRB_MAGIC_CHARS + b"\0\0" + PROTOBUF_VERSION.to_bytes(1, byteorder="little"))
         stream.write(message.SerializeToString())
+
+
+def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
+                        *, max_estimated_bytes: int = 1 << 30) -> tuple[Path, Path | None]:
+    """Terminal export, using the pinned printer's sidecar for large expressions.
+
+    Ordinary IRs use exactly the existing serializer. For large IRs, stream the
+    expression maps separately rather than constructing a protobuf message over
+    its signed 32-bit size limit. The printer restores these exact expressions
+    before layout. On this path the Python maps are consumed to avoid retaining
+    them alongside the printer's restored maps. Blocks, symbols, interval bytes,
+    addresses and aux data stay unchanged; subsequent rewriting is not allowed.
+    The partial protobuf has a distinct name and must be used with its sidecar.
+    """
+    require_inspected("gtirb")
+    path = Path(path)
+    intervals = [bi for m in ir.modules for s in m.sections for bi in s.byte_intervals]
+    # Conservative preflight; avoid a giant temporary protobuf merely to measure
+    # it. The estimate also includes small per-block and per-expression records.
+    estimated = sum(len(bi.contents) + 64 * len(bi.blocks) +
+                    128 * len(bi.symbolic_expressions) for bi in intervals)
+    if estimated < max_estimated_bytes:
+        save_protobuf_ordered(ir, path)
+        return path, None
+    groups = [bi for bi in intervals if bi.symbolic_expressions]
+    if not groups:
+        raise ValueError("oversized printer IR without expressions to externalize")
+    sidecar = path.with_suffix(".symbolic-expressions.gz")
+    compact = path.with_suffix(".print.gtirb")
+    count = sum(len(bi.symbolic_expressions) for bi in groups)
+    print(f"[teapot] printer sidecar: {count} expressions; "
+          f"{sum(len(bi.contents) for bi in intervals)} interval bytes; "
+          f"largest interval {max(len(bi.contents) for bi in intervals)} bytes", flush=True)
+    with sidecar.open("wb") as raw, gzip.GzipFile(
+            fileobj=raw, mode="wb", filename="", mtime=0, compresslevel=1) as stream:
+        stream.write(b"GTIRBSE1" + struct.pack("<QQ", len(groups), count))
+        for bi in groups:
+            stream.write(bi.uuid.bytes + struct.pack("<Q", len(bi.symbolic_expressions)))
+            # Never sort/copy a potentially hundred-million-entry dictionary.
+            # The C++ reader restores entries by offset, independently of order.
+            for offset, expr in bi.symbolic_expressions.items():
+                attrs = sorted(a.value if hasattr(a, "value") else a for a in expr.attributes)
+                if isinstance(expr, gtirb.SymAddrConst):
+                    kind, payload = 0, expr.symbol.uuid.bytes
+                elif isinstance(expr, gtirb.SymAddrAddr):
+                    kind = 1
+                    payload = struct.pack("<q", expr.scale) + expr.symbol1.uuid.bytes + expr.symbol2.uuid.bytes
+                else:
+                    raise TypeError("unsupported sidecar symbolic expression")
+                # Widths remain in symbolicExpressionSizes in the compact IR.
+                stream.write(struct.pack("<QBBHQq", offset, kind, 0, len(attrs), 0, expr.offset))
+                stream.write(payload)
+                stream.write(struct.pack("<" + "H" * len(attrs), *attrs))
+            bi.symbolic_expressions = {}
+    save_protobuf_ordered(ir, compact)
+    return compact, sidecar
