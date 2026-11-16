@@ -544,6 +544,12 @@ class TeapotPipeline:
                                               if isinstance(block, gtirb.CodeBlock) and block.size}
             where = f"{site.address:#x}" if site.address is not None else str(site.uuid)
             call = ends_by_interval[interval].get(site.offset)
+            if transient_section.module.isa == gtirb.Module.ISA.ARM64:
+                from teapot.passes.common.aarch64_preserving_transfers import (
+                    return_pad_predecessor, is_relaxed_call_to_pad)
+                call, pad_offsets = return_pad_predecessor(site, ends_by_interval[interval])
+                if is_relaxed_call_to_pad(call, interval, pad_offsets):
+                    continue
             if call is None:
                 misplaced.append(f"nothing ends right before the return site at {where}")
                 continue
