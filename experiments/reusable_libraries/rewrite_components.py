@@ -39,7 +39,7 @@ from teapot.datacls.linked_component import LinkedComponent
 from teapot.arch import get_arch, module_isa_name
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
-from teapot.utils.serialization import compact_for_pprinter, save_protobuf_ordered
+from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
 from experiments.reusable_libraries.targets import (
     for_machine, mode_for, mode_metadata, target_for, MODES, TARGET_IDENTIFICATIONS)
 
@@ -399,12 +399,22 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     compact_stats = compact_for_pprinter(ir)
     dump(directory / "compaction.json", asdict(compact_stats))
     print("[teapot] compact component output " + json.dumps(asdict(compact_stats)), flush=True)
-    save_protobuf_ordered(ir, instrumented)
+    instrumented, expression_sidecar = save_pprinter_input(ir, instrumented)
     # --layout: rewritten intervals keep their original addresses while growing, so they can
     # overlap; the pprinter finds function aliases by address and would otherwise print a
     # normal function's .size inside a transient function that shares its address.
     printer = [args.pprinter, "--ir", instrumented, "--asm", directory / "raw.S",
                "--policy", "complete", "--shared", "no", "--layout"]
+    if expression_sidecar is not None:
+        # Rewriting is finished. Release analysis state before the printer
+        # restores the expression maps in its own process.
+        import gc
+        del pipeline
+        gc.collect()
+        printer += ["--symbolic-expression-sidecar", expression_sidecar]
+        dump(directory / "printer-input.json", {
+            "ir": instrumented.name, "symbolic_expression_sidecar": expression_sidecar.name,
+            "sidecar_required": True, "format": "GTIRBSE1"})
     if item["role"] == "selected" and not args.preserve_selected_lifecycle:
         printer += ["--skip-section", ".init", ".fini"]
     run(directory, "print", printer)
@@ -421,9 +431,11 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     validate_object(directory / "component.o", component_id, own_exports, len(item["application_fdes"]),
                     item['machine'], converter.eh_cfi_entries, args.target_identification,
                     riscv_profile=getattr(args, 'riscv_profile', 'lp64d'))
-    recorded = ["key.json", "lift.gtirb", "instrumented.gtirb", "raw.S", "component.o",
+    recorded = ["key.json", "lift.gtirb", instrumented.name, "raw.S", "component.o",
                 "selected-version-bindings.json", "compaction.json",
                 "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json"]
+    if expression_sidecar is not None:
+        recorded += [expression_sidecar.name, "printer-input.json"]
     if isa == 'RISCV64':
         from teapot.arch.riscv64.relocation_audit import audit_branch_relocations
         dump(directory / 'branch-range-audit.json', audit_branch_relocations(directory / 'component.o'))
