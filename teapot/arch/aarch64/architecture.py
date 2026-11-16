@@ -63,7 +63,8 @@ class AArch64Architecture(
 
         # DDisasm supplies relocatable page/GOT references. Widening remains a
         # rewriter transformation because instrumentation can grow the table.
-        return [NormalizeAArch64GotAnchorsPass(decoder), WidenAArch64ByteJumpTablesPass()]
+        return [NormalizeAArch64GotAnchorsPass(decoder), WidenAArch64ByteJumpTablesPass(
+            assume_private_jump_tables=getattr(self, 'assume_private_jump_tables', False))]
 
     def relax_conditional_branches(self, module, *, direct_pads) -> None:
         from gtirb_capstone.instructions import GtirbInstructionDecoder

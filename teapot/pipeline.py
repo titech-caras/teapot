@@ -124,6 +124,7 @@ def _add_arch_feature(module: gtirb.Module, feature: str):
 
 @dataclass(frozen=True)
 class InstrumentationOptions:
+    assume_private_jump_tables: bool = False
     enable_dift: bool = True
     eager_transient_dift: bool = False
     enable_asan: bool = True
@@ -253,6 +254,7 @@ class TeapotPipeline:
         self.mode = validate_options(self.options, self.arch.name, component=self.linked_component is not None)
         if self.mode.architecture is not None:
             self.arch = self.mode.architecture()
+        object.__setattr__(self.arch, "assume_private_jump_tables", self.options.assume_private_jump_tables)
         object.__setattr__(self.arch, "hashed_nested", self.options.nested_policy == "hashed")
         from teapot.riscv_profile import PURE
         if self.riscv_profile == PURE:

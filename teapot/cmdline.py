@@ -145,6 +145,8 @@ def main():
             "expression widths that the GTIRB pretty-printer does not consume."
         ),
     )
+    parser.add_argument("--assume-private-jump-tables", action="store_true",
+                        help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
     args = parser.parse_args()
     if args.nested_policy is not None and not args.enable_nested_speculation:
         parser.error("--nested-policy requires --enable-nested-speculation")
@@ -164,6 +166,7 @@ def main():
 
     ir = gtirb.IR.load_protobuf(args.input)
     options = InstrumentationOptions(
+        assume_private_jump_tables=args.assume_private_jump_tables,
         enable_dift=not args.disable_dift,
         eager_transient_dift=args.transient_dift == "eager",
         enable_asan=not args.disable_asan,

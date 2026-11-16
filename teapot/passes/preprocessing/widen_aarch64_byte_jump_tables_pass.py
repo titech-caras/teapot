@@ -39,6 +39,9 @@ class WidenAArch64ByteJumpTablesPass(Pass):
     CFG targets. This is not a decoder for arbitrary computed-jump idioms.
     """
 
+    def __init__(self, *, assume_private_jump_tables=False):
+        self.assume_private_jump_tables = assume_private_jump_tables
+
     @staticmethod
     def _expression(instruction, block):
         return block.byte_interval.symbolic_expressions.get(
@@ -408,6 +411,13 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             cached.update(effects)
             return combine([effects[key] for key in roots])
 
+        assumptions = set()
+
+        def unproved_lifetime(reason):
+            if not self.assume_private_jump_tables:
+                raise ValueError(reason)
+            assumptions.add(reason)
+
         for root in roots:
             context = self._function(module, root[0])
             pending, seen = [root], set()
@@ -437,7 +447,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                         if effect is True:
                             break
                         if effect is None:
-                            raise ValueError('byte jump-table base x{} from {:#x} escapes through an unproved call at {:#x}'.format(
+                            unproved_lifetime('byte jump-table base x{} from {:#x} escapes through an unproved call at {:#x}'.format(
                                 register, root[0].address, inst.address))
                     if inst.mnemonic in ('svc', 'hvc', 'smc'):
                         raise ValueError('byte jump-table base escapes through a system call')
@@ -452,7 +462,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                             # observed callers, or a generic liveness mask.
                             if not (register == 1 and len(owners) == 1 and
                                     has_pointer_return_contract(module, owners[0])):
-                                raise ValueError('byte jump-table base x{} from {:#x} escapes through a return value at {:#x}'.format(
+                                unproved_lifetime('byte jump-table base x{} from {:#x} escapes through a return value at {:#x}'.format(
                                     register, root[0].address, inst.address))
                         break
                 else:
@@ -470,21 +480,26 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                         if effect is True or (effect is False and register not in (0, 1)):
                             continue
                     successors = []
+                    assumed_exit = False
                     for edge in block.outgoing_edges:
                         if edge.label is not None and edge.label.type == gtirb.Edge.Type.Call:
                             continue
                         if (context is None or edge.label is None or edge.label.type not in
                                 (gtirb.Edge.Type.Branch, gtirb.Edge.Type.Fallthrough) or
                                 not isinstance(edge.target, gtirb.CodeBlock) or edge.target not in context[0]):
-                            raise ValueError('unproved byte jump-table base exit')
+                            unproved_lifetime('unproved byte jump-table base exit')
+                            assumed_exit = True
+                            continue
                         successors.append(edge.target)
-                    if not successors:
+                    if not successors and not assumed_exit:
                         # A block ending in a call with no fallthrough (DDisasm's
                         # no-return analysis, e.g. abort) ends every path through it.
                         if instructions and instructions[-1].mnemonic in AARCH64_CALL_MNEMONICS:
                             continue
                         raise ValueError('unproved byte jump-table base lifetime')
                     pending.extend((successor, 0, register) for successor in successors)
+
+        return assumptions
 
     @staticmethod
     def _index_bound(block, index, load_word, decoded):
@@ -867,7 +882,9 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         for table in selected:
             address = table['interval'].address + table['start']
             try:
-                self._validate_base_uses(module, table_roots[address], allowed_loads, decoded)
+                table['original_address'] = address
+                table['private_assumptions'] = self._validate_base_uses(
+                    module, table_roots[address], allowed_loads, decoded)
             except ValueError as error:
                 raise _LeaveNarrow(table['consumers'], error) from error
         selected.sort(key=lambda table: table['interval'].address + table['start'])
@@ -968,6 +985,10 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             interval.symbolic_expressions[position] = expression
             # edit_byte_interval can replace the AuxData's underlying map.
             module.aux_data['symbolicExpressionSizes'].data[gtirb.Offset(interval, position)] = 4
+        for table in selected:
+            if table['private_assumptions']:
+                print('[teapot] WARNING: --assume-private-jump-tables widened table {:#x}: {}'.format(
+                    table['original_address'], '; '.join(sorted(table['private_assumptions']))), flush=True)
         print('[teapot] widened {} AArch64 byte jump tables ({} entries)'.format(
             len(selected), len(entries)), flush=True)
         # These contracts describe the pre-normalization body. Do not emit

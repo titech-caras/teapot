@@ -565,6 +565,8 @@ def main():
                         help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
+    parser.add_argument("--assume-private-jump-tables", action="store_true",
+                        help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
     args = parser.parse_args()
     if not 1 <= args.jobs <= 8:
         parser.error("--jobs must be 1..8")
@@ -618,6 +620,7 @@ def main():
     args.mode_layout, args.mode_tag_storage = mode['layout'], mode['tag_storage']
     target_for(isa, args.target_identification)
     args.instrumentation_options = InstrumentationOptions(
+        assume_private_jump_tables=args.assume_private_jump_tables,
         aarch64_tag_storage=mode['tag_storage'], target_identification=args.target_identification)
     # Once, before any cache lookup: a cached component skips the pipeline and
     # with it the rewrite-time check against this runtime.
