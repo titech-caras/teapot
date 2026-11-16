@@ -75,8 +75,13 @@ class X64Architecture(
         mark_input_instructions(section, decoder)
 
     def transient_coalescing_passes(self, reg_manager, section, decoder):
+        from gtirb_capstone.instructions import GtirbInstructionDecoder
         from teapot.passes.transient.x64_wrapper_coalescing import X64WrapperCoalescingPass
-        return [X64WrapperCoalescingPass(reg_manager, section, decoder)]
+        # Coalescing reads each expanded block once, registers only deletions,
+        # and never performs register allocation. Retaining its decoded patch
+        # instructions until after application needlessly raises the peak.
+        return [X64WrapperCoalescingPass(
+            reg_manager, section, GtirbInstructionDecoder(section.module.isa))]
 
     def create_transient_memlog_pass(self, reg_manager, section, decoder):
         from teapot.passes.transient.memlog.x64 import X64TransientMemlogPass
