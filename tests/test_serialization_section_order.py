@@ -47,6 +47,15 @@ def fixture():
     return ir
 
 
+def section_payload(section):
+    # Compare payloads independently of the repeated-field insertion order.
+    result = copy.deepcopy(section)
+    result.byte_intervals.sort(key=lambda interval: interval.uuid)
+    for interval in result.byte_intervals:
+        interval.blocks.sort(key=lambda block: getattr(block, block.WhichOneof("value")).uuid)
+    return result
+
+
 def shuffled_message(ir, seed):
     message = ir._to_protobuf()
     for module in message.modules:
@@ -72,7 +81,7 @@ class SerializationSectionOrderTests(unittest.TestCase):
         ir = fixture()
         expected = ir._to_protobuf()
         names = sorted(section.name for section in ir.modules[0].sections)
-        sections = {section.uuid: copy.deepcopy(section) for section in expected.modules[0].sections}
+        sections = {section.uuid: section_payload(section) for section in expected.modules[0].sections}
         with evidence_directory("payloads") as directory:
             for seed in range(12):
                 with self.subTest(seed=seed):
@@ -83,7 +92,7 @@ class SerializationSectionOrderTests(unittest.TestCase):
                     actual = IRMessage()
                     actual.ParseFromString(path.read_bytes()[8:])
                     self.assertEqual([section.name for section in actual.modules[0].sections], names)
-                    self.assertEqual({section.uuid: section for section in actual.modules[0].sections}, sections)
+                    self.assertEqual({section.uuid: section_payload(section) for section in actual.modules[0].sections}, sections)
             # Serialization must not reorder/mutate the in-memory module or its
             # addresses, UUIDs, instructions, expressions or aux data.
             self.assertEqual(ir._to_protobuf(), expected)
