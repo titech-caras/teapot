@@ -335,18 +335,27 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                     names = {symbol.name for symbol in current.references}
                     # Public AAPCS64 interfaces have no x9-x15 parameters.
                     # Do not infer a clobber: keep the value tracked at return.
-                    if 9 <= register <= 15:
+                    if names and names <= {'abort', '__stack_chk_fail'}:
+                        # Both take no arguments and never return.
+                        value = True
+                    elif 9 <= register <= 15:
                         value = bool(names) and names <= {
                             'exit', '_exit', 'abort', '__assert_fail', '__stack_chk_fail', 'siglongjmp'}
                     elif register == 8 and names and names <= {
                             'strlen', 'malloc', 'free', 'realloc', 'memcpy', 'memmove',
                             'sprintf', 'fprintf', 'fputs', 'fwrite', 'putc', 'gcvt',
-                            'closedir', '__ctype_b_loc'}:
+                            'closedir', '__ctype_b_loc', '__cxa_allocate_exception'}:
                         # These C/POSIX interfaces return scalars or void;
                         # none accepts an indirect aggregate result slot.
                         value = False
                     elif register <= 18 and names == {'__errno_location'}:
                         value = register == 0
+                elif (isinstance(current, gtirb.CodeBlock) and start == 0 and
+                      9 <= register <= 15 and any(current in entries for entries in
+                          module.aux_data['functionEntries'].data.values())):
+                    # AAPCS64 function entries have no x9-x15 inputs. Do not
+                    # assume they are overwritten: track the caller on return.
+                    value = False
                 elif isinstance(current, gtirb.CodeBlock):
                     instructions = decoded(current)
                     if instructions and sum(i.size for i in instructions) == current.size:
@@ -561,8 +570,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         for position in range(start, start + count * width, width):
             value = int.from_bytes(interval.contents[position:position + width], 'little', signed=signed)
             destination = base_address + 4 * value
-            candidates = [b for b in targets if isinstance(b, gtirb.CodeBlock) and
-                          b in context[0] and b.address == destination]
+            candidates = [b for b in module.code_blocks_at(destination)
+                          if b in context[0]]
             if len(candidates) != 1:
                 # A bounded switch may enter the final RET of another case,
                 # skipping its value setup. DDisasm can leave that RET inside
@@ -601,6 +610,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                     symbol = pending_symbols[target]
                 expression = gtirb.SymAddrAddr(4, 0, symbol, base)
             table['entries'].append((position, expression))
+            if len(candidates) == 1 and target not in targets:
+                table.setdefault('recovered_edges', set()).add((block, target))
         return table
 
     def _signed_halfword_target(self, module, table, position, expression, pending_symbols):
@@ -883,6 +894,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         alignments = module.aux_data.get('alignment')
         alignments = alignments.data if alignments is not None else {}
         for table in selected:
+            repaired_edges.update(table.get('recovered_edges', ()))
             interval = table['interval']
             for position, expression in table['entries']:
                 owners = [block for block in interval.blocks

@@ -72,6 +72,45 @@ class WidenByteJumpTablesTests(unittest.TestCase):
             module.aux_data['encodings'] = gtirb.AuxData({entries[0]: 'ascii'}, 'mapping<UUID,string>')
         return ir, module, setup, guard, dispatch, data, entries, cases, suffix
 
+    def test_bounded_target_with_missing_edge_in_same_function(self):
+        ir, module, _, _, dispatch, _, entries, cases, _ = self.loop_fixture(partial=True)
+        for edge in list(dispatch.outgoing_edges):
+            if edge.target is cases[1]:
+                ir.cfg.discard(edge)
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+        self.assertTrue(any(e.target is cases[1] for e in dispatch.outgoing_edges))
+
+    def test_stack_check_failure_does_not_consume_x5(self):
+        module, _, entries = self.call_exit_fixture(external='__stack_chk_fail', register=5,
+                                                   reads_after=True)
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_exception_allocation_has_no_x8_result_argument(self):
+        module, _, entries = self.call_exit_fixture(external='__cxa_allocate_exception', register=8)
+        bi = next(bi for bi in module.byte_intervals if bi.address == 0x1000)
+        bi.contents[12:16] = (0x710004ff).to_bytes(4, 'little')
+        word = int.from_bytes(bi.contents[20:24], 'little')
+        bi.contents[20:24] = ((word & ~(31 << 16)) | (7 << 16)).to_bytes(4, 'little')
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_public_tail_entry_has_no_scratch_argument(self):
+        import uuid
+        module, _, entries = self.call_exit_fixture([0x39400140, 0xd65f03c0])
+        edge = next(e for e in module.ir.cfg if e.label.type == gtirb.Edge.Type.Call)
+        caller, callee = edge.source, edge.target
+        caller.byte_interval.contents[caller.offset:caller.offset+4] = (0x14000000).to_bytes(4, 'little')
+        for old in list(caller.outgoing_edges):
+            module.ir.cfg.discard(old)
+        module.ir.cfg.add(gtirb.Edge(caller, callee, gtirb.Edge.Label(gtirb.Edge.Type.Branch)))
+        key = uuid.uuid4()
+        module.aux_data['functionEntries'].data[key] = {callee}
+        module.aux_data['functionBlocks'].data[key] = {callee}
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+
     def test_unproved_table_does_not_disable_independent_widening(self):
         ir, module, _, _, _, _, proven, _, _ = self.loop_fixture()
         other_ir, other, setup, _, _, data, narrow, _, _ = self.loop_fixture()
@@ -192,11 +231,13 @@ class WidenByteJumpTablesTests(unittest.TestCase):
             WidenAArch64ByteJumpTablesPass().end_module(module, [])
         self.assertEqual((bytes(data.contents), bytes(setup.contents)), before)
 
-    def test_partial_table_requires_all_cfg_targets(self):
+    def test_partial_table_requires_same_function_targets(self):
         ir, module, setup, _, dispatch, data, _, cases, _ = self.loop_fixture(partial=True)
         for edge in list(dispatch.outgoing_edges):
             if edge.target is cases[0]:
                 ir.cfg.discard(edge)
+        for members in module.aux_data['functionBlocks'].data.values():
+            members.discard(cases[0])
         # Do not leave an unreachable predecessor of the guard: that would
         # independently (and correctly) fail the reaching-base proof first.
         for edge in list(cases[0].outgoing_edges):
@@ -433,7 +474,7 @@ class WidenByteJumpTablesTests(unittest.TestCase):
         import uuid
         for reads in (False, True):
             with self.subTest(reads=reads):
-                module, _, entries = self.call_exit_fixture(([0x39400140] if reads else []) + [0xd65f03c0])
+                module, _, entries = self.call_exit_fixture(([0x39400040] if reads else [0xd2800002]) + [0xd65f03c0], register=2)
                 edge = next(e for e in module.ir.cfg if e.label.type == gtirb.Edge.Type.Call)
                 caller, callee = edge.source, edge.target
                 caller.byte_interval.contents[caller.offset:caller.offset+4] = (0x14000000).to_bytes(4, 'little')
