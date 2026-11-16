@@ -656,6 +656,55 @@ def eh_cfi_entries(elf, path):
     return dwarf.EH_CFI_entries()
 
 
+def resolve_arm64_lsda_references(module, item):
+    """Bind reused ARM mapping-label CFI to the original FDE's LSDA address.
+
+    Older lifts can select an undefined debug-section mapping label by name.
+    Keep every valid UUID unchanged; repair only duplicate $d.N names with an
+    exact loaded data referent at the independently decoded ELF address.
+    """
+    if module.isa != gtirb.Module.ISA.ARM64:
+        return []
+    cfi = module.aux_data.get('cfiDirectives')
+    if cfi is None:
+        return []
+    targets = {fde['start']: fde for fde in item['application_fdes']}
+    pending, records = [], []
+    for offset, directives in cfi.data.items():
+        block = offset.element_id
+        if not isinstance(block, gtirb.CodeBlock) or block.address is None:
+            continue
+        for index, (directive, operands, uid) in enumerate(directives):
+            if directive != '.cfi_lsda' or operands == [255]:
+                continue
+            symbol = module.ir.get_by_uuid(getattr(uid, 'uuid', uid))
+            if not isinstance(symbol, gtirb.Symbol) or not re.fullmatch(r'\$d\.\d+', symbol.name):
+                continue
+            peers = list(module.symbols_named(symbol.name))
+            if len(peers) < 2:
+                continue
+            fde = targets.get(block.address + offset.displacement)
+            if fde is None or not fde.get('lsda') or operands != [fde['lsda_encoding']]:
+                reject('CFI_LSDA_IDENTITY', item['path'], 'missing original FDE LSDA evidence')
+            def matches(candidate):
+                data = candidate.referent if isinstance(candidate, gtirb.Symbol) else None
+                return (isinstance(data, gtirb.DataBlock) and data.address is not None and
+                        data.section is not None and gtirb.Section.Flag.Loaded in data.section.flags and
+                        data.address + (data.size if candidate.at_end else 0) == fde['lsda'])
+            if matches(symbol):
+                continue
+            candidates = [candidate for candidate in peers if matches(candidate)]
+            if len(candidates) != 1:
+                reject('CFI_LSDA_IDENTITY', item['path'], 'no unique loaded mapping label at LSDA address')
+            target = candidates[0]
+            pending.append((directives, index, (directive, operands, target.uuid)))
+            records.append(dict(function=fde['start'], lsda=fde['lsda'], name=symbol.name,
+                                old_uuid=str(symbol.uuid), new_uuid=str(target.uuid)))
+    for directives, index, replacement in pending:
+        directives[index] = replacement
+    return records
+
+
 class StartupImage:
     """Validate fixed GCC/glibc CRT instruction forms and their actual targets.
 
@@ -1596,7 +1645,11 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                             s['sh_addr'] <= start and start + size <= s['sh_addr'] + s['sh_size']
                             for s in elf.iter_sections()):
                         reject('INVALID_UNWIND_RANGE', path, hex(start))
-                    result['application_fdes'].append({'start': start, 'size': size, 'names': names})
+                    fde = {'start': start, 'size': size, 'names': names}
+                    if machine == 'EM_AARCH64':
+                        fde.update(lsda=entry.lsda_pointer,
+                                   lsda_encoding=entry.cie.augmentation_dict.get('LSDA_encoding'))
+                    result['application_fdes'].append(fde)
             except Unsupported:
                 raise
             except Exception as error:
@@ -2224,6 +2277,7 @@ def reconstruct(item, args, out, index=0, priority=None):
                'use the component rewrite driver or teapot.fault_risc_assembly with matching instrumented IR')
     validate_frontend_diagnostics(module, item,
                                   (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
+    dump(directory / 'cfi-lsda-bindings.json', resolve_arm64_lsda_references(module, item))
     cfi = module.aux_data.get('cfiDirectives')
     starts = set()
     if cfi:

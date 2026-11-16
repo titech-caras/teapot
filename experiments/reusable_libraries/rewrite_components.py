@@ -353,6 +353,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     if item["role"] == "selected":
         converter.localize_private_library_definitions(module, item)
         converter.bind_executable_interpositions(module, item)
+    dump(directory / 'cfi-lsda-bindings.json', converter.resolve_arm64_lsda_references(module, item))
     converter.validate_copy_forwarding(module, item)
     converter.align_executable_preinit_array(module, item)
     version_bindings = (converter.resolve_selected_symbol_versions(module, item, args.selected_sonames)
