@@ -538,7 +538,20 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                            and instructions[-1].mnemonic == 'b.hi')
             if not (taken or fallthrough):
                 return None
-            compare = instructions[-2]
+            # Clang may schedule an unrelated ADD after CMP. It must
+            # preserve both the compared index and NZCV until the branch.
+            compare_index = len(instructions) - 2
+            while compare_index >= 0 and instructions[compare_index].mnemonic != 'cmp':
+                scheduled = instructions[compare_index]
+                writes = {aarch64_register_number(scheduled.reg_name(r))
+                          for r in scheduled.regs_access()[1]}
+                if (scheduled.mnemonic not in ('nop', 'add', 'mov', 'and') or
+                        scheduled.update_flags or index_register in writes):
+                    return None
+                compare_index -= 1
+            if compare_index < 0:
+                return None
+            compare = instructions[compare_index]
             word = int.from_bytes(compare.bytes, 'little')
             if (compare.mnemonic != 'cmp' or word & 0xffc0001f != 0x7100001f or
                     (word >> 5) & 31 != index_register):
@@ -546,16 +559,25 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             if extension in (3, 7) and not copied_word:
                 # Clang indexes with Xn after defining Wn just before CMP.
                 # A W comparison alone says nothing about Xn's high half.
-                if len(instructions) < 3 or not any(
-                        instructions[-3].reg_name(r) == 'w' + str(index_register)
-                        for r in instructions[-3].regs_access()[1]):
+                for definition in reversed(instructions[:compare_index]):
+                    writes = {definition.reg_name(r) for r in definition.regs_access()[1]}
+                    if index_register in {aarch64_register_number(r) for r in writes}:
+                        if 'w' + str(index_register) not in writes:
+                            return None
+                        break
+                    if (definition.mnemonic not in ('nop', 'add', 'mov', 'and') or
+                            definition.update_flags):
+                        return None
+                else:
                     return None
             if not any(e.label is not None and e.label.type == (gtirb.Edge.Type.Fallthrough if taken else gtirb.Edge.Type.Branch) and
                        e.label.conditional and (taken or e.label.direct) and e.target is not block
                        for e in edge.source.outgoing_edges):
                 return None
             counts.add(((word >> 10) & 4095) + 1)
-        return next(iter(counts)) if len(counts) == 1 and max(counts) <= (65536 if load_word >> 30 == 1 else 256) else None
+        # Entry width limits each displacement, not the number of cases.
+        # CMP supplies the bound; recovery checks the complete loaded extent.
+        return next(iter(counts)) if len(counts) == 1 else None
 
     def _recover_table(self, module, block, address, base, count, signed, pending_symbols, width=1, pending_returns=None):
         if count is None:
