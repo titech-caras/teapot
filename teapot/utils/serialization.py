@@ -141,8 +141,14 @@ def _symbol_order(symbol: gtirb.Symbol):
             symbol.uuid.bytes)
 
 
+def _serialized_block_order(block):
+    kind = block.WhichOneof("value")
+    payload = getattr(block, kind)
+    return (block.offset, kind, payload.size, payload.uuid)
+
+
 def save_protobuf_ordered(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"]) -> None:
-    """IR.save_protobuf, with each module's sections and symbols in a fixed order.
+    """IR.save_protobuf, with sections, intervals, blocks and symbols ordered.
 
     gtirb writes a module's symbols in the order of a set hashed by identity,
     which changes from process to process. The printer prints the labels of
@@ -167,6 +173,16 @@ def save_protobuf_ordered(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"]) ->
     for module in message.modules:
         module.sections.sort(key=lambda section: section_keys[section.uuid])
         module.symbols.sort(key=lambda symbol: keys[symbol.uuid])
+        # These nested collections are also identity-hashed sets. Their load
+        # order determines C++ block allocation order, hence the referent-index
+        # order used to print aliases after relayout. Sort the existing message
+        # in place; leave the graph, payloads and all layout addresses unchanged.
+        for section in module.sections:
+            section.byte_intervals.sort(key=lambda interval: (
+                not interval.has_address, interval.address, interval.size,
+                interval.uuid))
+            for interval in section.byte_intervals:
+                interval.blocks.sort(key=_serialized_block_order)
     with open(path, "wb") as stream:
         stream.write(GTIRB_MAGIC_CHARS + b"\0\0" + PROTOBUF_VERSION.to_bytes(1, byteorder="little"))
         stream.write(message.SerializeToString())
