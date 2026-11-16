@@ -49,4 +49,27 @@ class ReturnPadRelaxationTests(unittest.TestCase):
         bi.symbolic_expressions[call.offset+call.size-8]=gtirb.SymAddrConst(4,ret.symbol)
         self.assertEqual(len(TeapotPipeline._verify_copy_return_sites(pipeline,site.section,{site.uuid})[1]),1)
 
+    def test_repeated_landing_skips_to_the_original_pad(self):
+        for bti in (False, True):
+            ir,m,bi,call,site,target,marker,pipeline=self.fixture(bti)
+            # A later fixed-point iteration may need another private landing
+            # at the same target. The first skip still names the original pad,
+            # bypassing the newly inserted landing rather than its marker.
+            for _ in range(2):
+                p=PreservingTransfers(m)
+                p.landing(_BranchTarget(target,0,site.address))
+                p.apply({})
+            actual=call.offset+call.size
+            self.assertEqual(bytes(bi.contents[actual:actual+8]),marker)
+            first_skip=bi.symbolic_expressions[actual+8]
+            self.assertIs(first_skip.symbol.referent,site)
+            self.assertGreater(site.offset,actual+20)
+            self.assertEqual(TeapotPipeline._verify_copy_return_sites(
+                pipeline,site.section,{site.uuid}),(1,[]))
+            # A skip to arbitrary code after the marker remains unsafe.
+            bad=gtirb.CodeBlock(offset=site.offset+8,size=4,byte_interval=bi)
+            first_skip.symbol.referent=bad
+            self.assertEqual(len(TeapotPipeline._verify_copy_return_sites(
+                pipeline,site.section,{site.uuid})[1]),1)
+
 if __name__=='__main__':unittest.main()

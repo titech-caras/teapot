@@ -168,7 +168,11 @@ def return_pad_predecessor(site, ends):
         target = skip.symbol.referent
         if (skip.offset or skip.attributes or skip.symbol.at_end or
                 not isinstance(target, gtirb.CodeBlock) or target.byte_interval is not interval or
-                target.offset != position or hi.symbol is not lo.symbol or
+                # Another relaxation iteration can insert a landing before
+                # the same target. Older skips still name the original pad,
+                # bypassing the newer prefix. All accepted destinations must
+                # be one of the marker starts already proved downstream.
+                target.offset not in pads or hi.symbol is not lo.symbol or
                 hi.symbol.name != 'scratchpad' or hi.offset != TRANSFER_SLOT or lo.offset != TRANSFER_SLOT or
                 hi.attributes != {gtirb.SymbolicExpression.Attribute.PAGE} or
                 lo.attributes != {gtirb.SymbolicExpression.Attribute.LO12}):
