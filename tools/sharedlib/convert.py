@@ -367,7 +367,30 @@ def validate_copy_forwarding(module, item):
             reject('COPY_RELOCATION', item['path'], 'missing external COPY forwarding: ' + symbol['name'])
 
 
-def validate_linked_copies(elf, executable):
+def copy_provider_aliases(copy, providers):
+    """Aliases must be the same versioned object in the recorded external DSO."""
+    symbol = copy['symbol']
+    matches = [p for p in providers if p.get('soname') == copy['provider']]
+    if len(matches) != 1:
+        return set()
+    provider = matches[0]
+    if not provider.get('sha256') or sha(provider['path']) != provider['sha256']:
+        reject('COPY_RELOCATION', provider['path'],
+               'COPY provider changed since inspection')
+    originals = [s for s in provider['symbols'] if s['name'] == symbol['name']
+                 and s.get('version') == symbol.get('version')
+                 and s['size'] == symbol['size'] and s['type'] == 'STT_OBJECT'
+                 and isinstance(s['section'], int)]
+    if len(originals) != 1:
+        return set()
+    original = originals[0]
+    return {s['name'] for s in provider['symbols']
+            if all(s.get(k) == original.get(k) for k in
+                   ('section', 'address', 'size', 'type', 'visibility', 'version'))
+            and s['binding'] in ('STB_GLOBAL', 'STB_WEAK')}
+
+
+def validate_linked_copies(elf, executable, providers=()):
     """The final loader must still initialize every admitted COPY destination."""
     copies = executable.get('copy_relocations', ())
     if not copies:
@@ -389,6 +412,18 @@ def validate_linked_copies(elf, executable):
         symbol = copy['symbol']
         matches = [candidate for candidate in actual if all(candidate.get(key) == symbol.get(key)
                    for key in ('name', 'version', 'size'))]
+        if not matches:
+            aliases = copy_provider_aliases(copy, providers)
+            matches = [candidate for candidate in actual
+                       if candidate['name'] in aliases
+                       and all(candidate.get(k) == symbol.get(k) for k in
+                               ('version', 'version_library', 'size'))
+                       and any(original['name'] == symbol['name']
+                               and isinstance(original['section'], int)
+                               and all(original.get(k) == candidate.get(k) for k in
+                                       ('address', 'section', 'size', 'type', 'visibility', 'version', 'version_library'))
+                               and original['binding'] == symbol['binding']
+                               for original in symbols)]
         if len(matches) != 1 or copy['provider'] not in needed:
             reject('COPY_RELOCATION', executable['path'], 'final loader COPY lost: ' + symbol['name'])
 
