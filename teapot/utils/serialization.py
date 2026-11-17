@@ -190,7 +190,7 @@ def save_protobuf_ordered(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"]) ->
 
 def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
                         *, max_estimated_bytes: int = 1 << 30,
-                        max_protobuf_bytes: int = 1 << 30) -> tuple[Path, Path | None]:
+                        max_protobuf_bytes: int | None = None) -> tuple[Path, Path | None]:
     """Terminal export, using the pinned printer's sidecar for large expressions.
 
     Ordinary IRs use exactly the existing serializer. For large IRs, stream the
@@ -246,7 +246,10 @@ def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
                 stream.write(struct.pack("<" + "H" * len(attrs), *attrs))
             bi.symbolic_expressions = {}
     residual = sum(len(bi.contents) + 64 * len(bi.blocks) for bi in intervals)
-    if residual < max_protobuf_bytes:
+    # Try the historical export first for every ordinarily serializable Module.
+    # Allocation changes in the bridge may reorder co-located labels, so using
+    # an estimate alone here would weaken under-limit byte identity.
+    if max_protobuf_bytes is None or residual < max_protobuf_bytes:
         try:
             save_protobuf_ordered(ir, compact)
             return compact, sidecar

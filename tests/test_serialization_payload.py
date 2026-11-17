@@ -41,6 +41,15 @@ class PayloadTests(unittest.TestCase):
    return original()
   with tempfile.TemporaryDirectory() as td,patch.object(ir,'_to_protobuf',bounded):
    compact,se=save_pprinter_input(ir,Path(td)/'test.gtirb',max_estimated_bytes=0);self.assertTrue(compact.exists());self.assertTrue(compact.with_suffix('.payload').exists())
+ def test_valid_residual_always_keeps_historical_protobuf(self):
+  ir=fixture()
+  with tempfile.TemporaryDirectory() as td:
+   # The initial expression estimate forces SE1. Residual export must still
+   # attempt the exact historical serializer, without creating a payload.
+   compact,se=save_pprinter_input(ir,Path(td)/'test.gtirb',max_estimated_bytes=0)
+   self.assertFalse(compact.with_suffix('.payload').exists())
+   expected=Path(td)/'historical.gtirb';save_protobuf_ordered(ir,expected)
+   self.assertEqual(compact.read_bytes(),expected.read_bytes())
  def test_bytes_only_module_can_use_payload(self):
   ir=fixture()
   for m in ir.modules:
