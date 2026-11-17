@@ -231,6 +231,9 @@ class LiveRegisterManager:
             assert hasattr(f, "constraints"), "the patch function has no constraints"
             constraints: Constraints = copy.deepcopy(f.constraints)
             free = self._free_registers_ordered(function, block, instruction_idx)
+            # A fixed patch operand cannot also serve as an anonymous scratch.
+            reserved = constraints.clobbers_registers | constraints.reads_registers
+            free = [reg for reg in free if not reserved.intersection(reg.sizes.values())]
             assigned = free[:min(len(free), constraints.scratch_registers)]
             constraints.scratch_registers -= len(assigned)
             constraints.reads_registers.update(register.name for register in assigned)
