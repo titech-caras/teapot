@@ -230,8 +230,8 @@ def main():
     print("[teapot] begin serialization", flush=True)
     save_protobuf_ordered(ir, args.output)
     print("[teapot] end serialization", flush=True)
-    if any(module.isa == gtirb.Module.ISA.X64 for module in ir.modules):
-        print("[teapot] x64 final links require "
+    if any(module.isa in (gtirb.Module.ISA.X64, gtirb.Module.ISA.ARM64) for module in ir.modules):
+        print("[teapot] x64/AArch64 final links require "
               "-Wl,-T,/path/to/teapot/scripts/X64EarlyRuntime.ld so Teapot's shadow "
               "is ready before ASan calls exported program functions "
               "(included in component layout.ld and checked by validate_linked).", flush=True)

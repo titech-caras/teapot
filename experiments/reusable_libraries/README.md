@@ -198,3 +198,9 @@ checkpoint enabling at main. `validate_linked` rejects an instrumented x64 ELF
 whose runtime preinit is not first. For standalone Teapot output, add
 `-Wl,-T,/path/to/teapot/scripts/X64EarlyRuntime.ld` to the final link. Existing
 component objects can be relinked with that script, without rewriting them.
+
+AArch64 links also use `scripts/X64EarlyRuntime.ld` (the existing shared
+early-runtime fragment): the runtime maps its helper and DIFT shadows before
+ASan can call an interposed executable export. Cached component objects can
+be relinked with this fragment; their instrumentation is unchanged. Use an
+ARM runtime with allocation-free early stack-map discovery.

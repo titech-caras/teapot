@@ -11,9 +11,9 @@ from teapot.arch.aarch64.transfer_audit import audit_binary
 from teapot.arch.aarch64.narrow_table_audit import audit_narrow_tables
 
 
-def validate_x64_preinit(elf):
+def validate_runtime_preinit(elf):
     """The runtime must prepare depth-zero instrumentation before ASan callbacks."""
-    if elf['e_machine'] != 'EM_X86_64' or elf.get_section_by_name('teapot_contract') is None:
+    if elf['e_machine'] not in ('EM_X86_64', 'EM_AARCH64') or elf.get_section_by_name('teapot_contract') is None:
         return
     table = elf.get_section_by_name('.symtab')
     array = elf.get_section_by_name('.preinit_array')
@@ -22,7 +22,7 @@ def validate_x64_preinit(elf):
     if (not array or not entries or len(entries) != 1 or not functions or len(functions) != 1
             or entries[0]['st_value'] != array['sh_addr'] or array['sh_size'] < 8
             or int.from_bytes(array.data()[:8], 'little') != functions[0]['st_value']):
-        raise ValueError('x64 Teapot preinit must run before ASan; link with the generated '
+        raise ValueError('Teapot preinit must run before ASan; link with the generated '
                          'component layout or scripts/X64EarlyRuntime.ld')
 
 
@@ -39,7 +39,7 @@ def main():
         validate_linked_copies(elf, executable)
         validate_linked_executable_exports(elf, executable)
         validate_linked_tls(elf, executable)
-        validate_x64_preinit(elf)
+        validate_runtime_preinit(elf)
         narrow_fields = audit_narrow_tables(elf)
         if narrow_fields:
             print(f'AArch64 signed narrow table fields verified: {narrow_fields}')
