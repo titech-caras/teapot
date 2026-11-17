@@ -11,6 +11,7 @@ import struct
 from typing import Iterable, Union
 
 import gtirb
+from google.protobuf.message import DecodeError
 from gtirb.ir import GTIRB_MAGIC_CHARS
 from gtirb.version import PROTOBUF_VERSION
 
@@ -172,16 +173,19 @@ def save_protobuf_ordered(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"]) ->
 
 
 def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
-                        *, max_estimated_bytes: int = 1 << 30) -> tuple[Path, Path | None]:
+                        *, max_estimated_bytes: int = 1 << 30,
+                        max_protobuf_bytes: int = 1 << 30) -> tuple[Path, Path | None]:
     """Terminal export, using the pinned printer's sidecar for large expressions.
 
     Ordinary IRs use exactly the existing serializer. For large IRs, stream the
     expression maps separately rather than constructing a protobuf message over
     its signed 32-bit size limit. The printer restores these exact expressions
-    before layout. On this path the Python maps are consumed to avoid retaining
-    them alongside the printer's restored maps. Blocks, symbols, interval bytes,
-    addresses and aux data stay unchanged; subsequent rewriting is not allowed.
-    The partial protobuf has a distinct name and must be used with its sidecar.
+    before layout. If the residual Module is also oversized, interval contents
+    and opaque AuxData travel in a second streaming payload, restored by the
+    Teapot-owned loader bridge before the unchanged printer reads expressions.
+    Python expression maps are consumed; contents and AuxData are retained for
+    RV post-print processing. Blocks, symbols, UUIDs and addresses are unchanged.
+    The partial protobuf requires its sidecars; subsequent rewriting is forbidden.
     """
     require_inspected("gtirb")
     path = Path(path)
@@ -191,17 +195,19 @@ def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
     estimated = sum(len(bi.contents) + 64 * len(bi.blocks) +
                     128 * len(bi.symbolic_expressions) for bi in intervals)
     if estimated < max_estimated_bytes:
-        save_protobuf_ordered(ir, path)
-        return path, None
+        try:
+            save_protobuf_ordered(ir, path)
+            return path, None
+        except DecodeError:
+            # A large auxiliary table can evade the cheap structural estimate.
+            pass
     groups = [bi for bi in intervals if bi.symbolic_expressions]
-    if not groups:
-        raise ValueError("oversized printer IR without expressions to externalize")
     sidecar = path.with_suffix(".symbolic-expressions.gz")
     compact = path.with_suffix(".print.gtirb")
     count = sum(len(bi.symbolic_expressions) for bi in groups)
     print(f"[teapot] printer sidecar: {count} expressions; "
           f"{sum(len(bi.contents) for bi in intervals)} interval bytes; "
-          f"largest interval {max(len(bi.contents) for bi in intervals)} bytes", flush=True)
+          f"largest interval {max((len(bi.contents) for bi in intervals), default=0)} bytes", flush=True)
     with sidecar.open("wb") as raw, gzip.GzipFile(
             fileobj=raw, mode="wb", filename="", mtime=0, compresslevel=1) as stream:
         stream.write(b"GTIRBSE1" + struct.pack("<QQ", len(groups), count))
@@ -223,5 +229,52 @@ def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
                 stream.write(payload)
                 stream.write(struct.pack("<" + "H" * len(attrs), *attrs))
             bi.symbolic_expressions = {}
-    save_protobuf_ordered(ir, compact)
+    residual = sum(len(bi.contents) + 64 * len(bi.blocks) for bi in intervals)
+    if residual < max_protobuf_bytes:
+        try:
+            save_protobuf_ordered(ir, compact)
+            return compact, sidecar
+        except DecodeError:
+            # Module aggregates (not just individual intervals) have a 2GiB cap.
+            pass
+    contents, auxiliary = _save_printer_payload(ir, compact.with_suffix('.payload'), intervals)
+    try:
+        save_protobuf_ordered(ir, compact)
+    finally:
+        # The component emitter still consumes RV fault-scope metadata/bytes.
+        for bi, data in contents:bi.contents=data
+        for container, data in auxiliary:container.aux_data=data
     return compact, sidecar
+
+
+def _save_printer_payload(ir, path, intervals):
+    """Stream bytes and all AuxData outside protobuf; terminal export only.
+
+    Restored by the Teapot-owned loader before the unchanged printer restores
+    expressions. UUIDs, block extents, encoded AuxData and initialized bytes are
+    exact. No large AuxData protobuf is created, even for one table above2GiB.
+    """
+    containers = [ir, *ir.modules]
+    contents = [(bi,bi.contents) for bi in intervals]
+    auxiliary = [(container,container.aux_data) for container in containers]
+    def number(stream, value): stream.write(struct.pack('<Q', value))
+    def text(stream, value):
+        encoded=value.encode('utf-8');number(stream,len(encoded));stream.write(encoded)
+    with path.open('wb') as stream:
+        stream.write(b'GTIRBPL1');number(stream,len(intervals))
+        for bi in intervals:
+            stream.write(bi.uuid.bytes);number(stream,len(bi.contents))
+            stream.write(bi.contents);bi.contents=bytearray()
+        number(stream,len(containers))
+        for container in containers:
+            stream.write(container.uuid.bytes);number(stream,len(container.aux_data))
+            for name,aux in container.aux_data.items():
+                text(stream,name);text(stream,aux.type_name);length_at=stream.tell();number(stream,0);start=stream.tell()
+                lazy=aux._lazy_container
+                if lazy is not None and lazy.type_name==aux.type_name:
+                    stream.write(lazy.get_raw_data())
+                else:
+                    gtirb.AuxData.serializer.encode(stream,aux.data,aux.type_name)
+                end=stream.tell();stream.seek(length_at);number(stream,end-start);stream.seek(end)
+            container.aux_data={}
+    return contents, auxiliary

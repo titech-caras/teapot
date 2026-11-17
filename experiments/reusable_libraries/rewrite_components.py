@@ -417,6 +417,9 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
             "sidecar_required": True, "format": "GTIRBSE1"})
     if item["role"] == "selected" and not args.preserve_selected_lifecycle:
         printer += ["--skip-section", ".init", ".fini"]
+    if instrumented.with_suffix('.payload').exists():
+        printer = [sys.executable, args.teapot / 'tools/sharedlib/pprinter_payload.py',
+                   '--ir', instrumented, '--', *printer]
     run(directory, "print", printer)
     # The printer emits Teapot's section flags and global guard bounds itself.
     from teapot.fault_risc_assembly import emit_fault_risc_scopes
@@ -436,6 +439,11 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
                 "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json"]
     if expression_sidecar is not None:
         recorded += [expression_sidecar.name, "printer-input.json"]
+    if instrumented.with_suffix('.payload').exists():
+        loader_receipt = json.loads(instrumented.with_suffix('.loader.json').read_text())
+        recorded += [instrumented.with_suffix('.payload').name,
+                     instrumented.with_suffix('.loader.json').name,
+                     loader_receipt['loader_filename']]
     if isa == 'RISCV64':
         from teapot.arch.riscv64.relocation_audit import audit_branch_relocations
         dump(directory / 'branch-range-audit.json', audit_branch_relocations(directory / 'component.o'))
