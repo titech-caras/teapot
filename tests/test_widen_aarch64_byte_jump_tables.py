@@ -154,6 +154,28 @@ class WidenByteJumpTablesTests(unittest.TestCase):
                     with self.assert_left_narrow(module):
                         WidenAArch64ByteJumpTablesPass().end_module(module, [])
 
+    def test_partial_bound_survives_scheduled_independent_stores(self):
+        # A symbolic prefix is not the switch extent. The real CMP bound must
+        # recover the missing field even when Clang puts stores before B.HI.
+        for word in (0xad0380a1, 0xf9000020, 0x39000020, 0xf8000420):
+            with self.subTest(word=hex(word)):
+                _, module, _, guard, _, _, entries, _, _ = self.loop_fixture(partial=True)
+                edit_byte_interval(guard.byte_interval, guard.offset + 4, 0,
+                                   word.to_bytes(4, 'little'))
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_scheduled_store_writeback_cannot_change_index(self):
+        _, module, _, guard, dispatch, _, _, _, _ = self.loop_fixture(partial=True)
+        # STR X0,[X8],#8 changes the index after CMP W8; no usable bound.
+        edit_byte_interval(guard.byte_interval, guard.offset + 4, 0,
+                           (0xf8008500).to_bytes(4, 'little'))
+        decoder = GtirbInstructionDecoder(module.isa)
+        decoded = lambda b: tuple(decoder.get_instructions(b))
+        load = decoded(dispatch)[0]
+        self.assertIsNone(WidenAArch64ByteJumpTablesPass._index_bound(
+            dispatch, 0, int.from_bytes(load.bytes, 'little'), decoded))
+
     def test_partial_table_bound_survives_address_setup(self):
         for clobber in (False, True):
             with self.subTest(clobber=clobber):

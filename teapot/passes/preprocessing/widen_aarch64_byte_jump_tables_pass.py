@@ -522,7 +522,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                     return None
                 index_register = (word >> 16) & 31
                 copied_word = True
-            elif inst.mnemonic not in ('nop', 'adr', 'adrp', 'add', 'mov', 'movk', 'movn', 'movz'):
+            elif (inst.mnemonic not in ('nop', 'adr', 'adrp', 'add', 'mov', 'movk', 'movn', 'movz')
+                  and not inst.mnemonic.startswith('st')):
                 return None
         counts = set()
         for edge in block.incoming_edges:
@@ -538,14 +539,16 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                            and instructions[-1].mnemonic == 'b.hi')
             if not (taken or fallthrough):
                 return None
-            # Clang may schedule an unrelated ADD after CMP. It must
+            # Clang schedules arithmetic and stores (including vector STP)
+            # after CMP. Stores do not invalidate a register bound; they must
             # preserve both the compared index and NZCV until the branch.
             compare_index = len(instructions) - 2
             while compare_index >= 0 and instructions[compare_index].mnemonic != 'cmp':
                 scheduled = instructions[compare_index]
                 writes = {aarch64_register_number(scheduled.reg_name(r))
                           for r in scheduled.regs_access()[1]}
-                if (scheduled.mnemonic not in ('nop', 'add', 'mov', 'and') or
+                if ((scheduled.mnemonic not in ('nop', 'add', 'mov', 'and') and
+                     not scheduled.mnemonic.startswith('st')) or
                         scheduled.update_flags or index_register in writes):
                     return None
                 compare_index -= 1
@@ -565,7 +568,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                         if 'w' + str(index_register) not in writes:
                             return None
                         break
-                    if (definition.mnemonic not in ('nop', 'add', 'mov', 'and') or
+                    if ((definition.mnemonic not in ('nop', 'add', 'mov', 'and') and
+                         not definition.mnemonic.startswith('st')) or
                             definition.update_flags):
                         return None
                 else:
