@@ -134,7 +134,17 @@ class X64TextDiftPropagationLLVMPass(TextDiftLLVMBase, X64DiftOperandHelpers):
 
     def _build_optimized_dift_values_patch(self, assembly: str, registers: X64LLVMRegisterUsage, *,
                                            scratch_plan=None):
-        @patch_constraints(scratch_registers=len(registers.registers), clobbers_flags=True)
+        # High-byte operands forbid a REX prefix on the whole instruction.
+        # Keep every participating GPR in its original LLVM register, including
+        # the destination: remapping even that to r8-r15 makes AH/BH/CH/DH illegal.
+        fixed = set()
+        for line in assembly.splitlines():
+            if re.search(r"%[abcd]h\b", line):
+                fixed.update(self._get_register_usage(line).registers)
+        remapped = registers.registers - fixed
+
+        @patch_constraints(scratch_registers=len(remapped), clobbers_flags=True,
+                           clobbers_registers={reg.name for reg in fixed})
         def patch(ctx: InsertionContext):
             asm = assembly.strip()
             if registers.has_reg_spill:
@@ -145,7 +155,7 @@ class X64TextDiftPropagationLLVMPass(TextDiftLLVMBase, X64DiftOperandHelpers):
 
             # Map LLVM registers to allocated scratch slots canonically; the
             # usage set is otherwise ordered by the process's random hash seed.
-            for reg_idx, register in enumerate(self._ordered_registers(registers.registers)):
+            for reg_idx, register in enumerate(self._ordered_registers(remapped)):
                 for size, name in register.sizes.items():
                     asm = asm.replace(f"%{name}", f"%tmpr{reg_idx}:{size}")
 
