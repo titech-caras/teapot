@@ -802,17 +802,18 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                        i.mnemonic not in ('nop', 'mov', 'movk', 'movn', 'movz', 'adrp', 'add')
                        for i in instructions[min(load_index, base_index):index]):
                     continue
-                # Clang schedules constant moves between the target ADD and
-                # BR. They must leave the computed target register intact.
+                # Clang schedules independent NEG/MOV instructions between
+                # the target ADD and BR, sometimes more than four. Stop at
+                # an unsupported instruction or a target-register write.
                 target_register = int.from_bytes(add.bytes, 'little') & 31
                 branch = None
-                for candidate in instructions[index + 1:index + 5]:
+                for candidate in instructions[index + 1:]:
                     if candidate.mnemonic == 'br':
                         branch = candidate
                         break
                     writes = {aarch64_register_number(candidate.reg_name(r))
                               for r in candidate.regs_access()[1]}
-                    if (candidate.mnemonic not in ('nop', 'mov', 'movk', 'movn', 'movz', 'adr', 'adrp', 'add', 'sxtw') or
+                    if (candidate.mnemonic not in ('nop', 'mov', 'movk', 'movn', 'movz', 'adr', 'adrp', 'add', 'sxtw', 'neg') or
                             target_register in writes):
                         break
                 if branch is None:

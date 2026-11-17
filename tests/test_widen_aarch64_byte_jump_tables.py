@@ -870,6 +870,40 @@ class WidenByteJumpTablesTests(unittest.TestCase):
                 WidenAArch64ByteJumpTablesPass().end_module(module, [])
                 self.assertEqual([block.size for block in entries], [4, 4])
 
+    def test_clang_halfword_dispatch_after_neg_and_three_moves(self):
+        # Cpython: unsigned halfword load, then NEG + three MOVs before BR.
+        # A write to the computed branch target must still leave it narrow.
+        for destination in (28, 9):
+            with self.subTest(destination=destination):
+                _, module, source, data, entries, after = self.fixture(signed=False)
+                data.contents = b'\0\0\1\0end'
+                data.size = len(data.contents)
+                entries[0].size = entries[1].size = 2
+                entries[1].offset = 2
+                after.referent.offset = 4
+                data.symbolic_expressions[2] = data.symbolic_expressions.pop(1)
+                module.aux_data['symbolicExpressionSizes'].data = {
+                    gtirb.Offset(data, i): 2 for i in (0, 2)}
+                interval = source.byte_interval
+                interval.contents[8:12] = (0x78685929).to_bytes(4, 'little')
+                interval.contents[16:20] = (0x8b090909).to_bytes(4, 'little')
+                # NEG Wd,W25; MOV W20,#1; MOV W26,#1; MOV X23,X24.
+                words = [0x4b1903e0 | destination, 0x52800034,
+                         0x5280003a, 0xaa1803f7]
+                edit_byte_interval(interval, 20, 0,
+                                   b''.join(w.to_bytes(4, 'little') for w in words))
+                before = bytes(source.contents)
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertEqual([b.size for b in entries],
+                                 [4, 4] if destination == 28 else [2, 2])
+                if destination == 28:
+                    decoded = list(GtirbInstructionDecoder(module.isa).get_instructions(source))
+                    self.assertEqual(decoded[2].mnemonic, 'ldr')
+                    self.assertIn('uxtw #2', decoded[4].op_str)
+                    self.assertEqual(bytes(source.contents[20:36]), before[20:36])
+                else:
+                    self.assertEqual(bytes(source.contents), before)
+
     def test_clang_sxtw_between_target_add_and_branch(self):
         # Gobmk schedules SXTW X8,W2 after computing the target in X9.
         # The same scheduling slot must still reject a target-register write.
