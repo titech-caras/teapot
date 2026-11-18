@@ -103,7 +103,7 @@ class NarrowTableIslands(Pass):
                 raise ValueError(f'AArch64 narrow table refused at lookup {lookup.load:#x}: {table}')
             retained[table.start].append((lookup, table))
 
-        records, owners, redirects = [], {}, []
+        records, redirects = [], []
         destinations = {}
         claimed = set()
         added_edges = []
@@ -114,8 +114,14 @@ class NarrowTableIslands(Pass):
                 raise ValueError(f'AArch64 narrow table refused at {start:#x}: conflicting consumers')
             signs = {item.signed for item, _ in items}
             bits = 8 * table.width
-            lo = -(1 << (bits - 1)) if signs == {True} else 0
-            hi = (1 << (bits - (True in signs))) - 1
+            # A physical table can have both signed and unsigned dispatches
+            # only if the original bit patterns designate the same targets.
+            # The check above compares every entry for every dispatch. In this
+            # case zero extension realizes both original mappings and retains
+            # the whole unsigned range for the new offsets.
+            signed_layout = signs == {True}
+            lo = -(1 << (bits - 1)) if signed_layout else 0
+            hi = (1 << (bits - int(signed_layout))) - 1
             distinct = list(dict.fromkeys(table.targets))
             capacity = (hi - lo) // 3 + 1
             if len(distinct) > capacity:
@@ -126,7 +132,7 @@ class NarrowTableIslands(Pass):
             origin = max(0, 3 * (len(distinct)-1) - hi)
             private = self._label(module, 'origin', f'{start:x}', table.owner)
             for item, _ in items:
-                redirects.append((item, private))
+                redirects.append((item, private, signed_layout))
             interval = table.owner.byte_interval
             begin = table.owner.offset + table.displacement
             if bytes(interval.contents[begin:begin+len(table.original_bytes)]) != table.original_bytes:
@@ -145,8 +151,7 @@ class NarrowTableIslands(Pass):
                 interval.symbolic_expressions[pos] = gtirb.SymAddrAddr(4, 0, symbol, table.base)
                 module.aux_data['symbolicExpressionSizes'].data[gtirb.Offset(interval,pos)] = table.width
                 fields.append((key, symbol))
-                for signed in signs:
-                    records.append((interval,pos,table.width,symbol,private,signed))
+                records.append((interval, pos, table.width, symbol, private, signed_layout))
             self.groups.append((private, origin, [destinations[t] for t in distinct], fields))
             for item, _ in items:
                 old = {e.target for e in item.dispatch.outgoing_edges if e.label and
@@ -165,8 +170,14 @@ class NarrowTableIslands(Pass):
 
         self.anchors = add_narrow_table_audit(module, records, island_markers=self.markers)
         self._add_missing_edges(module, added_edges)
-        for item, private in redirects:
+        for item, private, signed_layout in redirects:
             block = item.dispatch
+            if item.signed and not signed_layout:
+                pos = block.offset + item.add_offset
+                contents = block.byte_interval.contents
+                word = int.from_bytes(contents[pos:pos+4], 'little')
+                # SXTB -> UXTB or SXTH -> UXTH, keeping registers and shift.
+                contents[pos:pos+4] = (word & ~(1 << 15)).to_bytes(4, 'little')
             if item.other_base_reads:
                 self.insertions.append((block, item.add_offset, item.base_reg, private))
             else:

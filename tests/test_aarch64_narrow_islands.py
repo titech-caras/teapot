@@ -88,6 +88,26 @@ class NarrowIslandTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '87 distinct targets exceed marked-stub capacity 86'):
                     self.prepare(module)
 
+    def test_same_table_with_both_extensions_uses_all_86_slots(self):
+        from dataclasses import replace
+        _, module, _, _ = self.dense(86, signed=True)
+        islands = NarrowTableIslands(AArch64Architecture.MAGIC_WORDS)
+        widening = WidenAArch64ByteJumpTablesPass()
+        (lookup, table), = islands.snapshot(module, widening)
+        dispatch = lookup.dispatch
+        other = gtirb.ByteInterval(section=dispatch.section, address=0x4000,
+                                   contents=bytes(dispatch.contents))
+        unsigned = replace(lookup, signed=False,
+                           dispatch=gtirb.CodeBlock(byte_interval=other, size=dispatch.size))
+        pos = unsigned.add_offset
+        word = int.from_bytes(other.contents[pos:pos+4], 'little') & ~(1 << 15)
+        other.contents[pos:pos+4] = word.to_bytes(4, 'little')
+        other_table = islands._original_table(module, unsigned, widening)
+        islands.prepare(module, [(lookup,table),(unsigned,other_table)], widening)
+        islands.emit(module, require_marked_targets=False)
+        self.assertEqual(int.from_bytes(dispatch.contents[pos:pos+4], 'little'), word)
+        self.assertEqual(len(islands.groups), 1)
+
     def test_shared_base_and_fallthrough(self):
         from dataclasses import replace
         ir, module, data, cases = self.fixture()
