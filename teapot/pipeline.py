@@ -148,6 +148,7 @@ class InstrumentationOptions:
     # Internal, training-only API. No CLI/backend activation in this stage.
     enable_fault_training: bool = False
     enable_fault_publishing: bool = False
+    aarch64_narrow_table_islands: bool = False
 
 
 def runtime_imports(arch, runtime_contract):
@@ -254,6 +255,13 @@ class TeapotPipeline:
         self.mode = validate_options(self.options, self.arch.name, component=self.linked_component is not None)
         if self.mode.architecture is not None:
             self.arch = self.mode.architecture()
+        self.narrow_table_islands = None
+        if self.options.aarch64_narrow_table_islands:
+            if self.arch.name != 'aarch64':
+                raise ValueError('--aarch64-narrow-table-islands requires AArch64')
+            from teapot.arch.aarch64.narrow_islands import NarrowTableIslands
+            self.narrow_table_islands = NarrowTableIslands(self.arch.MAGIC_WORDS)
+            object.__setattr__(self.arch, "narrow_table_islands", self.narrow_table_islands)
         object.__setattr__(self.arch, "assume_private_jump_tables", self.options.assume_private_jump_tables)
         object.__setattr__(self.arch, "hashed_nested", self.options.nested_policy == "hashed")
         from teapot.riscv_profile import PURE
@@ -329,6 +337,10 @@ class TeapotPipeline:
                                        self.arch.name, self.decoder)
 
         self._run_normalize_passes()
+        if self.narrow_table_islands and self.narrow_table_islands.insertions:
+            manager = PassManager()
+            manager.add(self.narrow_table_islands)
+            self._run_pass_manager(manager, 'narrow table base registers')
         self._create_instrumentation_sections()
         self._run_pad_passes()
         self.checkpoint_df_blocks |= {
@@ -365,6 +377,9 @@ class TeapotPipeline:
         # unanchored pad sits between the patches at a block's start and the
         # others. Before the relaxers, which must see the final layout.
         self._run_transient_coalescing_passes()
+
+        if self.narrow_table_islands:
+            self.narrow_table_islands.emit(self.module, require_marked_targets=self.options.enable_indirect_transform)
 
         if self.options.target_identification == 'aarch64-bti-pac':
             # Outline before the in-place branch relaxer grows joined byte

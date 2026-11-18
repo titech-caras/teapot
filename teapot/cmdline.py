@@ -145,6 +145,8 @@ def main():
             "expression widths that the GTIRB pretty-printer does not consume."
         ),
     )
+    parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
+                        help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
                         help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
     args = parser.parse_args()
@@ -167,6 +169,7 @@ def main():
     ir = gtirb.IR.load_protobuf(args.input)
     options = InstrumentationOptions(
         assume_private_jump_tables=args.assume_private_jump_tables,
+        aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
         enable_dift=not args.disable_dift,
         eager_transient_dift=args.transient_dift == "eager",
         enable_asan=not args.disable_asan,

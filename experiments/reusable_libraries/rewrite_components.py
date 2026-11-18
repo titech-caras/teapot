@@ -566,6 +566,8 @@ def main():
                         help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
+    parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
+                        help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
                         help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
     args = parser.parse_args()
@@ -622,6 +624,7 @@ def main():
     target_for(isa, args.target_identification)
     args.instrumentation_options = InstrumentationOptions(
         assume_private_jump_tables=args.assume_private_jump_tables,
+        aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
         aarch64_tag_storage=mode['tag_storage'], target_identification=args.target_identification)
     # Once, before any cache lookup: a cached component skips the pipeline and
     # with it the rewrite-time check against this runtime.
@@ -648,7 +651,8 @@ def main():
                "external_libraries": sorted((item["soname"], item["sha256"]) for item in external),
                **tool_key,
                "runtime_contract": contract_identity(args.contract),
-               "options": asdict(args.instrumentation_options), "ROB_LEN": ROB_LEN,
+               "options": {k:v for k,v in asdict(args.instrumentation_options).items()
+                           if k != "aarch64_narrow_table_islands" or v}, "ROB_LEN": ROB_LEN,
                "mode": args.mode,
                "target_identification": args.target_identification,
                "liveness_contract": "standalone-ddisasm-abi-v1",

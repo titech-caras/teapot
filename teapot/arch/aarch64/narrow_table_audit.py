@@ -13,7 +13,7 @@ SECTION = '.teapot_narrow_table_audit'
 RECORD = struct.Struct('<QQQQ')  # field, target, code base, width | unsigned flag (scale is four)
 
 
-def add_narrow_table_audit(module, records):
+def add_narrow_table_audit(module, records, *, island_markers=None):
     if any(s.name == SECTION for s in module.sections):
         raise ValueError('duplicate AArch64 narrow table audit')
     records = sorted(set(records), key=lambda r: (r[0].address + r[1], r[2], r[5]))
@@ -34,7 +34,14 @@ def add_narrow_table_audit(module, records):
             if key not in anchors:
                 anchors[key] = gtirb.Symbol('.L__teapot_narrow_field_' + owner.uuid.hex,
                                            payload=owner, module=module)
-            fields.append((anchors[key], target, base, width if signed else width | 0x100))
+            descriptor = width if signed else width | 0x100
+            if island_markers is not None:
+                # Raw entries may have been printed as strings by the lift.
+                encodings = module.aux_data.get('encodings')
+                if encodings is not None:
+                    encodings.data.pop(owner, None)
+                descriptor |= 0x400 if island_markers[0] == 0xd50324df else 0x200
+            fields.append((anchors[key], target, base, descriptor))
     # Link-only metadata: it occupies no loaded address space and is checked
     # before any stripping. ABS64 relocations retain the final symbol values.
     section = gtirb.Section(name=SECTION, module=module,
@@ -52,6 +59,7 @@ def add_narrow_table_audit(module, records):
             interval.symbolic_expressions[position] = gtirb.SymAddrConst(0, symbol)
             widths[gtirb.Offset(interval, position)] = 8
         gtirb.DataBlock(offset=RECORD.size * i + 24, size=8, byte_interval=interval)
+    return anchors
 
 
 def audit_narrow_tables(elf):
@@ -69,7 +77,8 @@ def audit_narrow_tables(elf):
     for field, target, base, descriptor in RECORD.iter_unpack(data):
         width = descriptor & 0xff
         signed = not bool(descriptor & 0x100)
-        if descriptor not in (1, 2, 0x101, 0x102):
+        island = descriptor & 0x600
+        if island == 0x600 or descriptor & ~0x600 not in (1, 2, 0x101, 0x102):
             raise ValueError('malformed AArch64 narrow table extension')
         i = bisect_right(starts, field) - 1
         if width not in (1, 2) or i < 0 or field + width > starts[i] + sections[i]['sh_size']:
@@ -77,6 +86,20 @@ def audit_narrow_tables(elf):
         elf.stream.seek(sections[i]['sh_offset'] + field - starts[i])
         value = int.from_bytes(elf.stream.read(width), 'little', signed=signed)
         decoded = base + value * 4
+        if island:
+            i = bisect_right(starts, decoded) - 1
+            if (i < 0 or decoded % 4 or not sections[i]['sh_flags'] & 4 or
+                    decoded + 12 > starts[i] + sections[i]['sh_size']):
+                raise ValueError(f'AArch64 island outside executable code at {decoded:#x}')
+            elf.stream.seek(sections[i]['sh_offset'] + decoded - starts[i])
+            first, second, branch = struct.unpack('<III', elf.stream.read(12))
+            expected = 0xd50324df if island == 0x400 else 0xd280229f
+            if first != expected or second != 0xd280a29f or branch >> 26 != 0b000101:
+                raise ValueError(f'AArch64 narrow table has invalid marked stub at {decoded:#x}')
+            imm26 = branch & 0x3ffffff
+            if imm26 & 0x2000000:
+                imm26 -= 0x4000000
+            decoded += 8 + 4 * imm26
         if decoded != target:
             raise ValueError(f'AArch64 {"signed" if signed else "unsigned"} narrow table mismatch at {field:#x}: '
                              f'decodes to {decoded:#x}, intended {target:#x} '

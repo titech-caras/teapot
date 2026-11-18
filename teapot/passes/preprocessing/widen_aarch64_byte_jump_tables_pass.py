@@ -39,7 +39,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
     CFG targets. This is not a decoder for arbitrary computed-jump idioms.
     """
 
-    def __init__(self, *, assume_private_jump_tables=False):
+    def __init__(self, *, assume_private_jump_tables=False, islands=None):
+        self.islands = islands
         self.assume_private_jump_tables = assume_private_jump_tables
 
     @staticmethod
@@ -747,6 +748,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         # Failed proofs only exclude widening. Retry the read-only planning
         # phase so no edits/symbols from an excluded table can leak through.
         # Shared or unknown consumers are still checked before any resize.
+        snapshots = self.islands.snapshot(module,self) if self.islands is not None else ()
         excluded = set()
         self._narrow_tables = {}
         while True:
@@ -758,7 +760,10 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                 excluded.update(proof.consumers)
                 print('[teapot] leaving narrow jump table unchanged: ' + proof.reason, flush=True)
 
-        self._repair_narrow_tables(module)
+        if self.islands is None:
+            self._repair_narrow_tables(module)
+        else:
+            self.islands.prepare(module, snapshots, self)
 
     def _widen(self, module, functions, excluded):
         if module.isa != gtirb.Module.ISA.ARM64:
