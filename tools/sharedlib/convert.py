@@ -2094,7 +2094,7 @@ def preserve_executable_data_blocks(module):
     return evidence
 
 
-def align_executable_preinit_array(module, item):
+def align_executable_preinit_array(module, item, *, separate_crt=False):
     """Print the retained RV CRT preinit pointer naturally aligned.
 
     rv_preinit accepts a crt1.o whose .preinit_array declares alignment 1, and
@@ -2106,11 +2106,16 @@ def align_executable_preinit_array(module, item):
     if 'alignment' not in module.aux_data:
         reject('MISSING_ALIGNMENT', item['path'], 'fresh frontend alignment table required')
     table = module.aux_data['alignment'].data
-    blocks = [block for section in module.sections if section.name == '.preinit_array'
+    blocks = [block for section in module.sections if section.name in ('.preinit_array', '.teapot_crt_preinit')
               for block in section.data_blocks if block.size]
     if len(blocks) != 1 or blocks[0].size != 8:
         reject('UNSUPPORTED_CRT_CALLBACK_BODY', item['path'], 'retained preinit array is not one 8-byte block')
     table[blocks[0]] = max(table.get(blocks[0], 1), 8)
+    # Its input ELF was already checked as the single CRT load_gp pointer.
+    # Give it a distinct input section so final linking can keep GP first,
+    # followed by runtime shadow setup and then ASan, regardless of link order.
+    if separate_crt:
+        blocks[0].section.name = '.teapot_crt_preinit'
     return 1
 
 

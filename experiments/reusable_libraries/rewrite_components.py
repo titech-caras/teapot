@@ -354,7 +354,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         converter.localize_private_library_definitions(module, item)
         converter.bind_executable_interpositions(module, item)
     converter.validate_copy_forwarding(module, item)
-    converter.align_executable_preinit_array(module, item)
+    converter.align_executable_preinit_array(module, item, separate_crt=True)
     version_bindings = (converter.resolve_selected_symbol_versions(module, item, args.selected_sonames)
                         if args.resolve_selected_versions else [])
     dump(directory / "selected-version-bindings.json", version_bindings)
@@ -770,6 +770,8 @@ def component_layout(components, target_identification='software'):
                "  teapot_contract : ALIGN(8) { KEEP(*(teapot_contract)) }", "} INSERT AFTER .data;"]
     if any(component.get('isa') == 'X64' for component in components):
         layout.append((Path(_ROOT) / 'scripts/X64EarlyRuntime.ld').read_text())
+    elif any(component.get('isa') == 'RISCV64' for component in components):
+        layout.append((Path(_ROOT) / 'scripts/RISCV64EarlyRuntime.ld').read_text())
     return "\n".join(layout) + "\n"
 
 

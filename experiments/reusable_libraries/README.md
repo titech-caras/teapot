@@ -198,3 +198,10 @@ checkpoint enabling at main. `validate_linked` rejects an instrumented x64 ELF
 whose runtime preinit is not first. For standalone Teapot output, add
 `-Wl,-T,/path/to/teapot/scripts/X64EarlyRuntime.ld` to the final link. Existing
 component objects can be relinked with that script, without rewriting them.
+
+RV component links use `scripts/RISCV64EarlyRuntime.ld`: the validated CRT
+`load_gp` pointer is emitted in `.teapot_crt_preinit`, placed first in the final
+preinit array, followed by runtime shadow setup and then ASan. For a cached
+component produced before this change, rename its single validated CRT
+`.preinit_array` input section to `.teapot_crt_preinit` with target objcopy
+before relinking. `validate_linked` checks the final pointer order.

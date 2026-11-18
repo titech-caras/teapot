@@ -25,6 +25,27 @@ def validate_x64_preinit(elf):
                          'component layout or scripts/X64EarlyRuntime.ld')
 
 
+def validate_runtime_preinit(elf):
+    """Retain CRT GP setup, then runtime shadow setup, before ASan callbacks."""
+    if elf['e_machine'] != 'EM_RISCV':
+        return validate_x64_preinit(elf)
+    if elf.get_section_by_name('teapot_contract') is None:
+        return
+    table = elf.get_section_by_name('.symtab')
+    array = elf.get_section_by_name('.preinit_array')
+    crt = table.get_symbol_by_name('load_gp') if table else None
+    entries = table.get_symbol_by_name('instrumentation_state_preinit') if table else None
+    functions = table.get_symbol_by_name('instrumentation_preinit') if table else None
+    if (not array or not crt or len(crt) != 1 or array['sh_size'] < 16
+            or int.from_bytes(array.data()[:8], 'little') != crt[0]['st_value']):
+        raise ValueError('RISC-V CRT load_gp must be the first preinit callback')
+    if (not entries or len(entries) != 1 or not functions or len(functions) != 1
+            or entries[0]['st_value'] != array['sh_addr'] + 8
+            or int.from_bytes(array.data()[8:16], 'little') != functions[0]['st_value']):
+        raise ValueError('Teapot preinit must run before ASan; link with the generated '
+                         'component layout or scripts/RISCV64EarlyRuntime.ld')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--inputs', type=Path, required=True, help='Component inputs.json')
@@ -38,7 +59,7 @@ def main():
         validate_linked_copies(elf, executable)
         validate_linked_executable_exports(elf, executable)
         validate_linked_tls(elf, executable)
-        validate_x64_preinit(elf)
+        validate_runtime_preinit(elf)
     report = audit_binary(args.binary, strip_relocs=not args.keep_audit_relocs)
     if 'instrumented_ranges' in report:
         print(json.dumps(report, indent=2))

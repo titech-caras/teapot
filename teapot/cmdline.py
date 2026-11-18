@@ -6,6 +6,8 @@ import sys
 
 import gtirb
 
+from teapot.arch import module_isa_name
+
 from teapot.configs.runtime import ASAN_TAG_STORAGES, ASAN_TAG_STORAGE_SHADOW
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline
 from teapot.preprocess.runtime_names import RuntimeNameError
@@ -229,6 +231,10 @@ def main():
               "-Wl,-T,/path/to/teapot/scripts/X64EarlyRuntime.ld so Teapot's shadow "
               "is ready before ASan calls exported program functions "
               "(included in component layout.ld and checked by validate_linked).", flush=True)
+    if any(module_isa_name(module) == 'RISCV64' for module in ir.modules):
+        print("[teapot] RV final links require scripts/RISCV64EarlyRuntime.ld: "
+              "CRT load_gp, runtime shadow setup, then ASan. Retain the CRT preinit "
+              "pointer in .teapot_crt_preinit (included in component output).", flush=True)
     if any(module.isa == gtirb.Module.ISA.ARM64 for module in ir.modules):
         print("[teapot] AArch64 final links require -Wl,--emit-relocs and validation with "
               "python -m teapot.arch.aarch64.transfer_audit --strip-relocs FINAL-ELF "
