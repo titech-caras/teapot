@@ -42,9 +42,9 @@ def module_contract(contract, required_bits: int, options, component_id=None) ->
     recorded_options = asdict(options)
     if not recorded_options.get("aarch64_narrow_table_islands"):
         recorded_options.pop("aarch64_narrow_table_islands", None)
-    # Paper records retain their byte-for-byte pre-policy representation.
-    if recorded_options.get("nested_policy") == "paper":
-        del recorded_options["nested_policy"]
+    if options.enable_nested_speculation:
+        # The emitted contract retains this field for existing hashed binaries.
+        recorded_options["nested_policy"] = "hashed"
     record = {
         "schema": "teapot-module-contract",
         "version": contract.version,
