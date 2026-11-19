@@ -96,7 +96,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         key = owners[0]
         return blocks.data[key], entries.data.get(key, set())
 
-    def _spilled_address(self, module, block, index, register, decoded, allowed):
+    def _spilled_address(self, module, block, index, register, decoded, allowed, *, allow_frame_record=False):
         """Resolve a fixed, unaddressed caller-frame spill on every CFG path.
 
         Calls preserve private caller slots under AAPCS64. Reject SP escapes
@@ -110,6 +110,25 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         if context is None or word & 0xffc003e0 != 0xf94003e0:
             return None
         slot = ((word >> 10) & 4095) * 8
+
+        # A standard frame record establishes x29 without passing SP to
+        # application code. Allow it only if this function never consumes x29
+        # as a value after that setup. The initial push reads the caller's x29.
+        frame_setup = None
+        if allow_frame_record and len(context[1]) == 1:
+            entry, = context[1]
+            first = decoded(entry)
+            if len(first) >= 2 and (
+                int.from_bytes(first[0].bytes, 'little') & 0xffc07fff == 0xa9807bfd
+                and first[0].operands[-1].mem.disp < 0
+                and int.from_bytes(first[1].bytes, 'little') == 0x910003fd
+                and all(
+                    aarch64_register_number(inst.reg_name(reg)) != 29
+                    for member in context[0] for inst in decoded(member)
+                    if inst.address != first[0].address for reg in inst.regs_access()[0]
+                )
+            ):
+                frame_setup = first[1].address
 
         def memory(inst):
             operands = inst.operands
@@ -176,8 +195,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             for pos, inst in enumerate(decoded(member)):
                 reads = {inst.reg_name(r) for r in inst.regs_access()[0]}
                 span = memory(inst)
-                if 'sp' in reads and span is None and 'sp' not in {
-                        inst.reg_name(r) for r in inst.regs_access()[1]}:
+                if ('sp' in reads and span is None and inst.address != frame_setup and
+                        'sp' not in {inst.reg_name(r) for r in inst.regs_access()[1]}):
                     encoded = int.from_bytes(inst.bytes, 'little')
                     if (encoded & 0xffc003e0 != 0x910003e0 or
                             ((encoded >> 10) & 4095) < slot + 8):
@@ -194,7 +213,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         allowed.add((owner, position, source))
         return address, references, roots
 
-    def _reaching_address(self, module, block, index, register, decoded, page=False, spills=None):
+    def _reaching_address(self, module, block, index, register, decoded, page=False, spills=None,
+                          *, allow_frame_record=False):
         """Find all last definitions, including loop backedges; never guess.
 
         Revisiting an unchanged (block, instruction index) adds no definition.
@@ -235,7 +255,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                 elif inst.mnemonic == 'adr' and word & 31 == register and address is not None:
                     pass
                 elif spills is not None and inst.mnemonic == 'ldr':
-                    spilled = self._spilled_address(module, current, position, register, decoded, spills)
+                    spilled = self._spilled_address(module, current, position, register, decoded, spills,
+                                                    allow_frame_record=allow_frame_record)
                     if spilled is None:
                         return None
                     definitions.add(spilled[0]); references.update(spilled[1]); roots.update(spilled[2])
@@ -503,7 +524,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         return assumptions
 
     @staticmethod
-    def _index_bound(block, index, load_word, decoded):
+    def _index_bound(block, index, load_word, decoded, *, allow_stack_reload=False):
         # A W-register bound does not constrain the high half of an X index.
         extension = (load_word >> 13) & 7
         if extension not in (2, 3, 6, 7):
@@ -512,6 +533,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         # Address setup between the guard and load preserves the bound unless
         # it changes the indexed register or transfers control.
         copied_word = False
+        table_register = (load_word >> 5) & 31
         for inst in reversed(decoded(block)[:index]):
             writes = {aarch64_register_number(inst.reg_name(r)) for r in inst.regs_access()[1]}
             word = int.from_bytes(inst.bytes, 'little')
@@ -523,6 +545,10 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                     return None
                 index_register = (word >> 16) & 31
                 copied_word = True
+            elif allow_stack_reload and word & 0xffc003ff == (0xf94003e0 | table_register):
+                # LDR Xt,[SP,#imm] without writeback preserves the index.
+                # The separate reaching-address proof must check the slot.
+                continue
             elif (inst.mnemonic not in ('nop', 'adr', 'adrp', 'add', 'mov', 'movk', 'movn', 'movz')
                   and not inst.mnemonic.startswith('st')):
                 return None

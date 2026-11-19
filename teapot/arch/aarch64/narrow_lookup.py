@@ -160,8 +160,9 @@ def original_lookups(module, widening):
         if (not isinstance(expr, gtirb.SymAddrConst) or expr.offset or expr.attributes or
                 not isinstance(expr.symbol.referent, gtirb.CodeBlock) or expr.symbol.at_end):
             continue
-        count = widening._index_bound(block, load, lw, decoded)
-        reaching = widening._reaching_address(module, block, load, (lw >> 5) & 31, decoded, spills=set())
+        count = widening._index_bound(block, load, lw, decoded, allow_stack_reload=True)
+        reaching = widening._reaching_address(
+            module, block, load, (lw >> 5) & 31, decoded, spills=set(), allow_frame_record=True)
         address = reaching[0] if reaching is not None else None
         if address is None:
             register = (lw >> 5) & 31

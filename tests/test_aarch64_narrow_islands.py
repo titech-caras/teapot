@@ -48,6 +48,45 @@ class NarrowIslandTests(unittest.TestCase):
             WidenAArch64ByteJumpTablesPass(islands=islands).end_module(module, [])
         return islands
 
+    def test_frame_record_with_guarded_pointer_reload(self):
+        from gtirb_rewriting._modify.edit import edit_byte_interval
+
+        for change in (None, 'overwrite', 'escape', 'index'):
+            with self.subTest(change=change):
+                _, module, setup, _, dispatch, _, entries, _, _ = (
+                    fixtures.WidenByteJumpTablesTests().loop_fixture(partial=True))
+                interval = setup.byte_interval
+
+                def insert(offset, *words):
+                    edit_byte_interval(interval, offset, 0,
+                                       b''.join(word.to_bytes(4, 'little') for word in words))
+
+                # STP x29,x30,[sp,#-32]!; MOV x29,SP.
+                insert(0, 0xa9be7bfd, 0x910003fd)
+                setup.offset = 0
+                setup.size = 20
+                # STR x10,[SP,#16] saves the relocated address.
+                setup_tail = [0xf9000bea]
+                if change == 'overwrite':
+                    setup_tail.append(0xb90017ff)  # STR WZR,[SP,#20] overlaps.
+                if change == 'escape':
+                    setup_tail.append(0xaa1d03e0)  # MOV x0,x29 copies the frame pointer.
+                insert(setup.size, *setup_tail)
+                setup.size += 4 * len(setup_tail)
+                reload = 0xf9400be8 if change == 'index' else 0xf9400bea
+                start = dispatch.offset
+                insert(start, reload)
+                dispatch.offset = start
+                dispatch.size = 20
+
+                if change:
+                    with self.assertRaisesRegex(ValueError, 'unproved original table address or index bound'):
+                        self.prepare(module)
+                else:
+                    islands = self.prepare(module)
+                    self.assertEqual((len(islands.groups), islands.raw_count), (1, 1))
+                    self.assertEqual([entry.size for entry in entries], [1, 1])
+
     def test_invalid_raw_case_is_refused(self):
         _, module, data, _ = self.fixture()
         data.contents[0] = 73
