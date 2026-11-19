@@ -28,11 +28,21 @@ class VisitorPassMixin(Pass):
     module: gtirb.Module
     rewriting_ctx: RewritingContext
 
+    def _preserve_lrsc(self, block):
+        arch = getattr(self, "arch", None)
+        return block.uuid in getattr(arch, "lrsc_blocks", ()) or block.uuid in getattr(
+            arch, "lrsc_copy_blocks", ())
+
+    def _skip_lrsc(self, block):
+        return not getattr(self, "_handles_lrsc_entries", False) and self._preserve_lrsc(block)
+
     def visit_function(self, function: Function):
         for block in sorted(function.get_all_blocks(), key=block_order):
             section = getattr(self, "_visit_section", None)
             if section is not None and (
                     block.section is None or block.section.name != section.name):
+                continue
+            if self._skip_lrsc(block):
                 continue
             self.visit_code_block(block, function)
 
@@ -50,6 +60,8 @@ class VisitorPassMixin(Pass):
         del self.ifunc_resolver_index
 
     def insert_at(self, block: gtirb.CodeBlock, offset: int, patch):
+        if self._skip_lrsc(block):
+            return
         arch = getattr(self, "arch", None)
         decoder = getattr(self, "decoder", None)
         if arch is not None and decoder is not None:
@@ -116,6 +128,8 @@ class VisitorPassMixin(Pass):
 
         for idx, block in enumerate(code_blocks):
             print_progress_bar(self.__class__.__name__, idx+1, code_blocks_count)
+            if self._skip_lrsc(block):
+                continue
             self.visit_code_block(block)
 
         print('')

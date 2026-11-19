@@ -33,6 +33,7 @@ def _followed_by_label(patch, label):
 
 
 class TextIndirectBranchTransformPass(VisitorPassMixin):
+    _handles_lrsc_entries = True
     text_section: gtirb.Section
     text_transient_mapping: CopiedSectionMapping
 
@@ -260,6 +261,10 @@ class TextIndirectBranchTransformPass(VisitorPassMixin):
                   # Sometimes GTIRB doesn't detect indirect branches
                   "no-predecessor" if len(incoming_edges) == 0 else
                   "potential" if block.uuid in self.potential_targets else None)
+        if self._preserve_lrsc(block) and block.uuid not in self.arch.lrsc_heads:
+            if required_entry or indirect_edge:
+                raise ValueError("indirect entry inside an RV64 LR/SC retry loop")
+            return
         if reason is not None:
             self.pad_counts[reason] += 1
             # FIXME: Can we handle jump tables better altogether? Maybe there's a better way...
