@@ -38,7 +38,8 @@ def _target(interval, instruction):
             return None
     operand = instruction.operands[-1]
     if operand.type == CS_OP_IMM:
-        return instruction.address + operand.imm
+        # The production RV decoder expands branch immediates to targets.
+        return operand.imm
     return None
 
 

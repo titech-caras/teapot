@@ -104,3 +104,19 @@ class RISCVRetryLoopTests(unittest.TestCase):
         (loop,) = retry_loops(pipeline.text_section, pipeline.decoder)
         self.assertEqual(b"".join(block.contents for block in loop.blocks), original)
         self.assertNotEqual(loop.blocks[0], entry.referent)
+
+    def test_decodes_a_resolved_retry_without_branch_relocations(self):
+        _, module, head, sc = fixture(compressed=True)
+        interval = head.byte_interval
+        # Resolved LR/SC sequence with both compressed branches to the LR.
+        code = bytes.fromhex("af26051433f7b60065ff33c7c6006d8f358f2f27e5186df7")
+        tail = next(block for block in interval.blocks if block.offset == sc.offset + sc.size)
+        interval.contents = interval.contents[:head.offset] + code + interval.contents[sc.offset + sc.size:]
+        interval.size = len(interval.contents)
+        head.size = 10
+        sc.offset = head.offset + head.size
+        sc.size = len(code) - head.size
+        tail.offset = sc.offset + sc.size
+        interval.symbolic_expressions.clear()
+        (loop,) = retry_loops(head.section, CachedGtirbInstructionDecoder(module.isa))
+        self.assertEqual(loop.blocks, (head, sc))
