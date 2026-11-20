@@ -1,6 +1,6 @@
-"""Module-level limits externalize bytes and opaque auxiliary tables exactly."""
+"""Module-level limits externalize bytes, opaque auxiliary tables and symbols exactly."""
 from pathlib import Path
-import tempfile,struct,uuid,unittest
+import os,subprocess,sys,tempfile,struct,uuid,unittest
 from unittest.mock import patch
 import gtirb
 from google.protobuf.message import DecodeError
@@ -19,7 +19,41 @@ def payload_restore(ir,path):
    for _ in range(num(f)):
     name=text(f);type_name=text(f);raw=f.read(num(f));from gtirb.proto.AuxData_pb2 import AuxData
     node.aux_data[name]=gtirb.AuxData._from_protobuf(AuxData(type_name=type_name,data=raw),ir)
+  if f.peek(8)[:8]==b'GTIRBSY1':
+   f.read(8);from gtirb.proto.Symbol_pb2 import Symbol
+   for _ in range(num(f)):
+    module=ir.get_by_uuid(uuid.UUID(bytes=f.read(16)))
+    for _ in range(num(f)):module.symbols.add(gtirb.Symbol._from_protobuf(Symbol.FromString(f.read(num(f))),ir))
   assert not f.read()
+
+def symbol_fixture():
+ ir=fixture();m=ir.modules[0];block=next(iter(m.code_blocks))
+ # Two labels on one block, one at its end, one integral: the shapes the bridge must restore.
+ gtirb.Symbol(name='a_alias',payload=block,module=m);gtirb.Symbol(name='a_end',payload=block,at_end=True,module=m)
+ gtirb.Symbol(name='absolute',payload=0x1234,module=m);ir.modules[0].aux_data['opaque']=gtirb.AuxData([1,2,3],'sequence<uint64_t>')
+ return ir
+
+def normalized(message):
+ for module in message.modules:
+  module.symbols.sort(key=lambda x:x.uuid);module.sections.sort(key=lambda x:x.uuid)
+  for section in module.sections:
+   section.section_flags.sort()
+   for bi in section.byte_intervals:bi.blocks.sort(key=lambda b:(b.offset,b.code.uuid,b.data.uuid))
+ return message
+
+CHECKER=r'''
+#include <gtirb/gtirb.hpp>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
+int main(int,char** argv){gtirb::Context c;std::ifstream in(argv[1],std::ios::binary);auto ir=gtirb::IR::load(c,in);if(!ir)return 1;
+ for(auto& m:(*ir)->modules()){std::map<std::string,std::string> lines;
+  for(auto& s:m.symbols()){std::ostringstream o;o<<s.getAtEnd()<<' ';
+   if(s.getReferent<gtirb::Node>())o<<"ref "<<uint64_t(*s.getAddress());else if(auto a=s.getAddress())o<<"value "<<uint64_t(*a);lines[s.getName()]=o.str();}
+  for(auto& [k,v]:lines)std::cout<<k<<' '<<v<<'\n';
+  for(auto& b:m.code_blocks()){std::cout<<"block "<<uint64_t(*b.getAddress());for(auto& s:m.findSymbols(b))std::cout<<' '<<s.getName();std::cout<<'\n';}}}
+'''
 
 class PayloadTests(unittest.TestCase):
  def test_roundtrip_bytes_aux_data_and_expressions(self):
@@ -57,5 +91,37 @@ class PayloadTests(unittest.TestCase):
     for bi in s.byte_intervals:bi.symbolic_expressions={}
   with tempfile.TemporaryDirectory() as td:
    compact,se=save_pprinter_input(ir,Path(td)/'test.gtirb',max_estimated_bytes=0,max_protobuf_bytes=0);self.assertTrue(compact.exists());self.assertTrue(se.exists())
+
+class SymbolStreamTests(unittest.TestCase):
+ def test_roundtrip_symbols_after_payload(self):
+  ir=symbol_fixture();m=ir.modules[0];before={s.uuid:s for s in m.symbols};expected=ir._to_protobuf()
+  with tempfile.TemporaryDirectory() as td:
+   compact,se=save_pprinter_input(ir,Path(td)/'test.gtirb',max_estimated_bytes=0,max_protobuf_bytes=0,stream_symbols=True)
+   self.assertEqual({s.uuid:s for s in m.symbols},before);self.assertTrue(all(s.module is m for s in m.symbols))
+   loaded=gtirb.IR.load_protobuf(compact);self.assertFalse(loaded.modules[0].symbols)
+   payload_restore(loaded,compact.with_suffix('.payload'));restore(loaded,se)
+   self.assertEqual(normalized(expected),normalized(loaded._to_protobuf()))
+ def test_module_error_after_payload_streams_symbols(self):
+  ir=symbol_fixture();original=ir._to_protobuf
+  def bounded():
+   if any(m.symbols for m in ir.modules):raise DecodeError("Error parsing message with type 'gtirb.proto.Module': Wire format was corrupt")
+   return original()
+  with tempfile.TemporaryDirectory() as td,patch.object(ir,'_to_protobuf',bounded):
+   compact,se=save_pprinter_input(ir,Path(td)/'test.gtirb',max_estimated_bytes=0)
+   self.assertIn(b'GTIRBSY1',compact.with_suffix('.payload').read_bytes());self.assertEqual(len(ir.modules[0].symbols),5)
+ @unittest.skipUnless(Path('/opt/teapot-frontend/include').is_dir(),'needs the pinned printer prefix')
+ def test_bridge_restores_symbols_like_native_loader(self):
+  # The payload-only export keeps symbols in protobuf (native loader); the
+  # symbol stream must leave the loaded IR in the same state, block label order included.
+  tree=Path(__file__).parents[1];outputs=[]
+  with tempfile.TemporaryDirectory() as td:
+   checker=Path(td)/'check';(Path(td)/'check.cpp').write_text(CHECKER)
+   subprocess.run(['c++','-std=c++17','-O2','-DGTIRB_WRAP_UTILS_IN_NAMESPACE','-I/opt/teapot-frontend/include',str(Path(td)/'check.cpp'),'-L/opt/teapot-frontend/lib','-lgtirb','-o',str(checker)],check=True)
+   for stream in (False,True):
+    ir=symbol_fixture();work=Path(td)/str(stream);work.mkdir()
+    compact,se=save_pprinter_input(ir,work/'test.gtirb',max_estimated_bytes=0,max_protobuf_bytes=0,stream_symbols=stream)
+    r=subprocess.run([sys.executable,str(tree/'tools/sharedlib/pprinter_payload.py'),'--ir',str(compact),'--',str(checker),str(compact)],capture_output=True,text=True)
+    self.assertEqual(r.returncode,0,r.stderr);outputs.append(r.stdout)
+  self.assertEqual(outputs[0],outputs[1]);self.assertEqual(outputs[0].count(' ref '),4);self.assertIn('absolute 0 value 4660',outputs[0]);self.assertIn('a_end 1 ref 4112',outputs[0])
 
 if __name__=='__main__':unittest.main()

@@ -219,7 +219,8 @@ def _log_printer_structure(module: gtirb.Module) -> None:
 
 def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
                         *, max_estimated_bytes: int = 1 << 30,
-                        max_protobuf_bytes: int | None = None) -> tuple[Path, Path | None]:
+                        max_protobuf_bytes: int | None = None,
+                        stream_symbols: bool = False) -> tuple[Path, Path | None]:
     """Terminal export, using the pinned printer's sidecar for large expressions.
 
     Ordinary IRs use exactly the existing serializer. For large IRs, stream the
@@ -228,6 +229,8 @@ def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
     before layout. If the residual Module is also oversized, interval contents
     and opaque AuxData travel in a second streaming payload, restored by the
     Teapot-owned loader bridge before the unchanged printer reads expressions.
+    If even that Module is oversized, its symbols follow in the payload too
+    (stream_symbols forces this, for tests).
     Python expression maps are consumed; contents and AuxData are retained for
     RV post-print processing. Blocks, symbols, UUIDs and addresses are unchanged.
     The partial protobuf requires its sidecars; subsequent rewriting is forbidden.
@@ -288,13 +291,46 @@ def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
             # Module aggregates (not just individual intervals) have a 2GiB cap.
             pass
     contents, auxiliary = _save_printer_payload(ir, compact.with_suffix('.payload'), intervals)
+    detached = []
     try:
+        if not stream_symbols:
+            try:
+                save_protobuf_ordered(ir, compact)
+                return compact, sidecar
+            except DecodeError:
+                pass
+        # Symbols are the largest structural field left (gem5 GCC x64 lift:
+        # 41.5 of 86 MB). Blocks, proxies and sections stay in protobuf.
+        detached = _append_printer_symbols(ir, compact.with_suffix('.payload'))
         save_protobuf_ordered(ir, compact)
     finally:
         # The component emitter still consumes RV fault-scope metadata/bytes.
+        for module, symbols in detached:module.symbols.update(symbols)
         for bi, data in contents:bi.contents=data
         for container, data in auxiliary:container.aux_data=data
     return compact, sidecar
+
+
+def _append_printer_symbols(ir, path):
+    """Append each Module's symbols to the payload as framed protobuf Symbols.
+
+    Written in save_protobuf_ordered's order. The loader bridge adds them in
+    file order, which is the insertion order the native loader would use.
+    Symbols are detached from their Modules; the caller re-adds them.
+    """
+    detached = []
+    with path.open('ab') as stream:
+        stream.write(b'GTIRBSY1' + struct.pack('<Q', len(ir.modules)))
+        for module in ir.modules:
+            symbols = sorted(module.symbols, key=_symbol_order)
+            stream.write(module.uuid.bytes + struct.pack('<Q', len(symbols)))
+            for symbol in symbols:
+                data = symbol._to_protobuf().SerializeToString()
+                stream.write(struct.pack('<Q', len(data)) + data)
+            for symbol in symbols:
+                module.symbols.discard(symbol)
+            detached.append((module, symbols))
+    return detached
 
 
 def _save_printer_payload(ir, path, intervals):
