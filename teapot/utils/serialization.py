@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass
+import json
 import os
 import gzip
 from pathlib import Path
@@ -188,6 +189,34 @@ def save_protobuf_ordered(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"]) ->
         stream.write(message.SerializeToString())
 
 
+def _log_printer_structure(module: gtirb.Module) -> None:
+    block_count = sum(len(interval.blocks) for interval in module.byte_intervals)
+    code_count = sum(1 for _ in module.code_blocks)
+    data_count = block_count - code_count
+    symbol_count = len(module.symbols)
+    proxy_count = len(module.proxies)
+
+    # A symbol with a referent carries two UUIDs plus field framing. Most
+    # framed block records in the x64 census used 28–29 bytes. The name,
+    # offset and size encodings vary, so these figures are diagnostic only.
+    estimated = {
+        "symbols": 40 * symbol_count + sum(len(s.name.encode("utf-8")) for s in module.symbols),
+        "code_blocks": 29 * code_count,
+        "data_blocks": 28 * data_count,
+        "proxies": 21 * proxy_count,
+    }
+    record = {
+        "module": module.name,
+        "symbols": symbol_count,
+        "code_blocks": code_count,
+        "data_blocks": data_count,
+        "proxies": proxy_count,
+        "estimated_wire_bytes": estimated,
+        "estimated_structure_bytes": sum(estimated.values()),
+    }
+    print("[teapot] printer structure " + json.dumps(record), flush=True)
+
+
 def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
                         *, max_estimated_bytes: int = 1 << 30,
                         max_protobuf_bytes: int | None = None) -> tuple[Path, Path | None]:
@@ -205,6 +234,8 @@ def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
     """
     require_inspected("gtirb")
     path = Path(path)
+    for module in ir.modules:
+        _log_printer_structure(module)
     intervals = [bi for m in ir.modules for s in m.sections for bi in s.byte_intervals]
     # Conservative preflight; avoid a giant temporary protobuf merely to measure
     # it. The estimate also includes small per-block and per-expression records.
