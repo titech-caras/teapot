@@ -53,8 +53,11 @@ class ExternalCopyRelocationTests(unittest.TestCase):
                 other['symbols'][0].update(change)
                 with self.assertRaisesRegex(converter.Unsupported, 'COPY provider'):
                     converter.validate_closure(executable, [selected], [other])
+            # A selected provider is merged (test_sharedlib_merged_copy), except
+            # under DT_SYMBOLIC, where the library bound a second object.
             with self.assertRaisesRegex(converter.Unsupported, 'COPY provider'):
-                converter.validate_closure(executable, [selected, dict(external, role='selected')], [])
+                converter.validate_closure(
+                    executable, [selected, dict(external, role='selected', symbolic_lookup=True)], [])
 
     def test_copy_requires_external_forwarding_not_a_plain_bss_definition(self):
         for machine, isa in (('EM_X86_64', 'X64'), ('EM_AARCH64', 'ARM64'), ('EM_RISCV', 'RISCV64')):

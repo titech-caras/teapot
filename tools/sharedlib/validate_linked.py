@@ -37,10 +37,11 @@ def main():
                              'admits its TLS variables while preserving executable TP offsets')
     parser.add_argument('binary', type=Path)
     args = parser.parse_args()
-    executable = json.loads(args.inputs.read_text())['executable']
+    inputs = json.loads(args.inputs.read_text())
+    executable = inputs['executable']
     with args.binary.open('rb') as stream:
         elf = ELFFile(stream)
-        validate_linked_copies(elf, executable)
+        validate_linked_copies(elf, executable, inputs.get('selected', ()))
         validate_linked_executable_exports(elf, executable)
         validate_linked_tls(elf, executable, fuzzer_archive_tls(args.fuzzer_archive))
         validate_runtime_preinit(elf)
