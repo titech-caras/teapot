@@ -870,7 +870,8 @@ class TeapotPipeline:
             pass_manager.add(TransientInsertRestorePointsPass(
                 self.reg_manager, self.text_section, self.transient_section, self.decoder, self.arch,
                 linked_function_symbols=(self.linked_component.linked_function_symbols
-                                         if self.linked_component else ())))
+                                         if self.linked_component else ()),
+                target_marker_check=self.options.enable_indirect_check))
         if self.options.enable_indirect_check:
             pass_manager.add(TransientIndirectBranchCheckDestPass(
                 self.reg_manager,
