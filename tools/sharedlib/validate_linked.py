@@ -42,6 +42,11 @@ def helper_tp_offset(elf, address):
             return None
         return int.from_bytes(code[12:16], 'little', signed=True)
     words = [int.from_bytes(code[i:i + 4], 'little') for i in range(0, 16, 4)]
+    if elf['e_machine'] == 'EM_AARCH64':
+        # movz x0,#hi,lsl #16; movk x0,#lo; ret
+        if words[0] & 0xffe0001f != 0xd2a00000 or words[1] & 0xffe0001f != 0xf2800000 or words[2] != 0xd65f03c0:
+            return None
+        return ((words[0] >> 5) & 0xffff) << 16 | (words[1] >> 5) & 0xffff
     # lui a0,hi; add a0,a0,tp; addi a0,a0,lo; jalr x0,0(ra)
     if words[0] & 0xfff != 0x537 or words[1:] != [0x00450533, words[2], 0x00008067] or words[2] & 0xfffff != 0x50513:
         return None
@@ -65,6 +70,9 @@ def validate_linked_library_tls(elf, inputs, fuzzer_tls):
     symbols = Counter(map(tuple, linked['symbols']))
     table = elf.get_section_by_name('.symtab')
     spans = []
+    # Variant I AArch64 puts the block after the 16-byte TCB, aligned (lld getTlsTpOffset).
+    tp_base = (-(-16 // linked['align']) * linked['align'] if elf['e_machine'] == 'EM_AARCH64'
+               else tls_tp_base(elf['e_machine'], linked))
     for item in libraries:
         layout = item['tls_layout']
         block = table.get_symbol_by_name(library_tls_namespace(item) + '_block') or []
@@ -82,7 +90,7 @@ def validate_linked_library_tls(elf, inputs, fuzzer_tls):
         for _, offset in item['tls_index_slots']:
             helper = table.get_symbol_by_name(library_tls_helper(item, offset)) or []
             if (len(helper) != 1 or helper_tp_offset(elf, helper[0]['st_value'])
-                    != tls_tp_base(elf['e_machine'], linked) + base + offset):
+                    != tp_base + base + offset):
                 fail(f'{item["soname"]} helper for offset {offset}')
     if Counter((name, size) for name, _, size in symbols.elements()) - (fuzzer_tls or Counter()):
         fail('unpinned TLS variables ' + str(sorted(symbols)))
