@@ -62,7 +62,6 @@ COMPONENT_FIXED = {
     "enable_gadgets": "drop --disable-gadgets",
     "enable_memlog": "drop --disable-memlog",
     "enable_checkpoints": "drop --disable-checkpoints",
-    "enable_nested_speculation": "nested speculation is not supported; drop --enable-nested-speculation",
     "enable_indirect_transform": "drop --disable-indirect-transform",
     "enable_indirect_check": "drop --disable-indirect-check",
     "enable_conditional_branch_relax": "drop --disable-aarch64-relax",
@@ -75,7 +74,8 @@ COMPONENT_FIXED = {
     "x64_vector_state": "the vector state is chosen per site; drop --x64-vector-state",
     "enable_fault_publishing": "adaptive fault prechecks are whole-program only; drop --adaptive-fault-precheck",
 }
-COMPONENT_FREE = frozenset({"aarch64_tag_storage", "target_identification", "enable_fault_training"})
+COMPONENT_FREE = frozenset({"aarch64_tag_storage", "target_identification", "enable_fault_training",
+                            "enable_nested_speculation"})
 
 
 def validate_options(options, isa: str, *, component: bool = False) -> ModeSpec:

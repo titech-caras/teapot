@@ -117,8 +117,7 @@ class LinkedComponentTests(unittest.TestCase):
 
     def test_component_profile_cannot_disable_required_instrumentation(self):
         for options in (InstrumentationOptions(enable_memlog=False),
-                        InstrumentationOptions(enable_indirect_check=False),
-                        InstrumentationOptions(enable_nested_speculation=True)):
+                        InstrumentationOptions(enable_indirect_check=False)):
             with self.subTest(options=options):
                 ir = gtirb.IR(modules=[self.module()])
                 pipeline = TeapotPipeline(ir, "x64-la48-asan-new", options, linked_component=self.context())

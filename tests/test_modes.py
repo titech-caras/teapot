@@ -59,8 +59,6 @@ class ModeTableTests(unittest.TestCase):
              "unknown tag storage 'none'; choose one of mte, shadow"),
             ("aarch64", InstrumentationOptions(target_identification="aarch64-bti"), False,
              "unknown target identification 'aarch64-bti'"),
-            ("x64", InstrumentationOptions(enable_nested_speculation=True), True,
-             "enable_nested_speculation \\(nested speculation is not supported; drop --enable-nested-speculation\\)"),
             ("x64", InstrumentationOptions(enable_dift=False, conservative_flags=True), True,
              "requires the default instrumentation: enable_dift \\(drop --disable-dift\\); "
              "conservative_flags \\(drop --conservative-flags\\)"),
