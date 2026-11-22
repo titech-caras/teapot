@@ -1,0 +1,15 @@
+Building the initial gtirb representation [  16ms]
+Processing module: libcjson.so.1.7.19
+    disassembly              load [  29ms]    compute [ 381ms]  transform WARNING: Failed to set module entry point.
+[  40ms]
+WARNING: Allowing unproved RISC-V legacy relocation at HI 0x1d10 -> LO 0x1d14 with --allow-ambiguous-data-pointers; escape(s): 0x1d18 (raw HI reaches uncertified jump). Relayout may change an escaping raw upper value.
+WARNING: Allowing unproved RISC-V legacy relocation at HI 0x1d7e -> LO 0x1d82 with --allow-ambiguous-data-pointers; escape(s): 0x1f02 (raw HI stored) 0x1f02 (unsymbolized raw HI explicit use). Relayout may change an escaping raw upper value.
+WARNING: Allowing unproved RISC-V legacy relocation at HI 0x1d7e -> LO 0x1eb2 with --allow-ambiguous-data-pointers; escape(s): 0x1f02 (raw HI stored) 0x1f02 (unsymbolized raw HI explicit use). Relayout may change an escaping raw upper value.
+WARNING: Allowing unproved RISC-V legacy relocation at HI 0x1d86 -> LO 0x1d8a with --allow-ambiguous-data-pointers; escape(s): 0x1f04 (raw HI stored) 0x1f04 (unsymbolized raw HI explicit use). Relayout may change an escaping raw upper value.
+WARNING: Allowing unproved RISC-V legacy relocation at HI 0x1d86 -> LO 0x1eb6 with --allow-ambiguous-data-pointers; escape(s): 0x1f04 (raw HI stored) 0x1f04 (unsymbolized raw HI explicit use). Relayout may change an escaping raw upper value.
+WARNING: Allowing unproved RISC-V legacy relocation at HI 0x3dbe -> LO 0x3dc2 with --allow-ambiguous-data-pointers; escape(s): 0x3dd4 (raw HI passed as call argument). Relayout may change an escaping raw upper value.
+WARNING: Allowing unproved RISC-V legacy relocation at HI 0x48e8 -> LO 0x48ec with --allow-ambiguous-data-pointers; escape(s): 0x48f0 (raw HI reaches uncertified jump). Relayout may change an escaping raw upper value.
+                                                              
+    SCC analysis                              compute [   2ms]  transform [   0ms]
+    no return analysis       load [   2ms]    compute [   2ms]  transform [   0ms]
+    function inference       load [   2ms]    compute [   5ms]  transform [   1ms]

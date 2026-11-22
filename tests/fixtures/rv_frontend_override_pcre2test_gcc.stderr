@@ -1,0 +1,18 @@
+Building the initial gtirb representation [ 116ms]
+Processing module: pcre2test
+    disassembly              load [  97ms]    compute [    2s]  transform [ 117ms]
+WARNING: Allowing ambiguous data pointers without relocation evidence. These words may be integer data; relayout can corrupt them.
+	OP_names: 173 word(s); first at 0x2c628 (8 bytes, value 0x23a80)
+	c1modlist: 10 word(s); first at 0x2d438 (8 bytes, value 0x267f0)
+	cmdlist: 12 word(s); first at 0x2ccf8 (8 bytes, value 0x27180)
+	convertlist: 6 word(s); first at 0x2cbc8 (8 bytes, value 0x24068)
+	coptlist: 13 word(s); first at 0x2cc28 (8 bytes, value 0x26758)
+	modlist: 156 word(s); first at 0x2d4d8 (8 bytes, value 0x26870)
+	newlines: 7 word(s); first at 0x2cb90 (8 bytes, value 0x24070)
+	unicode_version: 1 word(s); first at 0x2e378 (8 bytes, value 0x27598)
+Use a PIE input, or link with --emit-relocs and retain its static relocation tables. --allow-ambiguous-data-pointers explicitly keeps the legacy guesses at the risk of changing program data.
+WARNING: Guessing RISC-V outside-section data base at HI 0x139fe -> LO 0x13a02: original 0x2f390 = .bss[0x2e388,0x2ec50) start + 0x1008 (0x740 past end); emitting .L_riscv_outside_guess_.bss_0 + 0x1008 with --allow-ambiguous-data-pointers. Assumptions: adjacent HI/LO execute together and all derived data accesses move with this byte interval. Waived proof sites: 0x1382a (pointer passed to call) 0x13850 (pointer passed to call) 0x13872 (pointer passed to call) 0x1389a (pointer passed to call) 0x138b0 (pointer passed to call) 0x138be (pointer passed to call) 0x138c6 (pointer passed to call) 0x138ce (pointer passed to call) 0x138d6 (pointer passed to call) 0x138de (pointer passed to call) 0x138e6 (pointer passed to call) 0x138f2 (pointer passed to call) 0x138fa (pointer passed to call) 0x13910 (pointer passed to call) 0x13c6c (pointer passed to call) 0x13c74 (pointer passed to call) 0x13c8a (pointer passed to call) 0x13c92 (pointer passed to call) 0x13ca0 (pointer passed to call) 0x13ca8 (pointer passed to call) 0x13cb6 (pointer passed to call) 0x13cbe (pointer passed to call) 0x13cd0 (pointer passed to call) 0x13cde (pointer passed to call) 0x13cec (pointer passed to call) 0x13cfe (pointer passed to call) 0x13d16 (pointer passed to call) 0x13d2c (pointer passed to call). Wrong section/provenance or changed internal offsets can silently corrupt data or crash.
+                                                              
+    SCC analysis                              compute [   5ms]  transform [   0ms]
+    no return analysis       load [   5ms]    compute [  14ms]  transform [   0ms]
+    function inference       load [   8ms]    compute [  13ms]  transform [   3ms]

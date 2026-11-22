@@ -321,7 +321,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     isa, target = for_machine(item['machine'])
     require(module_isa_name(module) == isa, 'check failed: module_isa_name(module) == isa')
     pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
-    converter.validate_frontend_diagnostics(module, item,
+    frontend_diagnostics = converter.validate_frontend_diagnostics(module, item,
         (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
     require("liveRegisterSets" in module.aux_data and "liveRegisterNames" in module.aux_data,
             'check failed: "liveRegisterSets" in module.aux_data and "liveRegisterNames" in module.aux_data')
@@ -464,6 +464,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               **mode_metadata(isa, args.mode, args.target_identification),
               "exports": sorted(own_exports), "linked_exports": sorted(exports(item, converter, False)),
               "private_export_namesakes": private_namesakes,
+              "frontend_diagnostics": frontend_diagnostics,
               "guard_count": guard_count, "coverage": coverage,
               "shadow_mapping_enforcement": args.contract.shadow_mapping_enforcement,
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",

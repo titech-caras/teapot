@@ -37,7 +37,22 @@ AMBIGUOUS_POINTER_FOOTER = (
     'Use a PIE input, or link with --emit-relocs and retain its static relocation '
     'tables. --allow-ambiguous-data-pointers explicitly keeps the legacy guesses '
     'at the risk of changing program data.')
-LOOKUP = {'dlopen', 'dlmopen', 'dlsym', 'dlvsym', 'dlclose', 'dlinfo',
+# The RISC-V frontend's other --allow-ambiguous-data-pointers warnings (DDisasm bf40eee3, Disassembler.cpp). Each
+# datalog rule behind them requires option("allow-ambiguous-data-pointers"): the legacy raw-upper escape override
+# (8445446) and the biased-base outside-section guess (c8139c5).
+_SITES = r'((?: 0x[0-9a-f]+ \([^()]+\))+)'
+RISCV_LEGACY_OVERRIDE_WARNING = re.compile(
+    r'WARNING: Allowing unproved RISC-V legacy relocation at HI 0x([0-9a-f]+) -> LO 0x([0-9a-f]+) '
+    r'with --allow-ambiguous-data-pointers; escape\(s\):' + _SITES +
+    r'\. Relayout may change an escaping raw upper value\.')
+RISCV_OUTSIDE_GUESS_WARNING = re.compile(
+    r'WARNING: Guessing RISC-V outside-section data base at HI 0x([0-9a-f]+) -> LO 0x([0-9a-f]+): '
+    r'original 0x([0-9a-f]+) = (\S+)\[0x([0-9a-f]+),0x([0-9a-f]+)\) start \+ 0x([0-9a-f]+) '
+    r'\(0x[0-9a-f]+ past end\); emitting (\S+) \+ 0x[0-9a-f]+ with --allow-ambiguous-data-pointers\. '
+    r'Assumptions: adjacent HI/LO execute together and all derived data accesses move with this byte interval\. '
+    r'Waived proof sites:' + _SITES +
+    r'\. Wrong section/provenance or changed internal offsets can silently corrupt data or crash\.')
+LOOKUP ={'dlopen', 'dlmopen', 'dlsym', 'dlvsym', 'dlclose', 'dlinfo',
           'dl_iterate_phdr', '__libc_dlopen_mode'}
 # Public entry points and glibc's internal/fortified aliases all bypass an
 # ordinary return. Keep one family for both rejection and the explicit opt-in.
@@ -1155,8 +1170,10 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
     Arm64Loader tries each word in executable sections before code inference.
     Its CIMM message is immediately followed by the addressed type-64 message;
     that exact pair can share the same evidence. Only the exact N52 grouped
-    override diagnostic is admitted by the explicit opt-in. It is an unproven
-    heuristic, never a frontend_data_warning_proof. Inert local symbol warnings
+    override diagnostic and, for RISC-V input, the exact legacy-relocation and
+    outside-section-guess override warnings are admitted by the explicit opt-in,
+    each returned as a record. They are unproven
+    heuristics, never a frontend_data_warning_proof. Inert local symbol warnings
     need a separate reference/identity proof. All other warnings fail.
     """
     if type(allow_ambiguous_data_pointers) is not bool:
@@ -1208,7 +1225,25 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
         if (item['role'] == 'selected' and item['entry'] == 0 and
                 message == 'WARNING: Failed to set module entry point.'):
             continue
-        integral = re.fullmatch(r'WARNING: Found integral symbol pointing into existing block:\s*(\S+)', message)
+        legacy = RISCV_LEGACY_OVERRIDE_WARNING.fullmatch(message)
+        outside = RISCV_OUTSIDE_GUESS_WARNING.fullmatch(message)
+        if (legacy or outside) and item['machine'] == 'EM_RISCV':
+            if not allow_ambiguous_data_pointers:
+                reject('FRONTEND_DIAGNOSTIC', item['path'], message)
+            match = legacy or outside
+            sites = [{'address': int(address, 16), 'reason': reason}
+                     for address, reason in re.findall(r' 0x([0-9a-f]+) \(([^()]+)\)', match[match.lastindex])]
+            row = {'evidence': 'unproven heuristic', 'high': int(match[1], 16), 'low': int(match[2], 16),
+                   'diagnostic': message}
+            if legacy:
+                row.update(category='riscv-legacy-relocation-override', escapes=sites)
+            else:
+                row.update(category='riscv-outside-section-data-base-guess', original_target=int(match[3], 16),
+                           section=match[4], interval=[int(match[5], 16), int(match[6], 16)],
+                           addend=int(match[7], 16), emitted_base=match[8], waived_proof_sites=sites)
+            accepted.append(row)
+            continue
+        integral =re.fullmatch(r'WARNING: Found integral symbol pointing into existing block:\s*(\S+)', message)
         if integral and integral[1] in item.get('allow_integral_constant_symbols', []):
             accepted.append({'category': 'integral-constant', 'symbol': integral[1],
                              'diagnostic': message, 'evidence': 'caller named integral authorization',
