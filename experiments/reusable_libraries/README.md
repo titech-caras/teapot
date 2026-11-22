@@ -153,6 +153,13 @@ dynamic exports against the admission record:
 PYTHONPATH=. python3 -m tools.sharedlib.validate_linked --inputs OUT/inputs.json FINAL_ELF
 ```
 
+When linking the pinned honggfuzz archives, repeat `--fuzzer-archive PATH` for
+each archive in the validator command. On x64 and RV64 the generated layout
+can retain an executable's own TLS alongside those archives. The validator
+checks each original variable's thread-pointer displacement and the original
+TLS initializer, including pointer relocations. On x64 a zero-filled archive
+prefix can become part of the file image when the executable has initialized TLS.
+
 Both RV profiles use `-Wl,--no-relax` at the owned instrumented final
 compiler-driver link; pure also uses `-Wl,-z,separate-code`. These are plain
 flags and do not change baseline or object-assembly flags.

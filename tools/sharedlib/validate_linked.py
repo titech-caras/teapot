@@ -33,7 +33,7 @@ def main():
                         help='Retain AArch64 link-time relocations in proof binaries')
     parser.add_argument('--fuzzer-archive', type=Path, action='append', default=[],
                         help='A pinned fuzzer archive linked into the binary (libhfuzz.a, libhfcommon.a); '
-                             'admits its TLS variables in a TLS-free executable')
+                             'admits its TLS variables while preserving executable TP offsets')
     parser.add_argument('binary', type=Path)
     args = parser.parse_args()
     inputs = json.loads(args.inputs.read_text())

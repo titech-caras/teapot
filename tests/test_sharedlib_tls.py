@@ -122,7 +122,7 @@ class ExecutableTlsTests(unittest.TestCase):
         with moved.open('rb') as stream, self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
             convert.validate_linked_tls(ELFFile(stream), record)
 
-    def test_pinned_fuzzer_tls_is_admitted_only_in_a_tls_free_executable(self):
+    def test_pinned_fuzzer_tls_requires_a_matching_layout(self):
         (self.root / 'fuzz.c').write_text('static __thread unsigned long state[2];\n'
                                           'unsigned long fuzz_next(void) { return ++state[0]; }\n')
         subprocess.run(['gcc', '-O2', '-c', str(self.root / 'fuzz.c'), '-o', str(self.root / 'fuzz.o')], check=True)
@@ -148,7 +148,7 @@ class ExecutableTlsTests(unittest.TestCase):
             allowed = convert.fuzzer_archive_tls([archive])
         with fuzzed.open('rb') as stream:
             convert.validate_linked_tls(ELFFile(stream), record, allowed)
-        # Any other TLS still fails, and so does the executable's own TLS block.
+        # Refuse unknown archive variables and the default link that moves main's block.
         (self.root / 'other.c').write_text('__thread long other;\nint main(void) { return other; }\n')
         with link('other', [self.root / 'other.c']).open('rb') as stream, \
                 self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
@@ -157,6 +157,107 @@ class ExecutableTlsTests(unittest.TestCase):
         with link('main-fuzzed', [self.root / 'main.c', '-L' + str(self.root), '-lprovider']).open('rb') as stream, \
                 self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
             convert.validate_linked_tls(ELFFile(stream), convert.inspect(main, 'executable'), allowed)
+
+
+class MixedArchiveTlsTests(unittest.TestCase):
+    def check_link(self, cc, isa, ld, initialized):
+        from experiments.reusable_libraries.rewrite_components import component_layout
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def run(*argv):
+                result = subprocess.run(argv, cwd=root, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, f'{argv}\n{result.stderr}')
+
+            def layout(binary):
+                with (root / binary).open('rb') as stream:
+                    return convert.tls_layout(ELFFile(stream))
+
+            def validate(binary, allowed=None):
+                with (root / binary).open('rb') as stream:
+                    convert.validate_linked_tls(ELFFile(stream), record, allowed)
+
+            # Use fixed TP displacements as reconstructed Local-Exec code can.
+            offset = -8 if isa == 'X64' else 0
+            initial = 7 if initialized else 0
+            (root / 'main.c').write_text(f"""
+                __thread int a = {initial};
+                __thread int b;
+                int main(void) {{
+                    volatile int *p = (int *)((char *)__builtin_thread_pointer() + ({offset}));
+                    b = 13;
+                    return p[0] != {initial} || p[1] != 13;
+                }}
+            """)
+            (root / 'support.c').write_text("""
+                __thread char state[40] __attribute__((aligned(32)));
+                int support(void) { return ++state[0]; }
+            """)
+            (root / 'guard.s').write_text('.section .teapot_component_guards.test,"aw"\n'
+                                         '.globl __guard_start__teapot___test\n__guard_start__teapot___test:\n')
+            run(cc, '-c', 'guard.s', '-o', 'guard.o')
+            run(cc, '-c', 'main.c', '-o', 'component-000.o')
+            run(cc, '-c', '-fdata-sections', 'support.c', '-o', 'support.o')
+            run('ar', 'rcs', 'libsupport.a', 'support.o')
+            linker = [cc, '-fuse-ld=' + ld]
+            if ld == 'lld':
+                linker.append('-B' + str(Path(shutil.which('ld.lld')).parent) + '/')
+            linker += ['-no-pie', 'component-000.o', 'guard.o']
+            run(*linker, '-o', 'original')
+            record = {'machine': 'EM_X86_64' if isa == 'X64' else 'EM_RISCV',
+                      'tls_layout': layout('original')}
+            script = root / 'layout.ld'
+            script.write_text(component_layout([dict(isa=isa, component_id='test', guard_count=0)],
+                                                tls=record['tls_layout']))
+            flags = ['-Wl,-T,' + str(script)]
+            archive = ['-Wl,-u,support', 'libsupport.a']
+            run(*linker, *flags, '-o', 'plain')
+            validate('plain')
+            run(*linker, *archive, *flags, '-o', 'combined')
+            with mock.patch.dict(convert.FUZZER_ARCHIVE_TLS, {convert.sha(root / 'libsupport.a'): (('state', 40),)}):
+                allowed = convert.fuzzer_archive_tls([root / 'libsupport.a'])
+            validate('combined', allowed)
+            if isa == 'X64':
+                run('./combined')
+            with mock.patch.dict(record, machine='EM_AARCH64'), \
+                    self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
+                validate('combined', allowed)
+            # Keep the image, segment geometry, and allowed archive identical.
+            # Moving just one recorded variable must invalidate the proof.
+            moved = [[name, offset - (1 if name == 'b' else 0), size]
+                     for name, offset, size in record['tls_layout']['symbols']]
+            with mock.patch.dict(record['tls_layout'], symbols=moved), \
+                    self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
+                validate('combined', allowed)
+            with self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
+                validate('combined')
+            run(*linker, *archive, '-o', 'default')
+            if isa == 'X64' or initialized:
+                with self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
+                    validate('default', allowed)
+            if initialized:
+                # Corrupt an initialized main byte, and (on x64) a materialized
+                # archive byte. Both must be checked even with pinned support.
+                linked = layout('combined')
+                offsets = {name: offset for name, offset, _ in linked['symbols']}
+                with (root / 'combined').open('rb') as stream:
+                    segment = next(s for s in ELFFile(stream).iter_segments() if s['p_type'] == 'PT_TLS')
+                for name in (('a', 'state') if isa == 'X64' else ('a',)):
+                    bad = bytearray((root / 'combined').read_bytes())
+                    bad[segment['p_offset'] + offsets[name]] ^= 1
+                    (root / 'bad').write_bytes(bad)
+                    with self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
+                        validate('bad', allowed)
+
+    def test_archive_keeps_local_exec_offsets(self):
+        for cc, isa in [('gcc', 'X64'), ('riscv64-linux-gnu-gcc', 'RISCV64')]:
+            for ld in ('bfd', 'lld'):
+                if not shutil.which(cc) or not shutil.which('ld.' + ld):
+                    continue
+                for initialized in (False, True):
+                    with self.subTest(isa=isa, ld=ld, initialized=initialized):
+                        self.check_link(cc, isa, ld, initialized)
 
 
 if __name__ == '__main__':
