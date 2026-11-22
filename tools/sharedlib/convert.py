@@ -412,106 +412,12 @@ def copy_provider_aliases(copy, providers):
             and s['binding'] in ('STB_GLOBAL', 'STB_WEAK')}
 
 
-def object_initializer(elf, address, size):
-    """An ELF object's initial bytes and the dynamic relocations inside it."""
-    sections = [s for s in elf.iter_sections() if s['sh_flags'] & 2 and s['sh_addr'] <= address
-                and address + size <= s['sh_addr'] + s['sh_size'] and s['sh_type'] != 'SHT_NULL']
-    if len(sections) != 1:
-        return None, None
-    section = sections[0]
-    data = (bytes(size) if section['sh_type'] == 'SHT_NOBITS'
-            else section.data()[address - section['sh_addr']:address - section['sh_addr'] + size])
-    relocations = {}
-    for table in elf.iter_sections():
-        if not isinstance(table, RelocationSection) or not table['sh_flags'] & 2:
-            continue
-        symbols = elf.get_section(table['sh_link'])
-        for relocation in table.iter_relocations():
-            if address <= relocation['r_offset'] < address + size:
-                symbol = symbols.get_symbol(relocation['r_info_sym']) if relocation['r_info_sym'] else None
-                relocations[relocation['r_offset'] - address] = (
-                    relocation['r_info_type'], symbol.name if symbol else '', relocation.entry.get('r_addend', 0))
-    return data, relocations
-
-
-def validate_linked_merged_copy(elf, copy, provider, path):
-    """The provider of this COPY was merged. The link must hold ONE object, the
-    library's own definition with its initializer, instead of a loader copy.
-
-    Every reference binds by name: the executable's through its COPY
-    forwarding, the library's through its GOT. So the name must have exactly
-    one definition and no import or COPY left. A pointer the loader relocated
-    in the library must hold the merged address of the same named target.
-    """
-    symbol, name = copy['symbol'], copy['symbol']['name']
-
-    def fail(detail):
-        reject('COPY_RELOCATION', path, 'merged COPY {}: {}'.format(name, detail))
-    if sha(provider['path']) != provider['sha256']:
-        fail('provider changed since inspection')
-    originals = [s for s in provider['symbols'] if s['name'] == name and s.get('version') == symbol.get('version')
-                 and s['size'] == symbol['size'] and s['type'] == 'STT_OBJECT' and isinstance(s['section'], int)]
-    if len(originals) != 1:
-        fail('no unique provider object')
-    size, arch = symbol['size'], ARCHITECTURES[elf['e_machine']]
-    absolute = {'EM_X86_64': 1, 'EM_AARCH64': 257, 'EM_RISCV': 2}[elf['e_machine']]
-    with Path(provider['path']).open('rb') as stream:
-        library = ELFFile(stream)
-        initial, slots = object_initializer(library, originals[0]['address'], size)
-        table = library.get_section_by_name('.symtab')
-        named = [(s.name, s['st_value'], s['st_size']) for s in (table.iter_symbols() if table else ())
-                 if s.name and not s.name.startswith('$') and isinstance(s['st_shndx'], int)
-                 and s['st_info']['type'] in ('STT_FUNC', 'STT_OBJECT', 'STT_NOTYPE')]
-    if initial is None:
-        fail('provider object is not in one allocated section')
-    table = elf.get_section_by_name('.symtab')
-    final = [s for s in (table.iter_symbols() if table else ()) if s.name and isinstance(s['st_shndx'], int)]
-    definitions = [s for s in final if s.name == name and s['st_info']['bind'] != 'STB_LOCAL']
-    if len(definitions) != 1 or definitions[0]['st_size'] != size or definitions[0]['st_info']['type'] != 'STT_OBJECT':
-        fail('the merged link must define exactly one object of the original size')
-    address = definitions[0]['st_value']
-    image, relocations = object_initializer(elf, address, size)
-    dynamic, _, _ = dynamic_symbol_records(elf)
-    if image is None or any(s['name'] == name and s['section'] == 'SHN_UNDEF' for s in dynamic):
-        fail('not one allocated definition')
-    for table in elf.iter_sections():
-        if isinstance(table, RelocationSection) and table['sh_flags'] & 2 and any(
-                r['r_info_type'] == arch['copy'] and r['r_info_sym'] and
-                elf.get_section(table['sh_link']).get_symbol(r['r_info_sym']).name == name
-                for r in table.iter_relocations()):
-            fail('the loader still copies it')
-    expected = bytearray(initial)
-    for offset, (kind, target, addend) in sorted(slots.items()):
-        value = int.from_bytes(image[offset:offset + 8], 'little')
-        if kind == arch['relative']:
-            # The same named place: a symbol of the library at or around the target.
-            places = {(n.split('_disambig_')[0], addend - start) for n, start, length in named
-                      if start <= addend < start + max(length, 1)}
-            matched = relocations.get(offset) is None and any(
-                s.name.split('_disambig_')[0] == n and s['st_value'] + delta == value
-                for s in final for n, delta in places)
-        elif kind == absolute and target:
-            matched = relocations.get(offset) == (absolute, target, addend) or any(
-                s.name == target and s['st_info']['bind'] != 'STB_LOCAL' and s['st_value'] + addend == value
-                for s in final)
-        else:
-            matched = False
-        if not matched or offset + 8 > size:
-            fail('initializer pointer at +{} does not resolve to its original target'.format(offset))
-        expected[offset:offset + 8] = image[offset:offset + 8]
-    if bytes(expected) != image or set(relocations) - set(slots):
-        fail('initializer differs from the library object')
-
-
 def validate_linked_copies(elf, executable, providers=(), selected=()):
-    """The final loader must still initialize every admitted COPY destination;
-    a COPY of a merged library object must have become that object."""
-    copies = executable.get('copy_relocations', ())
-    merged = {item['soname']: item for item in selected}
-    for copy in copies:
-        if copy.get('provider') in merged:
-            validate_linked_merged_copy(elf, copy, merged[copy['provider']], executable['path'])
-    copies = [copy for copy in copies if copy.get('provider') not in merged]
+    """The final loader must still initialize every admitted COPY destination.
+    A COPY whose provider was merged (one of the selected) has no loader copy;
+    tools/sharedlib/validate_linked.py proves it became the library's object."""
+    merged = {item['soname'] for item in selected}
+    copies = [copy for copy in executable.get('copy_relocations', ()) if copy.get('provider') not in merged]
     if not copies:
         return
     symbols, _, _ = dynamic_symbol_records(elf)
@@ -2962,6 +2868,8 @@ def main():
             if elf['e_type'] != 'ET_EXEC' or elf['e_machine'] != executable['machine']:
                 raise RuntimeError('output is not the expected architecture/non-PIE ET_EXEC')
             validate_linked_copies(elf, executable, external, selected)
+            from tools.sharedlib.validate_linked import validate_linked_merged_copies
+            validate_linked_merged_copies(elf, executable, selected)
             validate_linked_executable_exports(elf, executable)
             if executable['machine'] == 'EM_RISCV':
                 validate_linked_riscv_startup(elf, output)
