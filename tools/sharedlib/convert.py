@@ -2378,13 +2378,12 @@ def rewrite_library_tls(module, item):
             proxy = gtirb.ProxyBlock(module=module)
             helpers[name] = gtirb.Symbol(name, payload=proxy, module=module)
             info[helpers[name]] = (0, 'FUNC', 'GLOBAL', 'DEFAULT', 0)
-        contents = bytearray(interval.contents)
+        # In place: later rewriting edits the same (bytearray) contents.
         for start, nop in setup:
-            contents[start:start + len(nop)] = nop
+            interval.contents[start:start + len(nop)] = nop
             for key in range(start, start + len(nop)):
                 if interval.symbolic_expressions.pop(key, None) is not None:
                     sizes.pop(gtirb.Offset(interval, key), None)
-        interval.contents = bytes(contents)
         key = call + (1 if x64 else 0)
         old = interval.symbolic_expressions[key]
         interval.symbolic_expressions[key] = gtirb.SymAddrConst(0, helpers[name], old.attributes)
