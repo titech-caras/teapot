@@ -5,6 +5,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from elftools.elf.elffile import ELFFile
 
@@ -120,6 +121,42 @@ class ExecutableTlsTests(unittest.TestCase):
         moved = self.executable('moved', '__thread long first = 1;')
         with moved.open('rb') as stream, self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
             convert.validate_linked_tls(ELFFile(stream), record)
+
+    def test_pinned_fuzzer_tls_is_admitted_only_in_a_tls_free_executable(self):
+        (self.root / 'fuzz.c').write_text('static __thread unsigned long state[2];\n'
+                                          'unsigned long fuzz_next(void) { return ++state[0]; }\n')
+        subprocess.run(['gcc', '-O2', '-c', str(self.root / 'fuzz.c'), '-o', str(self.root / 'fuzz.o')], check=True)
+        archive = self.root / 'libfuzz.a'
+        subprocess.run(['ar', 'rcs', str(archive), str(self.root / 'fuzz.o')], check=True)
+        (self.root / 'plain.c').write_text('int main(void) { return 0; }\n')
+        plain = self.root / 'plain'
+        subprocess.run(['gcc', '-O2', '-no-pie', str(self.root / 'plain.c'), '-o', str(plain)], check=True)
+        record = convert.inspect(plain, 'executable')
+        self.assertIsNone(record.get('tls_layout'))
+
+        def link(name, sources):
+            output = self.root / name
+            subprocess.run(['gcc', '-O2', '-no-pie', *map(str, sources), '-Wl,-u,fuzz_next', str(archive),
+                            '-o', str(output)], check=True, capture_output=True)
+            return output
+        fuzzed = link('fuzzed', [self.root / 'plain.c'])
+        with fuzzed.open('rb') as stream, self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
+            convert.validate_linked_tls(ELFFile(stream), record)
+        with self.assertRaisesRegex(ValueError, 'not a pinned fuzzer archive'):
+            convert.fuzzer_archive_tls([archive])
+        with mock.patch.dict(convert.FUZZER_ARCHIVE_TLS, {convert.sha(archive): (('state', 16),)}):
+            allowed = convert.fuzzer_archive_tls([archive])
+        with fuzzed.open('rb') as stream:
+            convert.validate_linked_tls(ELFFile(stream), record, allowed)
+        # Any other TLS still fails, and so does the executable's own TLS block.
+        (self.root / 'other.c').write_text('__thread long other;\nint main(void) { return other; }\n')
+        with link('other', [self.root / 'other.c']).open('rb') as stream, \
+                self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
+            convert.validate_linked_tls(ELFFile(stream), record, allowed)
+        main = self.executable('main')
+        with link('main-fuzzed', [self.root / 'main.c', '-L' + str(self.root), '-lprovider']).open('rb') as stream, \
+                self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
+            convert.validate_linked_tls(ELFFile(stream), convert.inspect(main, 'executable'), allowed)
 
 
 if __name__ == '__main__':
