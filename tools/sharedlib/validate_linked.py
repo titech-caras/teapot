@@ -40,7 +40,7 @@ def main():
     executable = inputs['executable']
     with args.binary.open('rb') as stream:
         elf = ELFFile(stream)
-        validate_linked_copies(elf, executable, inputs.get('external', ()))
+        validate_linked_copies(elf, executable, inputs.get('external', ()), inputs.get('selected', ()))
         validate_linked_executable_exports(elf, executable)
         validate_linked_tls(elf, executable, fuzzer_archive_tls(args.fuzzer_archive))
         validate_x64_preinit(elf)
