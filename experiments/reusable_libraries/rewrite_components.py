@@ -690,7 +690,7 @@ def main():
         link_support.append(converter.build_lifecycle_dispatcher(args, objects[0], objects[1:], order).name)
     if args.target_identification == 'aarch64-bti-pac':
         link_support.append(build_bti_startup(args).name)
-    layout = component_layout(components, args.target_identification)
+    layout = component_layout(components, args.target_identification, executable.get("tls_layout"))
     (args.out / "layout.ld").write_text(layout)
     total_guards = sum(component['guard_count'] for component in components)
     required_linker_flags = converter.executable_export_link_flags(executable)
@@ -742,7 +742,45 @@ def build_bti_startup(args):
     return obj
 
 
-def component_layout(components, target_identification='software'):
+def component_tls_sections(isa, tls):
+    """Keep the main TLS template next to TP when archive members add .tbss."""
+    if not tls or tls['misalignment'] or isa not in ('X64', 'RISCV64'):
+        return ''
+    align = max(1, tls['align'])
+    tdata = '.tdata .tdata.* .gnu.linkonce.td.*'
+    tbss = '.tbss .tbss.* .gnu.linkonce.tb.* .tcommon'
+    if isa == 'X64':
+        # Variant II: put archive zeros below the executable. Pad the prefix so
+        # the original distance from its first byte to aligned TP is preserved.
+        span = (tls['memsz'] + align - 1) // align * align
+        first = '.tdata' if tls['filesz'] else '.tbss'
+        main_sections = tdata if tls['filesz'] else tbss
+        trailing_bss = f'.tbss : {{ *({tbss}) }}' if tls['filesz'] else ''
+        return f"""SECTIONS {{
+  {first} : ALIGN({align}) {{
+    *.a:*({tbss})
+    . = ALIGN(. + {span}, ALIGNOF({first})) - {span};
+    *({main_sections})
+  }}
+  {trailing_bss}
+}} INSERT BEFORE .init_array;"""
+    if not tls['filesz']:
+        # Variant I, a single .tbss: the normal executable-first input order
+        # already puts the executable at offset zero.
+        return ''
+    # Keep archive alignment from rounding up the beginning of the main .tbss.
+    # Separate NOBITS outputs need an explicit address: .tbss does not advance
+    # the ordinary location counter in a GNU ld script.
+    return f"""SECTIONS {{
+  .tdata ALIGN(MAX({align}, MAX(ALIGNOF(.tdata), ALIGNOF(.teapot_archive_tbss)))) : {{ *({tdata}) }}
+  .tbss : {{ *component-000.o({tbss}) }}
+  .teapot_archive_tbss ALIGN(ADDR(.tdata) + {tls['memsz']}, MAX(1, ALIGNOF(.teapot_archive_tbss))) : {{
+    *.a:*({tbss})
+  }}
+}} INSERT BEFORE .init_array;"""
+
+
+def component_layout(components, target_identification='software', tls=None):
     if target_identification not in TARGET_IDENTIFICATIONS:
         raise ValueError('unsupported target identification: ' + target_identification)
     if target_identification == 'aarch64-bti-pac':
@@ -783,6 +821,8 @@ def component_layout(components, target_identification='software'):
                "  teapot_contract : ALIGN(8) { KEEP(*(teapot_contract)) }", "} INSERT AFTER .data;"]
     if any(component.get('isa') in ('X64', 'ARM64') for component in components):
         layout.append((Path(_ROOT) / 'scripts/X64EarlyRuntime.ld').read_text())
+    if tls:
+        layout.append(component_tls_sections(components[0]['isa'], tls))
     return "\n".join(layout) + "\n"
 
 
