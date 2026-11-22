@@ -350,9 +350,11 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
             UUID(row['function_uuid']): (function_fingerprint(module, UUID(row['function_uuid'])), row['id'])
             for row in evidence['records']}, SCHEMA)
         dump(directory / 'pointer-return-contracts.json', evidence)
+    library_tls = None
     if item["role"] == "selected":
         converter.localize_private_library_definitions(module, item)
         converter.bind_executable_interpositions(module, item)
+        library_tls = converter.rewrite_library_tls(module, item)
     converter.validate_copy_forwarding(module, item)
     converter.align_executable_preinit_array(module, item)
     version_bindings = (converter.resolve_selected_symbol_versions(module, item, args.selected_sonames)
@@ -463,7 +465,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "executable_weak_callbacks": sorted(item.get('executable_weak_callbacks', ())),
               **mode_metadata(isa, args.mode, args.target_identification),
               "exports": sorted(own_exports), "linked_exports": sorted(exports(item, converter, False)),
-              "private_export_namesakes": private_namesakes,
+              "private_export_namesakes": private_namesakes, "library_tls": library_tls,
               "guard_count": guard_count, "coverage": coverage,
               "shadow_mapping_enforcement": args.contract.shadow_mapping_enforcement,
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",
@@ -682,6 +684,9 @@ def main():
         link_support.append(converter.build_lifecycle_dispatcher(args, objects[0], objects[1:], order).name)
     if args.target_identification == 'aarch64-bti-pac':
         link_support.append(build_bti_startup(args).name)
+    tls_adapter = converter.build_library_tls_adapter(args, selected)
+    if tls_adapter:
+        link_support.append(tls_adapter.name)
     layout = component_layout(components, args.target_identification, executable.get("tls_layout"))
     (args.out / "layout.ld").write_text(layout)
     total_guards = sum(component['guard_count'] for component in components)

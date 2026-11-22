@@ -49,8 +49,9 @@ class ExecutableTlsTests(unittest.TestCase):
         self.assertEqual({name for name, _, _ in layout['symbols']}, {'local_init', 'local_zero', 'own_ie'})
         self.assertEqual(record['relocation_types'].get(18), 1)  # R_X86_64_TPOFF64 for external_tls
 
-    def test_selected_library_tls_stays_refused(self):
-        with self.assertRaisesRegex(convert.Unsupported, '^TLS_SECTION'):
+    def test_selected_library_exported_tls_stays_refused(self):
+        # Its own private TLS is merged (test_sharedlib_library_tls); an exported variable is not.
+        with self.assertRaisesRegex(convert.Unsupported, '^TLS_SYMBOL'):
             convert.inspect(self.root / 'libprovider.so', 'selected')
 
     def patched_ie_relocation(self, name, entry):
