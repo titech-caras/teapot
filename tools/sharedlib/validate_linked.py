@@ -6,7 +6,8 @@ from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
-from tools.sharedlib.convert import validate_linked_copies, validate_linked_executable_exports, validate_linked_tls
+from tools.sharedlib.convert import (fuzzer_archive_tls, validate_linked_copies, validate_linked_executable_exports,
+                                     validate_linked_tls)
 from teapot.arch.aarch64.transfer_audit import audit_binary
 
 
@@ -51,6 +52,9 @@ def main():
     parser.add_argument('--inputs', type=Path, required=True, help='Component inputs.json')
     parser.add_argument('--keep-audit-relocs', action='store_true',
                         help='Retain AArch64 link-time relocations in proof binaries')
+    parser.add_argument('--fuzzer-archive', type=Path, action='append', default=[],
+                        help='A pinned fuzzer archive linked into the binary (libhfuzz.a, libhfcommon.a); '
+                             'admits its TLS variables in a TLS-free executable')
     parser.add_argument('binary', type=Path)
     args = parser.parse_args()
     inputs = json.loads(args.inputs.read_text())
@@ -59,7 +63,7 @@ def main():
         elf = ELFFile(stream)
         validate_linked_copies(elf, executable, inputs.get('external', ()))
         validate_linked_executable_exports(elf, executable)
-        validate_linked_tls(elf, executable)
+        validate_linked_tls(elf, executable, fuzzer_archive_tls(args.fuzzer_archive))
         validate_runtime_preinit(elf)
     report = audit_binary(args.binary, strip_relocs=not args.keep_audit_relocs)
     if 'instrumented_ranges' in report:
