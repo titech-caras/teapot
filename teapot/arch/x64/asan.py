@@ -78,15 +78,17 @@ class X64AsanPatchesMixin:
     def asan_stack_poison_snippet(self, addr_reg: Register, value_reg: Optional[Register],
                                   top_reg: Optional[Register], *, poison: bool,
                                   shadow_offset: int, insert_memlog: bool,
-                                  tag_storage: str = ASAN_TAG_STORAGE_SHADOW) -> str:
+                                  tag_storage: str = ASAN_TAG_STORAGE_SHADOW, slot=None) -> str:
         if tag_storage != ASAN_TAG_STORAGE_SHADOW:
             raise ValueError("x64 only supports ASan shadow tag storage")
 
         asan_val = "-1" if poison else "0"
         memlog = self.memlog_snippet(
             addr_reg, top_reg, value_reg, 1, no_clobber_addr=True) if insert_memlog else ""
+        # Without a slot: the return address at a function entry or exit.
+        address = "mov {}, rsp".format(addr_reg) if slot is None else f"lea {addr_reg}, [{slot[0]}{slot[1]:+d}]"
         return f"""
-            mov {addr_reg}, rsp
+            {address}
             shr {addr_reg}, 3
             lea {addr_reg}, [{addr_reg}+{shadow_offset}]
             {memlog}
@@ -94,13 +96,16 @@ class X64AsanPatchesMixin:
         """
 
     def asan_stack_patch(self, abi, *, poison: bool, insert_memlog: bool, shadow_offset: int,
-                         tag_storage: str = ASAN_TAG_STORAGE_SHADOW):
+                         tag_storage: str = ASAN_TAG_STORAGE_SHADOW, slot=None):
+        """slot: (base register, displacement) of a stack slot, such as the
+        stack-protector canary; None is the return address at rsp."""
         if tag_storage != ASAN_TAG_STORAGE_SHADOW:
             raise ValueError("x64 only supports ASan shadow tag storage")
 
         scratch_registers = 3 if insert_memlog else 1
+        reads = {slot[0].name} if slot is not None else set()
 
-        @self.constraints(scratch_registers=scratch_registers, clobbers_flags=True)
+        @self.constraints(scratch_registers=scratch_registers, clobbers_flags=True, reads_registers=reads)
         def patch(ctx):
             if insert_memlog:
                 top_reg, addr_reg, value_reg = ctx.scratch_registers
@@ -108,10 +113,13 @@ class X64AsanPatchesMixin:
                 addr_reg = ctx.scratch_registers[0]
                 top_reg = None
                 value_reg = None
+            patch_slot = slot
+            if slot is not None and slot[0] == abi.get_register("rsp"):
+                patch_slot = (slot[0], slot[1] + (ctx.stack_adjustment or 0))
 
             return self.asan_stack_poison_snippet(
                 addr_reg, value_reg, top_reg, poison=poison,
                 shadow_offset=shadow_offset, insert_memlog=insert_memlog,
-                tag_storage=tag_storage)
+                tag_storage=tag_storage, slot=patch_slot)
 
         return patch
