@@ -39,6 +39,7 @@ class SavedReturnSlotTests(unittest.TestCase):
         function.get_name.return_value = 'probe'
         function.get_all_symbols.return_value = []
         function.get_entry_blocks.return_value = []
+        function.get_all_blocks.return_value = []  # no stack-protector canary
         function.get_exit_blocks.return_value = [fallthrough, returning]
         decoder = Mock()
         decoder.get_instructions.return_value = [SimpleNamespace(size=1)]
