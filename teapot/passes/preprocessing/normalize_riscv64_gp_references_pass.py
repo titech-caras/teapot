@@ -20,7 +20,7 @@ class NormalizeRISCV64GPReferencesPass(Pass):
         self.decoder = decoder
         self.reg_manager = reg_manager
         self.arch = arch
-        self.normalized = self.reused = self.spare = self.spilled = 0
+        self.normalized = self.reused = self.spare = self.spilled = self.reanchored = 0
 
     def begin_module(self, module: gtirb.Module, functions, rewriting_ctx: RewritingContext):
         unresolved = module.aux_data.get("riscvUnresolvedPcrelReferences")
@@ -72,6 +72,7 @@ class NormalizeRISCV64GPReferencesPass(Pass):
                     continue
                 sites[block.byte_interval, offset].append((block, index, inst))
 
+        anchors = {}
         for (interval, offset), views in sorted(sites.items(), key=lambda item: item[1][0][2].address):
             block, index, inst = views[0]
             expression = interval.symbolic_expressions.get(offset)
@@ -89,6 +90,8 @@ class NormalizeRISCV64GPReferencesPass(Pass):
                 raise ValueError(f"Ambiguous overlapping RV64 GP instruction at {inst.address:#x}")
             if not self._uses_gp_address(inst):
                 raise ValueError(f"RV64 GP metadata does not match the operand at {inst.address:#x}")
+            if expression.symbol1.referent is None:
+                expression = self._reanchor(module, expression, inst, anchors)
 
             free = set(self.arch.abi._scratch_registers())
             for view_block, view_index, _ in views:
@@ -104,6 +107,30 @@ class NormalizeRISCV64GPReferencesPass(Pass):
                 block, offset - block.offset, inst.size,
                 Patch.from_function(lambda _ctx, assembly=assembly: assembly, Constraints()))
             self.normalized += 1
+
+    def _reanchor(self, module, expression, inst, anchors):
+        """Name an integral Sym1's target by the data block that holds it.
+
+        When the lift has no symbol for the object at a gp-relative target,
+        the frontend can pick an integral symbol there (in practice
+        __global_pointer$ itself for gp+0). An integral symbol prints at its
+        original value and would not follow the moved data.
+        """
+        value = expression.symbol1.value
+        target = None if value is None else value + expression.offset
+        blocks = [] if target is None else (
+            [block for block in module.data_blocks_at(target) if block.size] or
+            list(module.data_blocks_on(target)))
+        if len(blocks) != 1:
+            raise ValueError(
+                f"RV64 GP reference at {inst.address:#x} names integral symbol "
+                f"{expression.symbol1.name!r} and {len(blocks)} data blocks hold its target")
+        block = blocks[0]
+        if block not in anchors:
+            anchors[block] = gtirb.Symbol(name=f".L_{block.address:x}", payload=block, module=module)
+            self.reanchored += 1
+        return gtirb.SymAddrAddr(expression.scale, target - block.address, anchors[block],
+                                 expression.symbol2, expression.attributes)
 
     def _writes_global_pointer(self, inst) -> bool:
         return self.arch.abi.get_register("gp") in self.arch.access_registers(self.arch.abi, inst, 1)
@@ -179,5 +206,5 @@ class NormalizeRISCV64GPReferencesPass(Pass):
         print(
             f"[teapot] RV64 GP normalization: {self.normalized} references, "
             f"{self.reused} destination reuses, {self.spare} spare registers, "
-            f"{self.spilled} stack-spilled sites",
+            f"{self.spilled} stack-spilled sites, {self.reanchored} integral targets re-anchored",
             flush=True)
