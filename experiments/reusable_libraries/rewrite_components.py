@@ -362,6 +362,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     if args.preserve_selected_lifecycle:
         dump(directory / "lifecycle.json", converter.preserve_selected_lifecycle(module, item, priority))
     own_exports = exports(item, converter)
+    private_namesakes = converter.rename_private_export_namesakes(module, item, own_exports)
     for name in own_exports:
         definitions = [symbol for symbol in module.symbols_named(name)
                        if isinstance(symbol.referent, gtirb.CodeBlock)]
@@ -463,6 +464,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "executable_weak_callbacks": sorted(item.get('executable_weak_callbacks', ())),
               **mode_metadata(isa, args.mode, args.target_identification),
               "exports": sorted(own_exports), "linked_exports": sorted(exports(item, converter, False)),
+              "private_export_namesakes": private_namesakes,
               "guard_count": guard_count, "coverage": coverage,
               "shadow_mapping_enforcement": args.contract.shadow_mapping_enforcement,
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",

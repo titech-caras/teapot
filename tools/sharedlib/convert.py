@@ -2076,6 +2076,48 @@ def localize_private_library_definitions(module, item):
             info[symbol] = row[:2] + ('LOCAL',) + row[3:]
 
 
+def rename_private_export_namesakes(module, item, names):
+    """Free an export's name from LOCAL definitions of the same spelling.
+
+    A linked DSO may keep a private function named like one of its exports at
+    another address (zstd 1.5.7: two ZSTD_decompressContinue). The export is the
+    one non-LOCAL code symbol at its dynamic symbol's address. Everything after
+    the lift finds exports by name, so give the LOCAL namesakes neutral names,
+    as runtime names are freed. The frontend resolves PLT/GOT forwarding by name
+    too and can pick a namesake (zstd: the PLT stub of ZSTD_decompressContinue
+    forwarded to the private legacy body). A dynamic relocation never binds to
+    a LOCAL symbol, so forwarding to a namesake is rebound to the export.
+    Any other shape is left for the caller to refuse.
+    """
+    from teapot.preprocess.runtime_names import rename_local_runtime_symbols
+
+    addresses = {}
+    for symbol in item['symbols']:
+        if symbol['section'] != 'SHN_UNDEF':
+            for name in {reconstructed_symbol_name(symbol, item)} | (
+                    {symbol['name']} if symbol.get('version_default') else set()):
+                addresses.setdefault(name, set()).add(symbol['address'])
+    info = module.aux_data['elfSymbolInfo'].data
+    rows = []
+    for name in sorted(names):
+        code = [s for s in module.symbols_named(name) if isinstance(s.referent, gtirb.CodeBlock)]
+        exported = [s for s in code if info.get(s, (0, '', 'GLOBAL'))[2] != 'LOCAL']
+        if len(code) > 1 and len(exported) == 1 and exported[0].referent.address in addresses.get(name, ()):
+            rows.append((name, exported[0], [s for s in module.symbols_named(name) if s is not exported[0]]))
+    rename_local_runtime_symbols(module, [name for name, _, _ in rows])
+    forwarding = module.aux_data.get('symbolForwarding')
+    forwarding = forwarding.data if forwarding is not None else {}
+    records = []
+    for name, export, others in rows:
+        private = [s for s in others if s.name != name]
+        rebound = sorted(source.name for source, target in forwarding.items() if target in private)
+        for source in [source for source, target in forwarding.items() if target in private]:
+            forwarding[source] = export
+        records.append({'export': name, 'address': export.referent.address, 'forwarding_rebound': rebound,
+                        'renamed': sorted([s.name, getattr(s.referent, 'address', None)] for s in private)})
+    return records
+
+
 def bind_executable_interpositions(module, item):
     """Keep the DSO body local, but bind its loader-owned GOT/PLT uses to main."""
     names = item.get('executable_interpositions', ())
