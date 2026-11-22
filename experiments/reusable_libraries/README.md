@@ -187,7 +187,10 @@ Fresh lifts refuse unexplained frontend warnings.
 
 - Restore points are placed from each component's standalone liveness. Near the ROB limit, instruction counters,
   and so which reports appear, can therefore differ from a whole-program rewrite of the same program.
-- No nested speculation, no parallel execution and no constructor ordering beyond the converter's contract.
+- Nested speculation only with `--enable-nested-speculation` and the hashed nested runtime
+  (`libcheckpoint_nested_hashed`) for every component. Each component numbers its hashed
+  checkpoint sites from zero, so equal site indices in different components share hash inputs.
+- No parallel execution and no constructor ordering beyond the converter's contract.
 
 
 For x64 final links, the generated `layout.ld` places libcheckpoint's existing
