@@ -1721,15 +1721,23 @@ def tls_layout(elf):
     return layout
 
 
-def tls_initial_image_matches(elf, original, linked):
+def tls_initial_image_matches(elf, original, linked, start=0):
     pointers = original.get('image_pointers', ())
-    if not pointers:
+    if not pointers and start == 0 and original['filesz'] == linked['filesz']:
         return original['image_sha256'] == linked['image_sha256']
-    symtab = elf.get_section_by_name('.symtab')
-    if symtab is None:
-        return False
     segment = next(s for s in elf.iter_segments() if s['p_type'] == 'PT_TLS')
-    data = bytearray(segment.data())
+    image = segment.data()
+    end = start + original['filesz']
+    # The archive and any alignment padding must initialize to zero, including
+    # a NOBITS prefix materialized in .tdata by the x64 linker script.
+    if any(image[:start]) or any(image[end:]):
+        return False
+    data = bytearray(image[start:end])
+    if len(data) != original['filesz']:
+        return False
+    symtab = elf.get_section_by_name('.symtab')
+    if pointers and symtab is None:
+        return False
     byteorder = 'little' if elf.little_endian else 'big'
     for pointer in pointers:
         symbols = symtab.get_symbol_by_name(pointer['symbol']) or []
@@ -1776,13 +1784,52 @@ def fuzzer_archive_tls(paths):
     return allowed
 
 
+def tls_tp_base(machine, layout):
+    """TP-relative displacement of byte zero of the executable's PT_TLS."""
+    residue = layout['misalignment']
+    if machine == 'EM_RISCV':
+        return residue
+    if machine == 'EM_X86_64':
+        size = layout['memsz']
+        return -size - ((-residue - size) % max(1, layout['align']))
+    raise ValueError(f'unsupported archive TLS layout for {machine}')
+
+
+def archive_tls_layout_matches(elf, original, linked, allowed):
+    machine = elf['e_machine']
+    if machine not in ('EM_X86_64', 'EM_RISCV') or not original['symbols']:
+        return False
+    # Locate the entire original block at its original address relative to TP.
+    start = tls_tp_base(machine, original) - tls_tp_base(machine, linked)
+    end = start + original['memsz']
+    if (start < 0 or end > linked['memsz'] or linked['filesz'] > linked['memsz']
+            or linked['align'] < original['align']):
+        return False
+    if any(offset < 0 or offset + size > original['memsz'] for _, offset, size in original['symbols']):
+        return False
+    expected = Counter((name, start + offset, size) for name, offset, size in original['symbols'])
+    actual = Counter(map(tuple, linked['symbols']))
+    if expected - actual:
+        return False
+    extra = list((actual - expected).elements())
+    if not extra or Counter((name, size) for name, _, size in extra) - allowed:
+        return False
+    # Outside the executable block, account for each byte with a pinned
+    # variable or alignment padding. Archives precede it on x64, follow on RV.
+    low, high = (0, start) if machine == 'EM_X86_64' else (end, linked['memsz'])
+    if (machine == 'EM_X86_64' and end != linked['memsz']) or (machine == 'EM_RISCV' and start != 0):
+        return False
+    align = max(1, linked['align'])
+    for _, offset, size in sorted(extra, key=lambda symbol: symbol[1]):
+        if not low <= offset < low + align or offset + size > high:
+            return False
+        low = offset + size
+    return high - low < align and tls_initial_image_matches(elf, original, linked, start)
+
+
 def validate_linked_tls(elf, executable, fuzzer_tls=None):
-    """The final link must keep the executable's TLS layout: no TLS of the
-    runtime or sanitizer joins its block, and no variable moves. The
-    reconstruction may add symbols (_TLS_MODULE_BASE_), never move one.
-    fuzzer_tls (fuzzer_archive_tls) admits the pinned fuzzer archives'
-    zero-initialized variables, only for an executable without TLS of its own:
-    a new block would move every x64 TP offset of the executable's variables."""
+    """Keep the executable's TP displacements and initializer, including when
+    a final link adds zero-initialized variables from pinned fuzzer archives."""
     original, linked = executable.get('tls_layout'), tls_layout(elf)
     if fuzzer_tls and original is None and linked is not None and linked['filesz'] == 0:
         names = Counter((name, size) for name, _, size in linked['symbols'])
@@ -1796,6 +1843,9 @@ def validate_linked_tls(elf, executable, fuzzer_tls=None):
         same = not missing and all(original[k] == linked[k] for k in original
                                    if k not in ('symbols', 'image_sha256', 'image_pointers'))
         same = same and tls_initial_image_matches(elf, original, linked)
+        if (not same and fuzzer_tls and executable.get('machine') == elf['e_machine']
+                and elf.elfclass == 64 and elf['e_type'] == 'ET_EXEC'):
+            same = archive_tls_layout_matches(elf, original, linked, fuzzer_tls)
     if not same:
         raise ValueError('linked TLS layout differs from the original executable: {} != {}'.format(linked, original))
 
