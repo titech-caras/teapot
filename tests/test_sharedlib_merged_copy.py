@@ -8,6 +8,7 @@ import unittest
 from elftools.elf.elffile import ELFFile
 
 from tools.sharedlib import convert
+from tools.sharedlib.validate_linked import validate_linked_merged_copies
 
 PROVIDER = r'''
 #include <stdlib.h>
@@ -64,7 +65,9 @@ class MergedCopyTests(unittest.TestCase):
 
     def validate(self, binary, executable, selected):
         with binary.open('rb') as stream:
-            convert.validate_linked_copies(ELFFile(stream), executable, selected=[selected])
+            elf = ELFFile(stream)
+            convert.validate_linked_copies(elf, executable, selected=[selected])
+            validate_linked_merged_copies(elf, executable, [selected])
 
     def test_selected_provider_is_merged_into_one_object(self):
         executable, selected, external = self.closure()
@@ -93,6 +96,18 @@ class MergedCopyTests(unittest.TestCase):
         self.run_cc('-no-pie', *LINKERS['lld'], 'main.c', 'other.c', '-o', 'other')
         with self.assertRaisesRegex(convert.Unsupported, 'merged COPY hook: initializer pointer'):
             self.validate(self.root / 'other', executable, selected)
+        # Teapot binds a rewritten pointer to libc's malloc to the runtime's malloc wrapper; any other
+        # function is refused.
+        for name, target, ok in (('wrapped', 'malloc__dift_wrapper__', True), ('calloc', 'calloc_like', False)):
+            (self.root / (name + '.c')).write_text(PROVIDER.replace('= malloc;', '= ' + target + ';').replace(
+                'HELPER', '7').replace('VALUE', '42').replace('#include <stdlib.h>', '#include <stdlib.h>\nvoid *%s(size_t);' % target)
+                + 'void *%s(size_t n) { return malloc(n); }\n' % target)
+            self.run_cc('-no-pie', *LINKERS['lld'], 'main.c', name + '.c', '-o', name)
+            if ok:
+                self.validate(self.root / name, executable, selected)
+            else:
+                with self.assertRaisesRegex(convert.Unsupported, 'merged COPY allocate: initializer pointer'):
+                    self.validate(self.root / name, executable, selected)
 
     def test_symbolic_lookup_provider_stays_refused(self):
         executable, selected, external = self.closure()
