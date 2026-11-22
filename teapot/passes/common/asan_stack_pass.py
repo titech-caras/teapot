@@ -13,6 +13,7 @@ from teapot.configs.blacklist import function_symbol_names, is_blacklisted_funct
 from teapot.passes.mixins import RegInstAwarePassMixin, VisitorPassMixin
 from teapot.utils.misc import distinguish_edges
 from teapot.passes.common.return_slot_analysis import ReturnSlotAnalysis, UnsupportedReturnSlot
+from teapot.passes.common.canary_slot_analysis import CanarySlotAnalysis
 
 
 class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
@@ -32,6 +33,8 @@ class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
         self.tag_storage = tag_storage
         self.coverage = Counter()
         self.unsupported_reasons = Counter()
+        self.canary_coverage = Counter()
+        self.canary_unsupported_reasons = Counter()
 
     def begin_module(self, module: gtirb.Module, functions, rewriting_ctx: RewritingContext) -> None:
         VisitorPassMixin.begin_module(self, module, functions, rewriting_ctx)
@@ -40,7 +43,41 @@ class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
     def visit_function(self, function: Function):
         if any(name == "main" for name in function_symbol_names(function)) or is_blacklisted_function(function, getattr(self, "ifunc_resolver_index", None)):
             return
+        self._poison_return_slot(function)
+        self._poison_canary_slot(function)
 
+    def _poison_canary_slot(self, function: Function):
+        """Poison the stack-protector canary slot from its store to each epilogue
+        check, as the saved return slot. Normal code has no shadow checks; in the
+        copy the unpoison precedes the check's reload and its policy check."""
+        if self.tag_storage != ASAN_TAG_STORAGE_SHADOW:
+            return
+        try:
+            sites = CanarySlotAnalysis(self.arch, self.decoder).analyze(function)
+        except UnsupportedReturnSlot as error:
+            self.canary_coverage["unsupported"] += 1
+            self.canary_unsupported_reasons[str(error)] += 1
+            return
+        if sites:
+            self._insert_slot_sites(function, sites)
+            self.canary_coverage["instrumented"] += 1
+            self.canary_coverage["sites"] += len(sites)
+
+    def _insert_slot_sites(self, function: Function, sites):
+        self.reg_manager.analyze(function)
+        for site in sites:
+            self.reg_manager.add_live_registers(function, site.block, site.instruction_index, {site.base})
+            patch = self.arch.asan_stack_patch(
+                self.reg_manager.abi, poison=site.poison,
+                insert_memlog=self.insert_memlog,
+                shadow_offset=self.dift_layout.asan_shadow_offset,
+                tag_storage=self.tag_storage, slot=(site.base, site.displacement))
+            patch = self.allocate_registers(function, site.block, site.instruction_index)(patch)
+            instructions = tuple(self.decoder.get_instructions(site.block))
+            offset = sum(inst.size for inst in instructions[:site.instruction_index])
+            self.insert_at(site.block, offset, Patch.from_function(patch))
+
+    def _poison_return_slot(self, function: Function):
         if not self.arch.return_address_is_stack_resident():
             if self.tag_storage != ASAN_TAG_STORAGE_SHADOW:
                 self.coverage["MTE omitted"] += 1
@@ -62,18 +99,7 @@ class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
             if not sites:
                 self.coverage["no saved slot"] += 1
                 return
-            self.reg_manager.analyze(function)
-            for site in sites:
-                self.reg_manager.add_live_registers(function, site.block, site.instruction_index, {site.base})
-                patch = self.arch.asan_stack_patch(
-                    self.reg_manager.abi, poison=site.poison,
-                    insert_memlog=self.insert_memlog,
-                    shadow_offset=self.dift_layout.asan_shadow_offset,
-                    tag_storage=self.tag_storage, slot=(site.base, site.displacement))
-                patch = self.allocate_registers(function, site.block, site.instruction_index)(patch)
-                instructions = tuple(self.decoder.get_instructions(site.block))
-                offset = sum(inst.size for inst in instructions[:site.instruction_index])
-                self.insert_at(site.block, offset, Patch.from_function(patch))
+            self._insert_slot_sites(function, sites)
             self.coverage["instrumented"] += 1
             return
 
@@ -102,6 +128,13 @@ class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
             self.insert_at(block, sum(inst.size for inst in instructions[:-1]), Patch.from_function(patch))
 
     def end_module(self, module, functions):
+        if self.tag_storage == ASAN_TAG_STORAGE_SHADOW:
+            counts = ", ".join(f"{key}={value}" for key, value in sorted(self.canary_coverage.items())) or "none"
+            print(f"[teapot] canary-slot poisoning {self.section.name}: {counts}", flush=True)
+            if self.canary_unsupported_reasons:
+                reasons = "; ".join(f"{reason}={count}"
+                                    for reason, count in sorted(self.canary_unsupported_reasons.items()))
+                print(f"[teapot] canary-slot omissions {self.section.name}: {reasons}", flush=True)
         if not self.arch.return_address_is_stack_resident():
             counts = ", ".join(f"{key}={value}" for key, value in sorted(self.coverage.items()))
             print(f"[teapot] saved-return poisoning {self.section.name}: {counts}", flush=True)
