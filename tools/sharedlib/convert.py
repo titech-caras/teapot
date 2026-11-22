@@ -1742,11 +1742,50 @@ def tls_initial_image_matches(elf, original, linked):
     return hashlib.sha256(data).hexdigest() == original['image_sha256']
 
 
-def validate_linked_tls(elf, executable):
+# The honggfuzz ad03559 coverage archives that fuzzing links use (libhfuzz.a,
+# libhfcommon.a from /mnt/server-storage/lin/codex-fuzz-e2e-20261104-r1/honggfuzz/
+# <isa>), by sha256: the zero-initialized TLS variables (name, size) each defines.
+FUZZER_ARCHIVE_TLS = {
+    # x64
+    '625ef3b4b567994abc7ca2a656e291a06dd42bcf095fd2fddb2286cd0a039d6e': (('__sancov_lowest_stack', 8), ('localInitOnce', 4)),
+    '0024e64d2b405e0182a6390182205a47bfe5c734d63c7c132f7a081994122abb':
+        (('rndState', 16), ('rndThreadOnce', 4), ('signame.15', 32), ('str.11', 4096)),
+    # aarch64
+    'f39994a20ce1dfe2bb30cac8ba77495a3c50655052d0a53d97bfdd35157fb1e6': (('__sancov_lowest_stack', 8), ('localInitOnce', 4)),
+    '62c12c269a2e4fe8588a30447e3cd405f2130fb1b2a31c798eacf3227bb007de':
+        (('rndState', 16), ('rndThreadOnce', 4), ('signame.15', 32), ('str.11', 4096)),
+    # riscv64
+    '18e2890c04e984b7724936ce2b94ebef6599ee4cd8a92bd5b44b1f28269e9bc3': (('__sancov_lowest_stack', 8), ('localInitOnce', 4)),
+    'f3c333490e1c6447a943c98c63a667b8830b4763f5477cb9b8e0941d0a9f3999':
+        (('rndState', 16), ('rndThreadOnce', 4), ('signame.15', 32), ('str.11', 4096)),
+}
+
+
+def fuzzer_archive_tls(paths):
+    """The TLS variables that the given pinned fuzzer archives may add to a final link."""
+    allowed = Counter()
+    for path in paths:
+        digest = sha(path)
+        if digest not in FUZZER_ARCHIVE_TLS:
+            raise ValueError(f'{path}: not a pinned fuzzer archive (sha256 {digest})')
+        allowed.update(FUZZER_ARCHIVE_TLS[digest])
+    return allowed
+
+
+def validate_linked_tls(elf, executable, fuzzer_tls=None):
     """The final link must keep the executable's TLS layout: no TLS of the
     runtime or sanitizer joins its block, and no variable moves. The
-    reconstruction may add symbols (_TLS_MODULE_BASE_), never move one."""
+    reconstruction may add symbols (_TLS_MODULE_BASE_), never move one.
+    fuzzer_tls (fuzzer_archive_tls) admits the pinned fuzzer archives'
+    zero-initialized variables, only for an executable without TLS of its own:
+    a new block would move every x64 TP offset of the executable's variables."""
     original, linked = executable.get('tls_layout'), tls_layout(elf)
+    if fuzzer_tls and original is None and linked is not None and linked['filesz'] == 0:
+        names = Counter((name, size) for name, _, size in linked['symbols'])
+        end = max((offset + size for _, offset, size in linked['symbols']), default=0)
+        align = max(linked['align'], 1)
+        if not names - fuzzer_tls and linked['memsz'] <= -(-end // align) * align:
+            return
     same = (original is None) == (linked is None)
     if original and linked:
         missing = Counter(map(tuple, original['symbols'])) - Counter(map(tuple, linked['symbols']))
