@@ -80,7 +80,7 @@ def _step(arch, inst, regs, uses, facts):
     elif mnemonic in _TRANSFERS:
         escape = tracked or (riscv64_is_call(inst) or mnemonic == "ecall") and _ARGUMENTS & set(regs)
     elif mnemonic == "add":
-        escape = len(tracked[1:]) == 2
+        escape = len(names) == 3 and names[1] in regs and names[2] in regs
     elif mnemonic not in ("addi", "mv"):
         escape = any(name in regs for name in names[1:])
     if escape:
