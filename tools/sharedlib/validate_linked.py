@@ -183,6 +183,48 @@ def validate_linked_version_namesakes(elf, executable, selected):
                     sorted(imports), sorted(wanted), sorted(bound)))
 
 
+def validate_linked_riscv_anchors(elf, components):
+    """A base rebound out of a section the printer skips (teapot/arch/riscv64/skipped_anchors.py) is owner + delta
+    at every printed copy of its AUIPC (an adjacent auipc/addi pair), and its recorded accesses lie in the owner's
+    output section."""
+    symtab = elf.get_section_by_name('.symtab')
+    values = {}
+    for symbol in (symtab.iter_symbols() if symtab else ()):
+        values.setdefault(symbol.name, []).append(symbol['st_value'])
+    allocated = [s for s in elf.iter_sections() if s['sh_flags'] & 2]
+
+    def section_at(address):
+        found = [s for s in allocated if s['sh_addr'] <= address < s['sh_addr'] + s['sh_size']]
+        return found[0] if len(found) == 1 else None
+    for component in components:
+        for row in component.get('riscv_anchor_rebinds', ()):
+            def fail(detail):
+                raise ValueError('linked RV64 anchor {} of {}: {}'.format(row['site'], component['component_id'], detail))
+            owner = values.get(row['symbol'], [])
+            if len(owner) != 1:
+                fail('{} definitions of {}'.format(len(owner), row['symbol']))
+            base, section = owner[0] + row['delta'], section_at(owner[0])
+            if section is None or section.name != row['section'] or not all(
+                    section['sh_addr'] <= base + use < section['sh_addr'] + section['sh_size'] for use in row['uses']):
+                fail('accesses {} from {:#x} are not all in {}'.format(row['uses'], base, row['section']))
+            if not row['labels']:
+                fail('no printed site')
+            for label in row['labels']:
+                at = values.get(label, [])
+                text = section_at(at[0]) if len(at) == 1 else None
+                if text is None or not text['sh_flags'] & 4 or text['sh_type'] != 'SHT_PROGBITS':
+                    fail('{} is not one code address'.format(label))
+                elf.stream.seek(text['sh_offset'] + at[0] - text['sh_addr'])
+                high, low = (int.from_bytes(elf.stream.read(4), 'little') for _ in range(2))
+                register = (high >> 7) & 31
+                if high & 0x7f != 0x17 or low & 0x707f != 0x13 or (low >> 7) & 31 != register or (
+                        low >> 15) & 31 != register:
+                    fail('{} is not an auipc/addi pair: {:08x} {:08x}'.format(label, high, low))
+                value = at[0] + ((high & 0xfffff000) ^ 0x80000000) - 0x80000000 + ((low >> 20) ^ 0x800) - 0x800
+                if value != base:
+                    fail('{} computes {:#x}, not {} + {} = {:#x}'.format(label, value, row['symbol'], row['delta'], base))
+
+
 def helper_tp_offset(elf, address):
     """The TP offset a library TLS helper (convert.build_library_tls_adapter) adds, or None."""
     text = [s for s in elf.iter_sections() if s['sh_flags'] & 4 and s['sh_addr'] <= address < s['sh_addr'] + s['sh_size']]
@@ -268,6 +310,9 @@ def main():
         else:
             validate_linked_tls(elf, executable, fuzzer_archive_tls(args.fuzzer_archive))
         validate_runtime_preinit(elf)
+        components = args.inputs.parent / 'components.json'  # rewrite_components writes it beside inputs.json
+        if components.exists():
+            validate_linked_riscv_anchors(elf, json.loads(components.read_text())['components'])
     report = audit_binary(args.binary, strip_relocs=not args.keep_audit_relocs)
     if 'instrumented_ranges' in report:
         print(json.dumps(report, indent=2))

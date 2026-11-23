@@ -369,6 +369,14 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
                        if isinstance(symbol.referent, gtirb.CodeBlock)]
         if len(definitions) != 1 or definitions[0].referent.section.name != ".text":
             raise RuntimeError("selected export is not a uniquely recovered .text entry: " + name)
+    anchor_rebinds = []
+    if isa == 'RISCV64':
+        # A base the lift bound to a section this printer skips would print as `auipc rd,0`.
+        from teapot.arch.riscv64.skipped_anchors import rebind_skipped_anchors
+        try:
+            anchor_rebinds = rebind_skipped_anchors(module, f"__teapot_rv_anchor_{component_id}_")
+        except ValueError as error:
+            converter.reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
     context = LinkedComponent(component_id, selected_symbols, own_exports)
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
@@ -378,6 +386,17 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     rewrite_seconds = time.monotonic() - started
     if pipeline.reg_manager.analysis_source != "ddisasm":
         raise RuntimeError("component liveness unexpectedly fell back to Python")
+    if isa == 'RISCV64':
+        from teapot.arch.riscv64.skipped_anchors import PRINTER_SKIPPED_SECTIONS, remaining_skipped_highs
+        skipped = PRINTER_SKIPPED_SECTIONS | ({".init", ".fini"} if item["role"] == "selected" and
+                                              not args.preserve_selected_lifecycle else frozenset())
+        remaining = remaining_skipped_highs(module, skipped)
+        if remaining:
+            converter.reject('RV64_SKIPPED_PCREL_TARGET', item['path'],
+                             f'{len(remaining)} PC-relative HI would print as 0, first {remaining[0]}')
+        names = {symbol.name for symbol in module.symbols}
+        for row in anchor_rebinds:  # the printed copies of each site label (normal and transient)
+            row['labels'] = [name for name in (row['label'], row['label'] + SYMBOL_SUFFIX) if name in names]
     # Section names are changed only after all passes have run. Final linker
     # bounds include these application sections, never the runtime's .text.
     pipeline.text_section.name = target_for(isa, args.target_identification)['text_section']
@@ -468,6 +487,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "private_export_namesakes": private_namesakes, "library_tls": library_tls,
               "frontend_diagnostics": frontend_diagnostics,
               "version_namesakes": item.get("version_namesakes", []),
+              "riscv_anchor_rebinds": anchor_rebinds,
               "guard_count": guard_count, "coverage": coverage,
               "shadow_mapping_enforcement": args.contract.shadow_mapping_enforcement,
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",
