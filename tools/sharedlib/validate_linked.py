@@ -187,6 +187,8 @@ def validate_linked_riscv_anchors(elf, components):
     """A base rebound out of a section the printer skips (teapot/arch/riscv64/skipped_anchors.py) is owner + delta
     at every printed copy of its AUIPC (an adjacent auipc/addi pair), and its recorded accesses lie in the owner's
     output section."""
+    if not any(component.get('riscv_anchor_rebinds') for component in components):
+        return  # most links: do not read the whole symbol table (minutes on large links)
     symtab = elf.get_section_by_name('.symtab')
     values = {}
     for symbol in (symtab.iter_symbols() if symtab else ()):
