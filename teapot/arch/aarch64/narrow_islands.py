@@ -1,14 +1,34 @@
 """Keep the original load width and dispatch through compact, marked branch islands."""
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import hashlib
+import json
+from pathlib import Path
 
 import gtirb
+from gtirb_functions import Function
 from gtirb_rewriting import Pass, Patch, patch_constraints
+from gtirb_rewriting._modify import make_modify_cache, split_block
 from gtirb_rewriting._modify.edit import edit_byte_interval
 
 from teapot.arch.aarch64.narrow_lookup import original_lookups
 from teapot.arch.aarch64.narrow_table_audit import add_narrow_table_audit
 from teapot.utils.misc import symbol_address
+
+
+def add_assumed_islands_option(parser):
+    parser.add_argument('--aarch64-narrow-table-islands-assume-unproved', metavar='CANDIDATES.json',
+                        type=lambda path: json.loads(Path(path).read_text()),
+                        help='Test the listed unproved extents on their exact original lift. Requires islands.')
+
+
+def candidates_for_lift(manifest, path):
+    if manifest is None:
+        return None
+    with Path(path).open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != manifest['lift_sha256']:
+            raise ValueError('AArch64 narrow-table candidate manifest belongs to another lift')
+    return manifest['lookups']
 
 
 @dataclass
@@ -23,21 +43,61 @@ class Table:
 
 
 class NarrowTableIslands(Pass):
-    def __init__(self, markers):
+    def __init__(self, markers, candidates=None):
         self.markers = tuple(markers)
+        self.candidates = candidates or {}
+        self.waivers = {}
         self.insertions = []
         self.groups = []
         self.raw_count = 0
 
     def snapshot(self, module, widening):
         snapshots = []
-        for lookup in original_lookups(module, widening):
+        lookups = original_lookups(module, widening)
+        # A reviewed interior target may split a block in the module iterator.
+        for lookup in (list(lookups) if self.candidates else lookups):
             try:
                 table = self._original_table(module, lookup, widening)
             except ValueError as error:
                 table = str(error)
+                candidate = self.candidates.get(hex(lookup.load))
+                if candidate is not None:
+                    lookup, table = self._assume_extent(module, lookup, widening, candidate)
             snapshots.append((lookup, table))
         return snapshots
+
+    def _assume_extent(self, module, lookup, widening, candidate):
+        start, count = int(candidate['table'], 16), candidate['count']
+        if (candidate['width'] != lookup.width or type(count) is not int or count <= 0 or
+                lookup.table not in (None, start) or lookup.count not in (None, count)):
+            raise ValueError(f'AArch64 candidate conflicts with lookup {lookup.load:#x}')
+        waived = [name for name, value in (('table_address', lookup.table), ('index_bound', lookup.count))
+                  if value is None]
+        lookup = replace(lookup, table=start, count=count)
+        try:
+            table = self._original_table(module, lookup, widening)
+        except ValueError as error:
+            if 'split' not in candidate:
+                raise
+            dest = int(candidate['split'], 16)
+            owners = [b for b in module.code_blocks_on(dest) if b.address < dest < b.address + b.size]
+            if (not str(error).endswith(f'does not resolve to an original block start ({dest:#x})') or
+                    len(owners) != 1 or dest % 4):
+                raise
+            owner, = owners
+            with make_modify_cache(module, Function.build_functions(module)) as cache:
+                split_block(cache, owner, dest - owner.address)
+            waived.append('original_block_start')
+            table = self._original_table(module, lookup, widening)
+        if not waived:
+            raise ValueError(f'No applicable narrow-table waiver at {lookup.load:#x}')
+        record = dict(load=hex(lookup.load), table=hex(start), end=hex(start + count * lookup.width),
+                      count=count, width=lookup.width, waived=waived)
+        if 'original_block_start' in waived:
+            record['split'] = hex(dest)
+        self.waivers[lookup.load] = record
+        print('[teapot] WARNING assumed AArch64 narrow table ' + json.dumps(record, sort_keys=True), flush=True)
+        return lookup, table
 
     @staticmethod
     def _original_table(module, lookup, widening):

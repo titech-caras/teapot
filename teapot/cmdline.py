@@ -5,6 +5,7 @@ import logging
 import sys
 
 import gtirb
+from teapot.arch.aarch64.narrow_islands import add_assumed_islands_option, candidates_for_lift
 
 from teapot.configs.runtime import ASAN_TAG_STORAGES, ASAN_TAG_STORAGE_SHADOW
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline
@@ -139,6 +140,7 @@ def main():
             "expression widths that the GTIRB pretty-printer does not consume."
         ),
     )
+    add_assumed_islands_option(parser)
     parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
@@ -188,7 +190,8 @@ def main():
     refusals = (RuntimeContractError, RuntimeNameError, RiscvProfileError)
     try:
         pipeline = TeapotPipeline(ir, args.dift_layout, options, runtime_contract=runtime_contract,
-                                  riscv_profile=args.riscv_profile)
+                                  riscv_profile=args.riscv_profile, narrow_table_candidates=candidates_for_lift(
+                                      args.aarch64_narrow_table_islands_assume_unproved, args.input))
         pipeline.run()
     except refusals as error:
         sys.exit(f"teapot: {error}")

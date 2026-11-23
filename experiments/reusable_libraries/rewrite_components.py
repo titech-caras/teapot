@@ -37,6 +37,7 @@ from teapot.configs.blacklist import is_blacklisted_function_name
 from teapot.configs.runtime import ROB_LEN, SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.arch import get_arch, module_isa_name
+from teapot.arch.aarch64.narrow_islands import add_assumed_islands_option, candidates_for_lift
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
 from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
@@ -371,11 +372,15 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         if len(definitions) != 1 or definitions[0].referent.section.name != ".text":
             raise RuntimeError("selected export is not a uniquely recovered .text entry: " + name)
     context = LinkedComponent(component_id, selected_symbols, own_exports)
+    manifest = getattr(args, 'aarch64_narrow_table_islands_assume_unproved', None)
+    candidates = candidates_for_lift(manifest, lifted) if manifest and manifest['input_sha256'] == item['sha256'] else None
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
+                              narrow_table_candidates=candidates,
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
     started = time.monotonic()
     pipeline.run()
+    waivers = list(pipeline.narrow_table_islands.waivers.values()) if candidates else []
     rewrite_seconds = time.monotonic() - started
     if pipeline.reg_manager.analysis_source != "ddisasm":
         raise RuntimeError("component liveness unexpectedly fell back to Python")
@@ -473,6 +478,8 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",
               "liveness_contract": "standalone-ddisasm-abi-v1; missing instruction masks all-live",
               "files": {name: sha(directory / name) for name in recorded}}
+    if waivers:
+        result['aarch64_narrow_table_waivers'] = sorted(waivers, key=lambda w: int(w['load'], 16))
     dump(directory / "component.json", result)
     return result
 
@@ -581,11 +588,14 @@ def main():
                         help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
+    add_assumed_islands_option(parser)
     parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
                         help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
     args = parser.parse_args()
+    if args.aarch64_narrow_table_islands_assume_unproved is not None and not args.aarch64_narrow_table_islands:
+        parser.error('--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands')
     if not 1 <= args.jobs <= 8:
         parser.error("--jobs must be 1..8")
     try:
@@ -679,6 +689,11 @@ def main():
                "dift_layout": args.mode_layout, 'isa': isa,
                'component_targets_sha256': sha(args.teapot / 'experiments/reusable_libraries/targets.py'),
                'pointer_contract_producer_sha256': sha(args.teapot / 'tools/sharedlib/aarch64_return_abi.py')}
+    if args.aarch64_narrow_table_islands_assume_unproved is not None:
+        assumed = args.aarch64_narrow_table_islands_assume_unproved
+        require(any(item['sha256'] == assumed['input_sha256'] for item in [executable, *selected]),
+                'AArch64 narrow-table candidates belong to another component')
+        context['aarch64_narrow_table_islands_assume_unproved'] = assumed
     if args.riscv_profile == 'lp64-pure':
         context.update(converter.pure_cache_identity())
     dump(args.out / "inputs.json", {"executable": executable, "selected": selected, "external": external})
