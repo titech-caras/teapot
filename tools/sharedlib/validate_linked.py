@@ -136,6 +136,33 @@ def validate_linked_merged_copies(elf, executable, selected):
             validate_linked_merged_copy(elf, copy, merged[copy['provider']], executable['path'])
 
 
+def validate_linked_version_namesakes(elf, executable, selected):
+    """A merged library's hidden version of a name that an external DSO also defines (convert.validate_closure:
+    version_namesakes) keeps its body under its private linker name. Nothing merged defines the name, so every
+    reference binds to the external version it names: the link imports exactly those versions."""
+    symtab = elf.get_section_by_name('.symtab')
+    final = [s for s in symtab.iter_symbols() if isinstance(s['st_shndx'], int)] if symtab else []
+    dynamic, _, _ = dynamic_symbol_records(elf)
+    for item in selected:
+        for row in item.get('version_namesakes', ()):
+            name, bound = row['name'], {tuple(b) for b in row['bound']}
+
+            def fail(detail):
+                reject('AMBIGUOUS_GLOBAL_BINDING', item['path'], 'linked {}@{}: {}'.format(name, row['version'], detail))
+            if any(s.name.split('@')[0] == name and s['st_info']['bind'] != 'STB_LOCAL' for s in final) or any(
+                    s['name'] == name and s['section'] != 'SHN_UNDEF' for s in dynamic):
+                fail('the merged link defines the name')
+            if not any(s.name == row['linker_name'] for s in final):
+                fail('the hidden body is not defined under ' + row['linker_name'])
+            imports = {(s.get('version_library'), s.get('version')) for s in dynamic
+                       if s['name'] == name and s['section'] == 'SHN_UNDEF'}
+            wanted = {(s.get('version_library'), s.get('version')) for i in [executable] + selected
+                      for s in i['symbols'] if s['name'] == name and s['section'] == 'SHN_UNDEF'}
+            if imports - bound or wanted - imports:
+                fail('imports {} for references {}, external definitions {}'.format(
+                    sorted(imports), sorted(wanted), sorted(bound)))
+
+
 def helper_tp_offset(elf, address):
     """The TP offset a library TLS helper (convert.build_library_tls_adapter) adds, or None."""
     text = [s for s in elf.iter_sections() if s['sh_flags'] & 4 and s['sh_addr'] <= address < s['sh_addr'] + s['sh_size']]
@@ -222,6 +249,7 @@ def main():
         elf = ELFFile(stream)
         validate_linked_copies(elf, executable, inputs.get('selected', ()))
         validate_linked_merged_copies(elf, executable, inputs.get('selected', ()))
+        validate_linked_version_namesakes(elf, executable, inputs.get('selected', ()))
         validate_linked_executable_exports(elf, executable)
         if any(item.get('tls_index_slots') for item in inputs.get('selected', ())):
             validate_linked_library_tls(elf, inputs, fuzzer_archive_tls(args.fuzzer_archive))

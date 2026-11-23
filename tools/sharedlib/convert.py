@@ -1990,10 +1990,11 @@ def validate_closure(executable, selected, external):
     # The executable is first in the loader scope. Preserve its original
     # exports when only external DSOs also define them. Selected duplicates
     # keep the ordinary strong-definition contract below.
-    definitions = {}
+    definitions, hidden = {}, {}
     executable.pop('external_interposition_exports', None)
     for item in selected:
         item['executable_interpositions'] = []
+        item.pop('version_namesakes', None)
     for item in [executable] + selected + external:
         for symbol in item['symbols']:
             if item is executable and any(symbol == copy['symbol'] for copy in copies):
@@ -2004,7 +2005,34 @@ def validate_closure(executable, selected, external):
                 continue
             if symbol['visibility'] == 'STV_HIDDEN':
                 continue
+            if item['role'] == 'selected' and symbol.get('version') and not symbol.get('version_default'):
+                hidden.setdefault(symbol['name'], []).append((item, symbol))
+                continue
             definitions.setdefault(symbol['name'], []).append((item, symbol))
+    # ld.so binds a versioned reference to the definition of that version
+    # (glibc dl-lookup.c check_match), so a selected library's hidden
+    # (non-default, "@") version does not take references to an external
+    # DSO's version of the same name. resolve_selected_symbol_versions gives
+    # it a private linker name and leaves the name to the external definition.
+    # Admitted only when every reference names another version (lookup
+    # matches version names, not files) that exactly one external DSO
+    # defines. ld.so may bind an unversioned reference to a hidden definition
+    # (version index 2) and a versioned reference to an unversioned
+    # definition, so those stay refused as ambiguous.
+    for name, entries in hidden.items():
+        (item, symbol), others = entries[0], definitions.get(name, [])
+        bound = sorted({(other['soname'], s['version']) for other, s in others if s.get('version')})
+        references = [s for i in [executable] + selected + external for s in i['symbols']
+                      if s['name'] == name and s['section'] == 'SHN_UNDEF']
+        if (len(entries) == 1 and others and len(bound) == len(others)
+                and all(other['role'] == 'external' for other, _ in others)
+                and symbol['version'] not in {version for _, version in bound}
+                and all((s.get('version_library'), s.get('version')) in bound for s in references)):
+            item['version_namesakes'] = item.get('version_namesakes', []) + [{
+                'name': name, 'version': symbol['version'], 'bound': bound,
+                'linker_name': selected_version_name(item['soname'], name, symbol['version'])}]
+        else:
+            definitions.setdefault(name, []).extend(entries)
     for name, entries in definitions.items():
         items = [item for item, _ in entries]
         paths = {item['path'] for item in items}
@@ -2920,8 +2948,9 @@ def main():
             if elf['e_type'] != 'ET_EXEC' or elf['e_machine'] != executable['machine']:
                 raise RuntimeError('output is not the expected architecture/non-PIE ET_EXEC')
             validate_linked_copies(elf, executable, selected)
-            from tools.sharedlib.validate_linked import validate_linked_merged_copies
+            from tools.sharedlib.validate_linked import validate_linked_merged_copies, validate_linked_version_namesakes
             validate_linked_merged_copies(elf, executable, selected)
+            validate_linked_version_namesakes(elf, executable, selected)
             validate_linked_executable_exports(elf, executable)
             if executable['machine'] == 'EM_RISCV':
                 validate_linked_riscv_startup(elf, output)
