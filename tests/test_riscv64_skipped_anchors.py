@@ -113,6 +113,9 @@ class RISCV64SkippedAnchorTests(unittest.TestCase):
             from tools.sharedlib.validate_linked import validate_linked_riscv_anchors
             ir = gtirb.IR.load_protobuf(str(root / "lift.gtirb"))
             module = ir.modules[0]
+            # Unrebound, the component-time check finds the HI the printer would print as 0.
+            self.assertEqual([section for section, _ in remaining_skipped_highs(module, PRINTER_SKIPPED_SECTIONS)],
+                             [".text"])
             records = rebind_skipped_anchors(module, "__teapot_rv_anchor_test_")
             self.assertEqual([(r["section"], r["delta"], r["uses"]) for r in records], [(".rodata", 36, [-36])])
             self.assertEqual(remaining_skipped_highs(module, PRINTER_SKIPPED_SECTIONS), [])
