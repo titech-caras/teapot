@@ -63,6 +63,7 @@ sum:
     addi t1,t1,4
     {escape}
     bne t1,t2,1b
+    {after}
     ret
     .cfi_endproc
 .size sum,.-sum
@@ -144,7 +145,7 @@ class RISCV64SkippedAnchorTests(unittest.TestCase):
         from tools.sharedlib.validate_linked import validate_linked_riscv_anchors
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            binary, ir, module = self.lift(root, END_SOURCE.format(escape=""))
+            binary, ir, module = self.lift(root, END_SOURCE.format(escape="", after=""))
             self.assertEqual(subprocess.run(["qemu-riscv64", str(binary)], timeout=10).returncode, 36)
             records = rebind_skipped_anchors(module, "__teapot_rv_anchor_test_")
             self.assertEqual([(r["lifted_section"], r["section"], r["delta"], r["uses"]) for r in records],
@@ -156,10 +157,10 @@ class RISCV64SkippedAnchorTests(unittest.TestCase):
             with rebuilt.open("rb") as stream:
                 validate_linked_riscv_anchors(ELFFile(stream), [dict(
                     component_id="test", riscv_anchor_rebinds=[dict(records[0], labels=[records[0]["label"]])])])
-        # Stored, or added to a copy of itself, as well as compared: refused.
-        for escape in ("sd t2,-8(sp)", "mv t3,t2\n    add t4,t2,t3"):
-            with self.subTest(escape=escape), tempfile.TemporaryDirectory() as directory:
-                _, _, module = self.lift(Path(directory), END_SOURCE.format(escape=escape))
+        # Stored (in the loop or after it), or added to a copy of itself, as well as compared: refused.
+        for escape, after in (("sd t2,-8(sp)", ""), ("mv t3,t2\n    add t4,t2,t3", ""), ("", "sd t2,-8(sp)")):
+            with self.subTest(escape=escape, after=after), tempfile.TemporaryDirectory() as directory:
+                _, _, module = self.lift(Path(directory), END_SOURCE.format(escape=escape, after=after))
                 with self.assertRaisesRegex(ValueError, "RV64_SKIPPED_ANCHOR: .*escapes"):
                     rebind_skipped_anchors(module, "__teapot_rv_anchor_test_")
 
