@@ -775,7 +775,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         # phase so no edits/symbols from an excluded table can leak through.
         # Shared or unknown consumers are still checked before any resize.
         snapshots = self.islands.snapshot(module,self) if self.islands is not None else ()
-        excluded = set()
+        excluded = set(self.islands.waivers) if self.islands is not None else set()
         self._narrow_tables = {}
         while True:
             try:
