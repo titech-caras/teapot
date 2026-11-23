@@ -467,6 +467,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "exports": sorted(own_exports), "linked_exports": sorted(exports(item, converter, False)),
               "private_export_namesakes": private_namesakes, "library_tls": library_tls,
               "frontend_diagnostics": frontend_diagnostics,
+              "version_namesakes": item.get("version_namesakes", []),
               "guard_count": guard_count, "coverage": coverage,
               "shadow_mapping_enforcement": args.contract.shadow_mapping_enforcement,
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",
