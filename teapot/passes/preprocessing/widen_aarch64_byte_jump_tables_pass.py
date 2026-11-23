@@ -6,7 +6,7 @@ import gtirb
 from gtirb_capstone.instructions import GtirbInstructionDecoder
 from gtirb_functions import Function
 from gtirb_rewriting import Pass
-from gtirb_rewriting._modify import make_modify_cache, split_block
+from gtirb_rewriting._modify import join_blocks, make_modify_cache, split_block
 from gtirb_rewriting._modify.edit import edit_byte_interval
 
 from teapot.arch.aarch64.control_flow import AARCH64_CALL_MNEMONICS
@@ -779,7 +779,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         self._narrow_tables = {}
         while True:
             try:
-                self._widen(module, functions, excluded)
+                self._widen(module, functions, excluded, snapshots)
                 break
             except _LeaveNarrow as proof:
                 assert proof.consumers - excluded
@@ -791,7 +791,38 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         else:
             self.islands.prepare(module, snapshots, self)
 
-    def _widen(self, module, functions, excluded):
+    @staticmethod
+    def _halfword_fragments(table, position, owner, encodings, alignments, types):
+        interval = table['interval']
+        middle = position + 1
+        starts = list(interval.byte_blocks_at(interval.address + middle))
+        if owner.offset + owner.size != middle and not starts:
+            return None
+
+        # A guarded recovery can find raw switch entries that DDisasm split
+        # into adjacent string blocks. Discard only an anonymous formatting
+        # boundary wholly inside the recovered bytes. A label, layout fact,
+        # other interpretation, or field outside the table must survive.
+        if len(starts) == 1:
+            right, = starts
+            if (isinstance(right, gtirb.DataBlock) and right.size
+                    and owner.offset + owner.size == right.offset
+                    and table['start'] <= owner.offset and right.offset + right.size <= table['end']
+                    and gtirb.Section.Flag.Writable not in interval.section.flags
+                    and not table['private_assumptions']
+                    and all(encodings.get(b) in ('ascii', 'string') and b not in types
+                            and alignments.get(b, 1) == 1 and not any(b.references)
+                            for b in (owner, right))
+                    and set(interval.byte_blocks_on(range(owner.address, right.address + right.size))) == {owner, right}
+                    and all(p not in interval.symbolic_expressions
+                            for p in range(owner.offset, right.offset + right.size))):
+                return owner, right
+
+        raise ValueError(f'A64_JUMP_TABLE_FIELD_BOUNDARY: field {interval.address + position:#x} '
+                         f'contains block boundary {interval.address + middle:#x} '
+                         f'in table {table["original_address"]:#x}')
+
+    def _widen(self, module, functions, excluded, snapshots=()):
         if module.isa != gtirb.Module.ISA.ARM64:
             return
         tables = self._tables(module)
@@ -964,19 +995,26 @@ class WidenAArch64ByteJumpTablesPass(Pass):
 
         entries = []
         data_owners = set()
+        fragment_joins = []
         repaired_edges = set()
         padding = []
         alignments = module.aux_data.get('alignment')
         alignments = alignments.data if alignments is not None else {}
+        encodings = module.aux_data['encodings'].data if 'encodings' in module.aux_data else {}
+        types = module.aux_data['types'].data if 'types' in module.aux_data else {}
         for table in selected:
             repaired_edges.update(table.get('recovered_edges', ()))
             interval = table['interval']
             for position, expression in table['entries']:
-                owners = [block for block in interval.blocks
-                          if block.offset <= position < block.offset + block.size]
+                owners = list(interval.byte_blocks_on(interval.address + position))
                 if len(owners) != 1 or not isinstance(owners[0], gtirb.DataBlock):
                     raise _LeaveNarrow(table['consumers'], 'byte jump-table entry lacks unique data ownership')
                 data_owners.add(owners[0])
+                if table['width'] == 2:
+                    fragments = self._halfword_fragments(table, position, owners[0], encodings, alignments, types)
+                    if fragments is not None:
+                        fragment_joins.append(fragments)
+                        data_owners.update(fragments)
                 difference = symbol_address(expression.symbol1) - symbol_address(expression.symbol2)
                 if difference % 4 or not -(1 << 31) <= difference // 4 < (1 << 31):
                     raise ValueError('byte jump-table target is not a signed 32-bit instruction offset')
@@ -1009,13 +1047,25 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             if pad:
                 padding.append((interval, table['end'], pad))
 
+        # An excluded lookup stays narrow. If its original island proof also
+        # failed, prepare() would reject after all these edits. Report that
+        # same refusal while the input is still intact.
+        for lookup, original in sorted(snapshots, key=lambda row: row[0].load):
+            if lookup.load in excluded and isinstance(original, str):
+                raise ValueError(f'AArch64 narrow table refused at lookup {lookup.load:#x}: {original}')
+
         # Validate everything before changing any bytes. Code edits preserve
         # instruction count, register dependencies, CFG, and liveness offsets.
         for dispatch, target in repaired_edges:
             module.ir.cfg.add(gtirb.Edge(dispatch, target,
                 gtirb.Edge.Label(gtirb.Edge.Type.Branch, direct=False)))
-        if pending_returns:
+        if pending_returns or fragment_joins:
             with make_modify_cache(module, Function.build_functions(module)) as cache:
+                # Work backwards so adjacent joins can share a fragment.
+                for left, right in sorted(fragment_joins, key=lambda pair: pair[1].address, reverse=True):
+                    boundary = right.address
+                    join_blocks(cache, left, right)
+                    print(f'[teapot] joined raw switch-table string fragments at {boundary:#x}', flush=True)
                 for (owner, address), (anchor, dispatches) in pending_returns.items():
                     _, target, _ = split_block(cache, owner, address - owner.address)
                     pending_symbols[anchor].referent = target
