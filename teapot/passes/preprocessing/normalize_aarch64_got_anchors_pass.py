@@ -1,4 +1,4 @@
-"""Canonicalize one-use ADR(P) anchors of imported pointer GOT loads."""
+"""Canonicalize one-use ADR(P) anchors of loader-relocated GOT loads."""
 import gtirb
 from capstone import CS_GRP_CALL, CS_GRP_INT, CS_GRP_JUMP, CS_GRP_RET, CS_OP_MEM, CS_OP_REG
 from gtirb_rewriting import Pass, Patch
@@ -9,7 +9,7 @@ from teapot.utils.misc import symbol_address
 from teapot.utils.symbol_references import reference_name
 
 GOT_RELOCATIONS = "teapotAArch64GotRelocations"
-GOT_SCHEMA = "mapping<Offset,tuple<uint64_t,string,int64_t,bool>>"
+GOT_SCHEMA = "mapping<Offset,tuple<uint64_t,string,int64_t,bool,uint64_t>>"
 
 
 def record_got_relocations(module, item):
@@ -17,7 +17,7 @@ def record_got_relocations(module, item):
     if item["machine"] != "EM_AARCH64":
         return
     facts = {}
-    for address, kind, name, addend, imported in item.get("aarch64_got_relocations", ()):
+    for address, kind, name, addend, imported, defined_address in item.get("aarch64_got_relocations", ()):
         intervals = [bi for bi in module.byte_intervals
                      if bi.address is not None and bi.section.name in (".got", ".got.plt")
                      and bi.address <= address and address + 8 <= bi.address + bi.size]
@@ -26,7 +26,7 @@ def record_got_relocations(module, item):
         offset = gtirb.Offset(intervals[0], address - intervals[0].address)
         if offset in facts:
             raise ValueError(f"A64_GOT_DUPLICATE_RELOCATION: loader slot {address:#x}")
-        facts[offset] = (kind, name, addend, imported)
+        facts[offset] = (kind, name, addend, imported, defined_address)
     module.aux_data[GOT_RELOCATIONS] = gtirb.AuxData(facts, GOT_SCHEMA)
 
 
@@ -128,23 +128,32 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                 evidence = facts.data.get(offset) if facts else None
                 if evidence is None:
                     self._fail("A64_GOT_RELOCATION_MISSING", load, "loader GOT relocation evidence required")
-                kind, name, addend, imported = evidence
+                kind, name, addend, imported, defined_address = evidence
                 if kind not in (257, 1025):
                     self._fail("A64_GOT_RELOCATION_TYPE", load, "requires ABS64 or GLOB_DAT")
                 if addend:
                     self._fail("A64_GOT_RELOCATION_ADDEND", load, "canonical GOT load cannot preserve nonzero addend")
-                if not imported:
-                    self._fail("A64_GOT_RELOCATION_NOT_IMPORT", load, "loader symbol must be undefined")
+                if not imported and not (kind == 1025 and defined_address):
+                    self._fail("A64_GOT_RELOCATION_NOT_IMPORT", load,
+                               "requires an import or a defined object GLOB_DAT")
                 target = forwarding.data.get(slot) if forwarding else None
                 if target is None:
-                    self._fail("A64_GOT_FORWARDING_MISSING", load, "GOT slot must forward to its imported symbol")
+                    self._fail("A64_GOT_FORWARDING_MISSING", load, "GOT slot must forward to its loader symbol")
                 entry = info.data.get(target) if info else None
                 stored = interval.symbolic_expressions.get(offset.displacement)
-                if (target.name != name or not isinstance(target.referent, gtirb.ProxyBlock)
-                        or entry is None or entry[4] != 0
+                if (target.name != name or entry is None
                         or not isinstance(stored, gtirb.SymAddrConst) or stored.symbol is not target
                         or stored.offset != 0 or stored.attributes):
-                    self._fail("A64_GOT_FORWARDING_MISMATCH", load, "slot, loader relocation and imported symbol disagree")
+                    self._fail("A64_GOT_FORWARDING_MISMATCH", load, "slot and loader symbol disagree")
+                if imported:
+                    if not isinstance(target.referent, gtirb.ProxyBlock) or entry[4] != 0:
+                        self._fail("A64_GOT_FORWARDING_MISMATCH", load, "expected an undefined loader symbol")
+                elif (not isinstance(target.referent, gtirb.DataBlock) or target.at_end
+                      or symbol_address(target) != defined_address or entry[1] != "OBJECT"
+                      or entry[2] not in ("GLOBAL", "WEAK") or entry[3] != "DEFAULT"
+                      or entry[4] == 0):
+                    self._fail("A64_GOT_FORWARDING_MISMATCH", load,
+                               "expected the defined loader object at its original address")
                 target_name = reference_name(target, {gtirb.SymbolicExpression.Attribute.GOT})
                 base_name = anchor.reg_name(anchor.operands[0].reg)
                 value_name = load.reg_name(load.operands[0].reg)
