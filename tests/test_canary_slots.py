@@ -1,8 +1,10 @@
-"""Stack-protector canary slots are poisoned from their store to each epilogue check (Lin 2026-11-22)."""
+"""Stack-protector canary slots are poisoned from their store to each epilogue check (Lin 2026-11-22), and
+again from each check's reload until the frame is left (Lin 2026-11-26, option b)."""
 from contextlib import redirect_stdout
 import io
 import unittest
 
+import capstone
 import gtirb
 from gtirb_functions import Function
 from gtirb_rewriting import Assembler, PassManager, X86Syntax
@@ -76,12 +78,14 @@ class CanarySlotTests(unittest.TestCase):
     def test_x64_gcc_and_clang_checks(self):
         arch = X64Architecture()
         self.assertEqual(self.sites(arch, X64_GCC, X64_GCC_EDGES),
-                         [(0, 4, "rsp", 0x18, True), (0, 5, "rsp", 0x18, False)])
+                         [(0, 4, "rsp", 0x18, True), (0, 5, "rsp", 0x18, False), (0, 6, "rsp", 0x18, True),
+                          (1, 0, "rsp", 0x18, False)])
         clang = ["push rbp\nmov rbp, rsp\nsub rsp, 0x20\nmov rax, qword ptr fs:[0x28]\nmov qword ptr [rbp-8], rax\n"
                  "mov rax, qword ptr fs:[0x28]\ncmp rax, qword ptr [rbp-8]\njne 1f\n1:",
                  "add rsp, 0x20\npop rbp\nret", "call rax"]
         self.assertEqual(self.sites(arch, clang, X64_GCC_EDGES),
-                         [(0, 5, "rbp", -8, True), (0, 6, "rbp", -8, False)])
+                         [(0, 5, "rbp", -8, True), (0, 6, "rbp", -8, False), (0, 7, "rbp", -8, True),
+                          (1, 1, "rbp", -8, False)])  # the final clear precedes pop rbp, not add rsp
 
     def test_aarch64_got_guard(self):
         arch = AArch64Architecture()
@@ -90,7 +94,8 @@ class CanarySlotTests(unittest.TestCase):
                   "add sp, sp, #0x30\nret", "blr x0"]
         expressions = [(0, 2, self.guard_got), (0, 7, self.guard_got)]
         self.assertEqual(self.sites(arch, chunks, X64_GCC_EDGES, expressions),
-                         [(0, 5, "sp", 0x28, True), (0, 8, "sp", 0x28, False)])
+                         [(0, 5, "sp", 0x28, True), (0, 8, "sp", 0x28, False), (0, 9, "sp", 0x28, True),
+                          (1, 0, "sp", 0x28, False)])
         # Without the GOT relocation the same load is not the guard.
         self.assertEqual(self.sites(arch, chunks, X64_GCC_EDGES), [])
 
@@ -105,7 +110,8 @@ class CanarySlotTests(unittest.TestCase):
                  (4, None, RETURN), (5, None, CALL)]
         expressions = [(0, 2, self.guard_got), (1, 1, self.guard_got), (2, 1, self.guard_got)]
         self.assertEqual(self.sites(arch, chunks, edges, expressions),
-                         [(0, 5, "sp", 0x28, True), (1, 2, "sp", 0x28, False), (2, 2, "sp", 0x28, False)])
+                         [(0, 5, "sp", 0x28, True), (1, 2, "sp", 0x28, False), (1, 3, "sp", 0x28, True),
+                          (2, 2, "sp", 0x28, False), (2, 3, "sp", 0x28, True), (4, 0, "sp", 0x28, False)])
 
     def test_riscv_guard_address_survives_calls_only_in_callee_saved_registers(self):
         # GCC keeps the guard's address in s2 across calls (SPEC 462.libquantum).
@@ -116,7 +122,8 @@ class CanarySlotTests(unittest.TestCase):
             blocks[0].byte_interval.symbolic_expressions[blocks[0].offset] = gtirb.SymAddrConst(0, guard, {ATTRS.GOT})
             return gtirb.SymAddrConst(0, gtirb.Symbol(name=".L_anchor", payload=blocks[0], module=module),
                                       {ATTRS.PCREL, ATTRS.LO})
-        for holder, expected in (("s2", [(1, 3, "sp", 8, True), (2, 0, "sp", 8, False)]), ("a3", None)):
+        for holder, expected in (("s2", [(1, 3, "sp", 8, True), (2, 0, "sp", 8, False), (2, 1, "sp", 8, True),
+                                         (3, 1, "sp", 8, False)]), ("a3", None)):
             with self.subTest(holder=holder):
                 chunks = [f"auipc {holder}, 0\nld {holder}, 0({holder})",
                           f"addi sp, sp, -64\nld a5, 0({holder})\nsd a5, 8(sp)\nli a5, 0\njalr ra, a0, 0",
@@ -145,7 +152,75 @@ class CanarySlotTests(unittest.TestCase):
                   "jalr ra, a0, 0"]
         edges = [(0, 1, FALL), (1, 2, FALL), (1, 3, BRANCH), (2, None, RETURN), (3, None, CALL)]
         self.assertEqual(self.sites(arch, chunks, edges, [(0, 1, anchor_lo)]),
-                         [(1, 3, "sp", 24, True), (1, 4, "sp", 24, False)])
+                         [(1, 3, "sp", 24, True), (1, 4, "sp", 24, False), (1, 5, "sp", 24, True),
+                          (2, 0, "sp", 24, False)])
+
+    @staticmethod
+    def rv_guard_lo_of(anchor):
+        """RISC-V %pcrel_lo of the AUIPC that starts block `anchor`, which carries the guard's %got_pcrel_hi."""
+        def factory(module, blocks):
+            guard = gtirb.Symbol(name="__stack_chk_guard", payload=gtirb.ProxyBlock(module=module), module=module)
+            block = blocks[anchor]
+            block.byte_interval.symbolic_expressions[block.offset] = gtirb.SymAddrConst(0, guard, {ATTRS.GOT})
+            return gtirb.SymAddrConst(0, gtirb.Symbol(name=f".L_anchor{anchor}", payload=block, module=module),
+                                      {ATTRS.PCREL, ATTRS.LO})
+        return factory
+
+    def rv_guard_lo(self, module, blocks):
+        return self.rv_guard_lo_of(0)(module, blocks)
+
+    def test_final_clear_precedes_the_first_base_write_call_or_exit(self):
+        # AArch64: the frame-record pop writes sp back, so the clear precedes it, not the ret.
+        arch = AArch64Architecture()
+        chunks = ["stp x29, x30, [sp, #-48]!\nmov x29, sp\nadrp x2, 0\nldr x2, [x2]\nldr x3, [x2]\n"
+                  "str x3, [sp, #0x28]\nmov x3, #0\nadrp x1, 0\nldr x1, [x1]\nldr x3, [sp, #0x28]\nldr x2, [x1]\n"
+                  "subs x3, x3, x2\nb.ne 1f\n1:", "ldp x29, x30, [sp], #0x30\nret", "blr x0"]
+        self.assertEqual(self.sites(arch, chunks, X64_GCC_EDGES, [(0, 3, self.guard_got), (0, 8, self.guard_got)]),
+                         [(0, 6, "sp", 0x28, True), (0, 9, "sp", 0x28, False), (0, 10, "sp", 0x28, True),
+                          (1, 0, "sp", 0x28, False)])
+        # RISC-V fp-based slot: ld ra and the read after the check leave s0 alone; ld s0 restores it.
+        arch = RISCV64Architecture()
+        chunks = ["auipc a4, 0\nld a4, 0(a4)",
+                  "addi sp, sp, -48\nsd ra, 40(sp)\nsd s0, 32(sp)\naddi s0, sp, 48\nld a5, 0(a4)\nsd a5, -24(s0)\n"
+                  "li a5, 0\nld a3, -24(s0)\nld a5, 0(a4)\nxor a5, a5, a3\nlbu a0, -40(s0)\nbnez a5, 1f\n1:",
+                  "ld ra, 40(sp)\nld s0, 32(sp)\naddi sp, sp, 48\nret", "jalr ra, a0, 0"]
+        edges = [(0, 1, FALL), (1, 2, FALL), (1, 3, BRANCH), (2, None, RETURN), (3, None, CALL)]
+        self.assertEqual(self.sites(arch, chunks, edges, [(0, 1, self.rv_guard_lo)]),
+                         [(1, 6, "s0", -24, True), (1, 7, "s0", -24, False), (1, 8, "s0", -24, True),
+                          (2, 1, "s0", -24, False)])
+        # x64: a returning call after the check, and an rbp-based tail jump out, are each cleared first.
+        arch = X64Architecture()
+        prologue = ("push rbp\nmov rbp, rsp\nsub rsp, 0x20\nmov rax, qword ptr fs:[0x28]\nmov qword ptr [rbp-8], rax\n"
+                    "mov rax, qword ptr fs:[0x28]\ncmp rax, qword ptr [rbp-8]\njne 1f\n1:")
+        expected = [(0, 5, "rbp", -8, True), (0, 6, "rbp", -8, False), (0, 7, "rbp", -8, True),
+                    (1, 0, "rbp", -8, False)]
+        called = [prologue, "call rbx", "add rsp, 0x20\npop rbp\nret", "call rax"]
+        self.assertEqual(self.sites(arch, called, [(0, 1, FALL), (0, 3, BRANCH), (1, None, CALL), (1, 2, FALL),
+                                                   (2, None, RETURN), (3, None, CALL)]), expected)
+        tail = [prologue, "jmp rbx", "call rax"]
+        self.assertEqual(self.sites(arch, tail, [(0, 1, FALL), (0, 2, BRANCH), (1, None, BRANCH),
+                                                 (2, None, CALL)]), expected)
+
+    def test_clear_point_reached_without_the_reload_omits_the_function(self):
+        # The path that skips the store and check joins before pop rbp, where the reload's
+        # path needs its clear: the clear would also run where rbp-8 is not proven the slot.
+        arch = X64Architecture()
+        chunks = ["push rbp\nmov rbp, rsp\nsub rsp, 0x20\ntest edi, edi\nje 1f\n1:",
+                  "mov rax, qword ptr fs:[0x28]\nmov qword ptr [rbp-8], rax\nmov rax, qword ptr fs:[0x28]\n"
+                  "cmp rax, qword ptr [rbp-8]\njne 1f\n1:", "add rsp, 0x20\npop rbp\nret", "call rax"]
+        edges = [(0, 1, FALL), (0, 2, BRANCH), (1, 2, FALL), (1, 3, BRANCH), (2, None, RETURN), (3, None, CALL)]
+        with self.assertRaisesRegex(UnsupportedCanarySlot, "clear point"):
+            self.sites(arch, chunks, edges)
+
+    def test_reload_writing_its_own_base_omits_the_function(self):
+        arch = RISCV64Architecture()
+        chunks = ["auipc a4, 0\nld a4, 0(a4)",
+                  "addi sp, sp, -48\nsd s0, 32(sp)\naddi s0, sp, 48\nld a5, 0(a4)\nsd a5, -24(s0)\nli a5, 0\n"
+                  "ld s0, -24(s0)\nld a5, 0(a4)\nxor a5, a5, s0\nbnez a5, 1f\n1:", "addi sp, sp, 48\nret",
+                  "jalr ra, a0, 0"]
+        edges = [(0, 1, FALL), (1, 2, FALL), (1, 3, BRANCH), (2, None, RETURN), (3, None, CALL)]
+        with self.assertRaisesRegex(UnsupportedCanarySlot, "own base register"):
+            self.sites(arch, chunks, edges, [(0, 1, self.rv_guard_lo)])
 
     def test_exit_without_a_recognised_check_omits_the_function(self):
         arch = X64Architecture()
@@ -165,9 +240,9 @@ class CanarySlotTests(unittest.TestCase):
             with self.subTest(chunk=chunk):
                 self.assertEqual(self.sites(arch, [chunk], [(0, None, RETURN)]), [])
 
-    def test_pass_poisons_after_the_store_and_clears_before_the_reload(self):
-        arch = X64Architecture()
-        ir, module, blocks, _, decoder, abi = self.make_function(arch, X64_GCC, X64_GCC_EDGES)
+    def run_pass(self, arch, chunks, edges, expressions=(), sites=4):
+        """The function's code after AsanStackPass, as "mnemonic op_str" lines."""
+        ir, module, blocks, _, decoder, abi = self.make_function(arch, chunks, edges, expressions)
         stack_pass = AsanStackPass(LiveRegisterManager(module, abi, decoder), blocks[0].section, decoder, arch,
                                    False, dift_layout=fixture_layout(arch.name))
         passes = PassManager()
@@ -176,22 +251,76 @@ class CanarySlotTests(unittest.TestCase):
         output = io.StringIO()
         with redirect_stdout(output):
             passes.run(ir)
-        self.assertIn("canary-slot poisoning .text: instrumented=1, sites=2", output.getvalue())
-        interval = blocks[0].byte_interval
-        text = [f"{inst.mnemonic} {inst.op_str}" for inst in x64_decoder().disasm(bytes(interval.contents), 0)]
+        self.assertIn(f"canary-slot poisoning .text: instrumented=1, sites={sites}", output.getvalue())
+        decode = x64_decoder() if arch.name == "x64" else capstone.Cs(
+            capstone.CS_ARCH_RISCV, capstone.CS_MODE_RISCV64 | capstone.CS_MODE_RISCVC)
+        return [f"{inst.mnemonic} {inst.op_str}"
+                for inst in decode.disasm(bytes(blocks[0].byte_interval.contents), 0)]
+
+    def test_pass_poisons_after_the_store_and_clears_before_the_reload(self):
+        arch = X64Architecture()
+        text = self.run_pass(arch, X64_GCC, X64_GCC_EDGES)
         store = text.index("mov qword ptr [rsp + 0x18], rax")
         reload = text.index("mov rdx, qword ptr [rsp + 0x18]")
-        shadow_writes = [i for i in range(store, reload) if text[i].startswith("mov byte ptr")]
-        self.assertEqual([text[i].split(", ")[-1] for i in shadow_writes], ["0xff", "0"])
+        check = text.index("sub rdx, qword ptr fs:[0x28]")
+        teardown = text.index("add rsp, 0x20")
+        shadow_writes = [i for i in range(store, teardown) if text[i].startswith("mov byte ptr")]
+        self.assertEqual([text[i].split(", ")[-1] for i in shadow_writes], ["0xff", "0", "0xff", "0"])
+        self.assertTrue(shadow_writes[1] < reload < shadow_writes[2] < check < shadow_writes[3])
+        originals = ("mov qword ptr [rsp + 0x18], rax", "xor eax, eax", "mov rdx, qword ptr [rsp + 0x18]")
         for write in shadow_writes:
             # The slot address accounts for what the patch pushed (and the skipped red zone).
-            start = max(i for i in range(store, write) if text[i] in (
-                "mov qword ptr [rsp + 0x18], rax", "xor eax, eax"))
+            start = max(i for i in range(store, write) if text[i] in originals or text[i].startswith("jne"))
             pushed = sum(8 for line in text[start:write] if line.startswith("push"))
             pushed += sum(0x80 for line in text[start:write] if line == "lea rsp, [rsp - 0x80]")
             lea = next(line for line in text[start:write] if line.startswith("lea") and "[rsp" in line
                        and not line.startswith("lea rsp"))
             self.assertTrue(lea.endswith(f"[rsp + {0x18 + pushed:#x}]"), (lea, pushed))
+
+    def test_pass_orders_a_repoison_and_a_clear_on_one_boundary(self):
+        # Clang's check branches straight out of the function (a .cold part): the re-poison after
+        # the CMP and the clear before the JNE share one boundary, so they run in that order and
+        # the flags the CMP set reach the JNE.
+        arch = X64Architecture()
+        chunks = ["push rbp\nmov rbp, rsp\nsub rsp, 0x20\nmov rax, qword ptr fs:[0x28]\nmov qword ptr [rbp-8], rax\n"
+                  "mov rax, qword ptr fs:[0x28]\ncmp rax, qword ptr [rbp-8]\njne 1f\n1:", "add rsp, 0x20\npop rbp\nret"]
+        edges = [(0, 1, FALL), (0, None, BRANCH), (1, None, RETURN)]
+        self.assertEqual(self.sites(arch, chunks, edges),
+                         [(0, 5, "rbp", -8, True), (0, 6, "rbp", -8, False), (0, 7, "rbp", -8, False),
+                          (0, 7, "rbp", -8, True)])
+        text = self.run_pass(arch, chunks, edges)
+        check = text.index("cmp rax, qword ptr [rbp - 8]")
+        branch = next(i for i in range(check, len(text)) if text[i].startswith("jne"))
+        between = text[check + 1:branch]
+        writes = [i for i, line in enumerate(between) if line.startswith("mov byte ptr")]
+        # The first write is x64's return-address clear before an exit (its address is rsp).
+        # Each patch names its slot before shr: rsp (the return address) or rbp - 8 (the canary).
+        slots = [between[next(j for j in range(i, -1, -1) if between[j].startswith("shr")) - 1] for i in writes]
+        self.assertEqual([slot.split(", ", 1)[-1] for slot in slots], ["rsp", "[rbp - 8]", "[rbp - 8]"], between)
+        self.assertEqual([between[i].split(", ")[-1] for i in writes], ["0", "0xff", "0"])
+        # Each patch saves and restores the CMP's flags around its shift (LAHF/SETO ... ADD AL/SAHF).
+        self.assertEqual([between.count(line) for line in ("lahf ", "seto al", "sahf ")], [3, 3, 3])
+        self.assertTrue(between.index("lahf ") < writes[0] and max(writes) < len(between) - between[::-1].index("sahf "))
+
+    def test_pass_repoisons_after_a_reload_that_ends_its_block(self):
+        # The lift splits the guard's AUIPC off right after the reload, so the re-poison is
+        # inserted at the end of the reload's block, before the check reads the reloaded value.
+        arch = RISCV64Architecture()
+        chunks = ["auipc a4, 0\nld a4, 0(a4)", "addi sp, sp, -32\nld a5, 0(a4)\nsd a5, 24(sp)\nli a5, 0\nld a3, 24(sp)",
+                  "auipc a5, 0\nld a5, 0(a5)", "ld a5, 0(a5)\nxor a5, a5, a3\nbnez a5, 1f\n1:", "addi sp, sp, 32\nret",
+                  "jalr ra, a0, 0"]
+        edges = [(0, 1, FALL), (1, 2, FALL), (2, 3, FALL), (3, 4, FALL), (3, 5, BRANCH), (4, None, RETURN),
+                 (5, None, CALL)]
+        expressions = [(0, 1, self.rv_guard_lo), (2, 1, self.rv_guard_lo_of(2))]
+        self.assertEqual(self.sites(arch, chunks, edges, expressions),
+                         [(1, 3, "sp", 24, True), (1, 4, "sp", 24, False), (1, 5, "sp", 24, True),
+                          (4, 0, "sp", 24, False)])
+        text = self.run_pass(arch, chunks, edges, expressions)
+        reload, check = text.index("ld a3, 0x18(sp)"), text.index("xor a5, a5, a3")
+        teardown = text.index("addi sp, sp, 0x20")
+        writes = [i for i, line in enumerate(text) if line.startswith("sb ")]
+        self.assertEqual([text[i - 1].split(", ")[-1] for i in writes], ["0xff", "0", "0xff", "0"])
+        self.assertTrue(writes[1] < reload < writes[2] < check < writes[3] < teardown)
 
 
 if __name__ == "__main__":
