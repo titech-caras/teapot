@@ -16,6 +16,7 @@ _CALLEE_SAVED = {"x64": ("rbx", "rbp", "r12", "r13", "r14", "r15"),
                  "riscv64": tuple(f"s{n}" for n in range(12))}
 
 GUARD_ADDRESS, GUARD = "guard address", "guard"
+POISONED = "poisoned"
 
 
 class UnsupportedCanarySlot(UnsupportedReturnSlot):
@@ -39,8 +40,15 @@ class CanarySlotAnalysis:
     callee-saved registers' facts. RISC-V lifts split AUIPC pairs into blocks
     of their own, GCC merges epilogue tails and keeps the guard's address in a
     callee-saved register across calls.
+    The slot is poisoned after the store, cleared right before each check
+    reload and poisoned again right after it, since code can be scheduled
+    after the reload (GCC RV64). Each path from a reload is then cleared before
+    the first instruction that writes the slot's base register, a call or the
+    exit, so the reload's own base and displacement still name the slot; a
+    call without a fallthrough (__stack_chk_fail) needs no clear.
     A function is instrumented only if no path from its entry leaves it, by
-    return or by a transfer out of its blocks, with the slot still poisoned.
+    return or by a transfer out of its blocks, with the slot still poisoned,
+    and every such clear runs only where the slot is poisoned again.
     """
 
     def __init__(self, arch, decoder):
@@ -73,11 +81,16 @@ class CanarySlotAnalysis:
             return ()
         if len(entries) != 1:
             raise UnsupportedCanarySlot("multiple function entries")
-        self._prove_exits_unpoisoned(next(iter(entries)), blocks, instructions, stores, checks)
+        clears = self._prove_exits_unpoisoned(next(iter(entries)), blocks, instructions, stores, checks)
+        # At one boundary the patches run in this order: a re-poison before the
+        # next reload's clear, and before a clear placed right after its reload.
         sites = [ReturnSlotSite(block, index + 1, base, displacement, True)
-                 for block, found in stores.items() for index, (base, displacement) in found.items()]
+                 for found in (stores, checks) for block, at in found.items()
+                 for index, (base, displacement) in at.items()]
         sites += [ReturnSlotSite(block, index, base, displacement, False)
-                  for block, found in checks.items() for index, (base, displacement) in found.items()]
+                  for block, at in checks.items() for index, (base, displacement) in at.items()]
+        sites += [ReturnSlotSite(block, index, base, displacement, False)
+                  for (block, index), (base, displacement) in clears.items()]
         return tuple(sites)
 
     def _join(self, block, entries, out, instructions):
@@ -223,20 +236,47 @@ class CanarySlotAnalysis:
             # A call without a fallthrough does not return (as in ReturnSlotAnalysis).
             if not following and not to_callee:
                 exits.add(block)
-        poisoned_in = {entry: False}
+        # States: None (clear), POISONED (from the store), or the (base, displacement)
+        # of a reload after which the slot is poisoned again and the base is unchanged.
+        clears, states_in = {}, {entry: frozenset({None})}
         queue = deque([entry])
         while queue:
             block = queue.popleft()
-            poisoned = poisoned_in[block]
+            states, decoded = states_in[block], instructions[block]
             block_stores, block_checks = stores.get(block, {}), checks.get(block, {})
-            for index in range(len(instructions[block])):
+            for index, inst in enumerate(decoded):
+                writes = self.arch.access_registers(self.abi, inst, 1)
+                last = index == len(decoded) - 1
+                call = self.abi.is_call_instruction(inst)
+                if not (call and last and not successors[block] and block not in exits):  # not a no-return call
+                    cleared = call or (last and block in exits and self.arch.is_control_transfer_instruction(inst))
+                    states = self._clear(block, index, states, clears, lambda slot: cleared or slot[0] in writes)
                 if index in block_checks:
-                    poisoned = False
+                    if block_checks[index][0] in writes:
+                        raise UnsupportedCanarySlot("a canary check reload writes its own base register")
+                    states = frozenset({block_checks[index]})
                 if index in block_stores:
-                    poisoned = True
-            if poisoned and block in exits:
-                raise UnsupportedCanarySlot("a function exit can follow the canary store without a recognised check")
+                    states = frozenset({POISONED})
+            if block in exits:
+                if not decoded or not self.arch.is_control_transfer_instruction(decoded[-1]):
+                    states = self._clear(block, len(decoded), states, clears, lambda slot: True)
+                if states != {None}:
+                    raise UnsupportedCanarySlot("a function exit can follow the canary store without a recognised check")
             for target in successors[block]:
-                if target not in poisoned_in or (poisoned and not poisoned_in[target]):
-                    poisoned_in[target] = poisoned_in.get(target, False) or poisoned
+                merged = states_in.get(target, frozenset()) | states
+                if merged != states_in.get(target):
+                    states_in[target] = merged
                     queue.append(target)
+        return clears
+
+    @staticmethod
+    def _clear(block, index, states, clears, needed):
+        """Clear before the instruction where a re-poisoned slot needs it. The clear names
+        the slot by its reload's base, so every state that reaches it must be that one."""
+        slots = {state for state in states if isinstance(state, tuple) and needed(state)}
+        if not slots:
+            return states
+        if len(states) != 1:
+            raise UnsupportedCanarySlot("a canary clear point is reachable with the slot not poisoned again")
+        clears[block, index] = next(iter(slots))
+        return frozenset({None})

@@ -48,8 +48,9 @@ class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
 
     def _poison_canary_slot(self, function: Function):
         """Poison the stack-protector canary slot from its store to each epilogue
-        check, as the saved return slot. Normal code has no shadow checks; in the
-        copy the unpoison precedes the check's reload and its policy check."""
+        check, as the saved return slot, and again from the check's reload until
+        the frame is left. Normal code has no shadow checks; in the copy the
+        unpoison precedes the check's reload and its policy check."""
         if self.tag_storage != ASAN_TAG_STORAGE_SHADOW:
             return
         try:
