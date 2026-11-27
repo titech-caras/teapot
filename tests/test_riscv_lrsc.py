@@ -9,6 +9,7 @@ from gtirb_rewriting import Assembler
 from runtime_contract_support import fixture_contract
 from teapot.arch import RISCV64Architecture
 from teapot.arch.riscv64.lrsc import retry_loops
+from teapot.passes.text.text_indirect_branch_transform_pass import TextIndirectBranchTransformPass
 from teapot.pipeline import TeapotPipeline
 from teapot.utils.decoder import CachedGtirbInstructionDecoder
 from test_live_register_preservation import make_module, symbol_references
@@ -62,6 +63,59 @@ def fixture(*, compressed=False, status="a4", store="sc.w a4,a4,(a0)"):
 
 
 class RISCVRetryLoopTests(unittest.TestCase):
+    def test_indirect_entry_into_loop_member_from_pcrel_tail(self):
+        ir, module, head, sc = fixture()
+        decoder = CachedGtirbInstructionDecoder(module.isa)
+        arch = RISCV64Architecture()
+        (loop,) = retry_loops(head.section, decoder)
+        object.__setattr__(arch, "lrsc_heads", {loop.blocks[0].uuid})
+        object.__setattr__(arch, "lrsc_blocks", {block.uuid for block in loop.blocks})
+        visitor = TextIndirectBranchTransformPass(head.section, None, decoder, arch,
+                                                  required_target_symbols={"exported_sc"})
+
+        # AUIPC one page back reaches sc. The JR adds 12 to reach .Ldone.
+        code = bytes.fromhex("17f3ffff" "6700c300")
+        interval = gtirb.ByteInterval(section=head.section, address=sc.address + 0x1000, contents=code)
+        source = gtirb.CodeBlock(size=len(code), byte_interval=interval)
+        label = gtirb.Edge.Label(gtirb.Edge.Type.Branch, direct=False)
+        ir.cfg.add(gtirb.Edge(source, sc, label))
+        anchor = gtirb.Symbol(".Lpcrel", payload=source, module=module)
+        done = next(module.symbols_named(".Ldone"))
+        self.assertEqual(done.referent.address, sc.address + 12)
+        attrs = gtirb.SymbolicExpression.Attribute
+        hi = gtirb.SymAddrConst(0, done, {attrs.PCREL, attrs.HI})
+        lo = gtirb.SymAddrConst(0, anchor, {attrs.PCREL, attrs.LO})
+        expressions = interval.symbolic_expressions
+        expressions.update({0: hi, 4: lo})
+        visitor.visit_code_block(sc)
+        self.assertFalse(any(visitor.pad_counts.values()))
+
+        error = "indirect entry inside an RV64 LR/SC retry loop"
+        unresolved = gtirb.Edge(gtirb.ProxyBlock(module=module), sc, label)
+        ir.cfg.add(unresolved)
+        with self.assertRaisesRegex(ValueError, error):
+            visitor.visit_code_block(sc)
+        ir.cfg.discard(unresolved)
+
+        member = gtirb.Symbol(".Lsc", payload=sc, module=module)
+        inside = gtirb.CodeBlock(offset=sc.offset + 4, size=4, byte_interval=sc.byte_interval)
+        alias = gtirb.Symbol(".Linside_sc", payload=inside, module=module)
+        for case, pair in (
+                ("unsymbolized jump", {}),
+                ("call relocation without a PCREL LO", {0: gtirb.SymAddrConst(0, done, {attrs.PLT})}),
+                ("target is the loop member", {0: gtirb.SymAddrConst(0, member, hi.attributes), 4: lo}),
+                ("overlapping block", {0: gtirb.SymAddrConst(0, alias, hi.attributes), 4: lo}),
+                ("LO names the wrong AUIPC", {0: hi, 4: gtirb.SymAddrConst(0, member, lo.attributes)})):
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, error):
+                expressions.clear()
+                expressions.update(pair)
+                visitor.visit_code_block(sc)
+
+        expressions.update({0: hi, 4: lo})
+        gtirb.Symbol("exported_sc", payload=sc, module=module)
+        with self.assertRaisesRegex(ValueError, error):
+            visitor.visit_code_block(sc)
+
     def test_normal_loop_keeps_exact_bytes_and_direct_retry(self):
         for compressed in (False, True):
             with self.subTest(compressed=compressed):

@@ -249,20 +249,46 @@ class TextIndirectBranchTransformPass(VisitorPassMixin):
         return self.arch.indirect_transform_fallback_patch(
             target_symbol, landing_target_uuid=target_uuid, flags_live=flags_live)
 
+    def _pcrel_jump_misses(self, source, block):
+        """Can the terminating RV64 AUIPC/JALR pair only jump outside this block?"""
+        if not isinstance(source, gtirb.CodeBlock) or source.address is None or block.address is None:
+            return False
+        # A DDisasm edge may name the AUIPC value, omitting the JALR displacement.
+        attrs = gtirb.SymbolicExpression.Attribute
+        lo_offset = source.offset + source.size - 4
+        lo = source.byte_interval.symbolic_expressions.get(lo_offset)
+        if (not isinstance(lo, gtirb.SymAddrConst) or lo.attributes != {attrs.PCREL, attrs.LO}
+                or lo.symbol.at_end or not isinstance(lo.symbol.referent, gtirb.ByteBlock)
+                or lo.symbol.referent.byte_interval is not source.byte_interval):
+            return False
+        instructions = list(self.decoder.get_instructions(source))
+        if not instructions or instructions[-1].address != source.address + source.size - 4:
+            return False
+        # This checks the opcodes, shared register, and pairing of the HI and LO.
+        hi = self.arch.direct_transfer_expression(source, instructions)
+        if hi is None or hi.offset or hi.symbol.at_end:
+            return False
+        target = hi.symbol.referent
+        if not isinstance(target, gtirb.CodeBlock) or target.address is None:
+            return False
+        # Distinct blocks may have overlapping addresses. JALR clears bit zero.
+        return not block.address <= (target.address & ~1) < block.address + block.size
+
     def visit_code_block(self, block: gtirb.CodeBlock, function: Function = None):
         incoming_edges = list(block.incoming_edges)
         non_fallthrough_edges, fallthrough_edges = distinguish_edges(incoming_edges)
 
         required_entry = any(symbol.name in self.required_target_symbols for symbol in block.references)
-        indirect_edge = any(e.label.type in (gtirb.cfg.Edge.Type.Call, gtirb.cfg.Edge.Type.Branch) and
-                            not e.label.direct for e in non_fallthrough_edges)
+        indirect_edges = [e for e in non_fallthrough_edges
+                          if e.label.type in (gtirb.cfg.Edge.Type.Call, gtirb.cfg.Edge.Type.Branch)
+                          and not e.label.direct]
         reason = ("exported" if required_entry else
-                  "indirect-edge" if indirect_edge else
+                  "indirect-edge" if indirect_edges else
                   # Sometimes GTIRB doesn't detect indirect branches
                   "no-predecessor" if len(incoming_edges) == 0 else
                   "potential" if block.uuid in self.potential_targets else None)
         if self._preserve_lrsc(block) and block.uuid not in self.arch.lrsc_heads:
-            if required_entry or indirect_edge:
+            if required_entry or any(not self._pcrel_jump_misses(e.source, block) for e in indirect_edges):
                 raise ValueError("indirect entry inside an RV64 LR/SC retry loop")
             return
         if reason is not None:
