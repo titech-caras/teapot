@@ -801,6 +801,74 @@ def component_tls_sections(isa, tls):
 }} INSERT BEFORE .init_array;"""
 
 
+def component_executable_span(component):
+    """The final-image span of one component's own executable sections.
+
+    A direct AArch64 branch reaches 128 MiB.  The component's text,
+    trampolines and transient copy are the only code it can branch between
+    before the final link, so keeping those three input sections adjacent
+    bounds every intra-component transfer by this sum.
+    """
+    cache = component.get('cache_path')
+    if not cache:
+        return None
+    path = Path(cache) / 'component.o'
+    if not path.is_file():
+        raise FileNotFoundError(f'component cache is missing its object: {path}')
+    with path.open('rb') as stream:
+        elf = ELFFile(stream)
+        total = 0
+        for name in ('.teapot_component_text', '.teapot_trampolines', '.teapot_transient'):
+            section = elf.get_section_by_name(name)
+            if section is not None:
+                total += section['sh_size']
+        return total
+
+
+def aarch64_component_layout(components):
+    """Keep every component's code and its transient copy adjacent.
+
+    Grouping all text first and all copies second makes the final distance
+    between one component's text and its own transient grow with every other
+    component, so a closure whose executable sections together exceed 128 MiB
+    needs linker veneers even though no single component does.  LLD's veneers
+    load the destination into x16, which is live on the rewritten internal
+    branch targets this audit protects.
+
+    The executable component is placed last.  Its lifecycle initialisers live
+    in the ordinary .text (and .init follows this block), so every other
+    component's text must stay within branch range of the front.  Ordering the
+    remaining components by ascending span puts the largest one immediately
+    before the executable: all smaller components still start within the sum
+    of the smaller spans, and the executable's own calls stay adjacent.
+    """
+    spans = [component_executable_span(component) for component in components]
+    if not components or any(span is None for span in spans):
+        return None
+    # Below the direct-branch range the original grouping is already safe.
+    # Leaving it untouched keeps every smaller closure's final link identical.
+    if sum(spans) <= 134217728 - 1048576:
+        return None
+    order = sorted(range(1, len(components)), key=lambda index: (spans[index], index))
+    order.append(0)
+    layout = ["SECTIONS {",
+              "  .teapot_linked_normal ALIGN(16) : {",
+              "    __teapot_linked_normal_start = .;",
+              "    __teapot_linked_transient_start = .;",
+              "  }"]
+    for index in order:
+        layout += [f"  .teapot_component_{index:03d} ALIGN(16) : {{",
+                   f"    KEEP(*component-{index:03d}.o(.teapot_component_text))",
+                   f"    KEEP(*component-{index:03d}.o(.teapot_trampolines))",
+                   f"    KEEP(*component-{index:03d}.o(.teapot_transient))",
+                   "  }"]
+    layout += ["  .teapot_linked_end ALIGN(16) : {",
+               "    __teapot_linked_normal_end = .;",
+               "    __teapot_linked_transient_end = .;",
+               "  }"]
+    return layout
+
+
 def component_layout(components, target_identification='software', tls=None):
     if target_identification not in TARGET_IDENTIFICATIONS:
         raise ValueError('unsupported target identification: ' + target_identification)
@@ -817,12 +885,15 @@ def component_layout(components, target_identification='software', tls=None):
                   "    . = ALIGN(16); KEEP(*(.teapot_bti_probe))",
                   "    . = ALIGN(65536); __teapot_bti_guard_end = .; }"]
     else:
-        layout = ["SECTIONS {", "  .teapot_component_text : ALIGN(16) {",
-              "    __teapot_linked_normal_start = .; KEEP(*(.teapot_component_text))",
-              "    __teapot_linked_normal_end = .; }",
-              "  .teapot_transient : ALIGN(16) {",
-              "    __teapot_linked_transient_start = .; KEEP(*(.teapot_transient))",
-              "    __teapot_linked_transient_end = .; }"]
+        layout = (aarch64_component_layout(components)
+                  if components and components[0].get('isa') == 'ARM64' else None)
+        if layout is None:
+            layout = ["SECTIONS {", "  .teapot_component_text : ALIGN(16) {",
+                  "    __teapot_linked_normal_start = .; KEEP(*(.teapot_component_text))",
+                  "    __teapot_linked_normal_end = .; }",
+                  "  .teapot_transient : ALIGN(16) {",
+                  "    __teapot_linked_transient_start = .; KEEP(*(.teapot_transient))",
+                  "    __teapot_linked_transient_end = .; }"]
     layout += ["} INSERT AFTER .text;", "SECTIONS {", "  .teapot_component_guards : ALIGN(4) {",
               "    __guard_start__teapot__ = .;"]
     total_guards = 0
