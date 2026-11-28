@@ -1,4 +1,4 @@
-"""Reject final-link veneers entering instrumented code with clobbered IP0/IP1."""
+"""Validate AArch64 narrow switch targets and branches into instrumented code at final link."""
 import argparse
 from bisect import bisect_right
 import json
@@ -7,6 +7,8 @@ import struct
 import subprocess
 
 from elftools.elf.elffile import ELFFile
+
+from teapot.arch.aarch64.narrow_table_audit import audit_narrow_tables
 
 
 def audit_transfers(elf):
@@ -89,7 +91,9 @@ def audit_binary(path, *, strip_relocs=False):
     """Audit first, then optionally remove only non-loaded link-time relocations."""
     with open(path, 'rb') as stream:
         elf = ELFFile(stream)
+        narrow_fields = audit_narrow_tables(elf)
         result = audit_transfers(elf)
+        result['narrow_table_fields'] = narrow_fields
         sections = [section.name for section in elf.iter_sections()
                     if section['sh_type'] == 'SHT_RELA' and not section['sh_flags'] & 2]
     if strip_relocs and 'instrumented_ranges' in result and sections:

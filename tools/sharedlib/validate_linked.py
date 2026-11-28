@@ -15,7 +15,6 @@ from tools.sharedlib.convert import (ARCHITECTURES, dynamic_symbol_records, fuzz
                                      validate_linked_copies, validate_linked_executable_exports, validate_linked_tls)
 from teapot.configs.runtime import GENERATED_NAME_SUFFIXES
 from teapot.arch.aarch64.transfer_audit import audit_binary
-from teapot.arch.aarch64.narrow_table_audit import audit_narrow_tables
 
 
 def validate_runtime_preinit(elf):
@@ -256,10 +255,9 @@ def main():
         else:
             validate_linked_tls(elf, executable, fuzzer_archive_tls(args.fuzzer_archive))
         validate_runtime_preinit(elf)
-        narrow_fields = audit_narrow_tables(elf)
-        if narrow_fields:
-            print(f'AArch64 signed narrow table fields verified: {narrow_fields}')
     report = audit_binary(args.binary, strip_relocs=not args.keep_audit_relocs)
+    if report['narrow_table_fields']:
+        print(f'AArch64 signed narrow table fields verified: {report["narrow_table_fields"]}')
     if 'instrumented_ranges' in report:
         print(json.dumps(report, indent=2))
 
