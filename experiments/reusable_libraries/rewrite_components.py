@@ -917,12 +917,10 @@ def aarch64_component_layout(components):
     load the destination into x16, which is live on the rewritten internal
     branch targets this audit protects.
 
-    The executable component is placed last.  Its lifecycle initialisers live
-    in the ordinary .text (and .init follows this block), so every other
-    component's text must stay within branch range of the front.  Ordering the
-    remaining components by ascending span puts the largest one immediately
-    before the executable: all smaller components still start within the sum
-    of the smaller spans, and the executable's own calls stay adjacent.
+    Native archive code in .text can call an executable definition directly,
+    as can the executable's .init. Keep the native startup sections and the
+    executable together at the front. Place smaller libraries first so a large
+    transient copy does not separate ordinary .text from their entry points.
     """
     spans = [component_executable_span(component) for component in components]
     if not components or any(span is None for span in spans):
@@ -931,9 +929,10 @@ def aarch64_component_layout(components):
     # Leaving it untouched keeps every smaller closure's final link identical.
     if sum(spans) <= 134217728 - 1048576:
         return None
-    order = sorted(range(1, len(components)), key=lambda index: (spans[index], index))
-    order.append(0)
+    order = [0, *sorted(range(1, len(components)), key=spans.__getitem__)]
     layout = ["SECTIONS {",
+              "  .init : { KEEP(*(.init)) }",
+              "  .fini : { KEEP(*(.fini)) }",
               "  .teapot_linked_normal ALIGN(16) : {",
               "    __teapot_linked_normal_start = .;",
               "    __teapot_linked_transient_start = .;",

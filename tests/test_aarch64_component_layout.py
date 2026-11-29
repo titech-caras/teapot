@@ -26,7 +26,7 @@ LINKER = shutil.which('ld.lld')
 PAD = 0x4400000
 
 
-def component_source(index):
+def component_source(index, padding=PAD):
     key = f'{index:064x}'
     source = f'''
 .section .teapot_component_text,"ax",@progbits
@@ -42,7 +42,7 @@ trampoline{index}:
     b target{index}
 .section .teapot_transient,"ax",@progbits
 .balign 16
-.space {PAD}, 0
+.space {padding}, 0
 target{index}:
     ret
 .section .teapot_component_guards.{key},"aw",@progbits
@@ -62,13 +62,13 @@ class AArch64ComponentLayoutTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def fixture(self, root):
+    def fixture(self, root, sources):
         components, objects = [], []
-        for index in range(2):
+        for index, assembly in enumerate(sources):
             cache = root / f'cache-{index}'
             cache.mkdir()
             source = cache / 'component.S'
-            source.write_text(component_source(index))
+            source.write_text(assembly)
             obj = cache / 'component.o'
             self.command([ASSEMBLER, source, '-o', obj])
             linked_obj = root / f'component-{index:03d}.o'
@@ -90,18 +90,14 @@ class AArch64ComponentLayoutTests(unittest.TestCase):
         """A closure below the branch range keeps the original layout bytes."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            components, _ = self.fixture(root)
-            for index, component in enumerate(components):
-                source = Path(component['cache_path']) / 'small.S'
-                source.write_text(component_source(index).replace(f'.space {PAD}, 0', '.space 16, 0'))
-                self.command([ASSEMBLER, source, '-o', Path(component['cache_path']) / 'component.o'])
+            components, _ = self.fixture(root, [component_source(i, padding=16) for i in range(2)])
             before = component_layout([dict(component, isa='X64') for component in components])
             self.assertEqual(component_layout(components), before)
 
     def test_grouped_layout_removes_final_link_veneers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            components, objects = self.fixture(root)
+            components, objects = self.fixture(root, [component_source(i) for i in range(2)])
             # The pre-fix layout is still the fallback for other architectures.
             old_components = [dict(component) for component in components]
             for component in old_components:
@@ -126,9 +122,45 @@ class AArch64ComponentLayoutTests(unittest.TestCase):
             self.assertEqual(report['internal_veneers'], 0)
             self.assertGreater(report['internal_branches'], 0)
             self.assertFalse(any('__AArch64AbsLongThunk' in name for name in symbols))
-            # The executable component is last, next to .text and .init.
-            self.assertEqual(sections[-1], '.teapot_component_000')
+            self.assertEqual(sections[0], '.teapot_component_000')
             self.assertEqual(len(sections), 2)
+
+    def test_native_and_init_calls_reach_driver_across_large_library(self):
+        # The executable's startup sections and a separate native object's
+        # .text all branch to an instrumented executable entry.
+        driver = component_source(0, padding=16) + '''
+.section .init,"ax",@progbits
+.global _init
+_init:
+    stp x29, x30, [sp, #-16]!
+    bl entry0
+    ldp x29, x30, [sp], #16
+    ret
+.section .fini,"ax",@progbits
+.global _fini
+_fini:
+    b entry0
+'''
+        library = component_source(1, padding=16) + '''
+.section .teapot_transient,"ax",@progbits
+.space 0x8001000
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            components, objects = self.fixture(root, [driver, library])
+            source = root / 'native.S'
+            source.write_text('.text\n.global native\nnative:\n  b entry0\n')
+            native = root / 'native.o'
+            self.command([ASSEMBLER, source, '-o', native])
+            binary = self.link(root, 'cross-object', components, [*objects, native])
+            with binary.open('rb') as stream:
+                elf = ELFFile(stream)
+                # Two branches per component, plus .text, .init and .fini.
+                self.assertEqual(audit_transfers(elf)['internal_branches'], 7)
+                symbols = elf.get_section_by_name('.symtab')
+                for name in ('init', 'fini'):
+                    entry, = symbols.get_symbol_by_name('_' + name)
+                    self.assertEqual(elf.get_section(entry['st_shndx']).name, '.' + name)
 
 
 if __name__ == '__main__':
