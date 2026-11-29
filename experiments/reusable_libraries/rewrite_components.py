@@ -884,13 +884,7 @@ def component_tls_sections(isa, tls):
 
 
 def component_executable_span(component):
-    """The final-image span of one component's own executable sections.
-
-    A direct AArch64 branch reaches 128 MiB.  The component's text,
-    trampolines and transient copy are the only code it can branch between
-    before the final link, so keeping those three input sections adjacent
-    bounds every intra-component transfer by this sum.
-    """
+    """Combined size of a component's rewritten text, trampolines and transient copy."""
     cache = component.get('cache_path')
     if not cache:
         return None
@@ -921,6 +915,8 @@ def aarch64_component_layout(components):
     as can the executable's .init. Keep the native startup sections and the
     executable together at the front. Place smaller libraries first so a large
     transient copy does not separate ordinary .text from their entry points.
+    Each selected DT_INIT is reached through an init-array pointer, but its BL
+    to the library's own call_weak_fn needs to stay in range.
     """
     spans = [component_executable_span(component) for component in components]
     if not components or any(span is None for span in spans):
@@ -938,6 +934,10 @@ def aarch64_component_layout(components):
               "    __teapot_linked_transient_start = .;",
               "  }"]
     for index in order:
+        if index:
+            layout += [f"  .text.teapot_init_{index:03d} : {{",
+                       f"    KEEP(*component-{index:03d}.o(.text.__teapot_lifecycle_*.init))",
+                       "  }"]
         layout += [f"  .teapot_component_{index:03d} ALIGN(16) : {{",
                    f"    KEEP(*component-{index:03d}.o(.teapot_component_text))",
                    f"    KEEP(*component-{index:03d}.o(.teapot_trampolines))",

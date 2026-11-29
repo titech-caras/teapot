@@ -162,6 +162,38 @@ _fini:
                     entry, = symbols.get_symbol_by_name('_' + name)
                     self.assertEqual(elf.get_section(entry['st_shndx']).name, '.' + name)
 
+    def test_selected_initializers_reach_their_own_component(self):
+        sources = [component_source(0, padding=16)]
+        initializers = []
+        # Two 68 MiB libraries separate ordinary .text from the third library.
+        # Each preserved DT_INIT has a CALL26 against its own text section.
+        for i in range(1, 4):
+            namespace = f'__teapot_lifecycle_{i:064x}'
+            initializers.append(namespace + '_DT_INIT')
+            sources.append(component_source(i) + f'''
+.section .text.{namespace}.init,"ax",@progbits
+{namespace}_DT_INIT:
+    stp x29, x30, [sp, #-16]!
+    bl .teapot_component_text
+    ldp x29, x30, [sp], #16
+    ret
+.section .init_array.{200 + i:05d},"aw",@init_array
+.quad {namespace}_DT_INIT
+''')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            components, objects = self.fixture(root, sources)
+            binary = self.link(root, 'selected-init', components, objects)
+            with binary.open('rb') as stream:
+                elf = ELFFile(stream)
+                report = audit_transfers(elf)
+                self.assertEqual(report['internal_branches'], 2 * len(components) + len(initializers))
+                self.assertEqual(report['register_neutral_island_paths'], 0)
+                symbols = elf.get_section_by_name('.symtab')
+                expected = b''.join(symbols.get_symbol_by_name(name)[0]['st_value'].to_bytes(8, 'little')
+                                    for name in [*initializers, 'entry0'])
+                self.assertEqual(elf.get_section_by_name('.init_array').data(), expected)
+
 
 if __name__ == '__main__':
     unittest.main()
