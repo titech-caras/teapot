@@ -63,7 +63,7 @@ SCHEMA = "libcheckpoint-runtime-contract"
 # Capability names in the bit order of runtime_contract.h.
 CAPABILITIES = ("nested", "aarch64_bti_pac", "dift_runtime", "x64_vector_full", "coverage",
                 "riscv64_float_state", "x64_vector_sse", "x64_vector_avx", "fault_training", "fault_publishing",
-                "shadow_mapping_enforcement", "hashed_nested")
+                "shadow_mapping_enforcement", "hashed_nested", "fault_continue", "transient_store_guard")
 # A compatible pre-enforcement v2 contract remains eager. These facts are
 # required only when the new mode key is present; all fault ABI checks remain.
 SHADOW_MAPPING_ABI = {"shadow_registry.capacity": 64, "shadow_registry.entry_size": 24,
@@ -438,11 +438,15 @@ def load_runtime_contract(path) -> RuntimeContract:
     anchor = contract_anchor(version, fingerprint) + ("_hashed" if data["capabilities"].get("hashed_nested") else "")
     _require(data.get("anchor", anchor) == anchor,
              path, "the anchor symbol does not match the fingerprint")
-    names = CAPABILITIES[:11] if "shadow_mapping_enforcement" in abi else CAPABILITIES[:10]
+    names = set(CAPABILITIES[:11] if "shadow_mapping_enforcement" in abi else CAPABILITIES[:10])
     if "hashed_nested" in data["capabilities"]:
-        names = (*names, "hashed_nested")
-    _require(set(data["capabilities"]) == set(names), path,
-             "unknown or missing capabilities: " + ", ".join(sorted(set(data["capabilities"]) ^ set(names))))
+        names.add("hashed_nested")
+    optional = {"fault_continue", "transient_store_guard"}
+    unknown = set(data["capabilities"]) - set(CAPABILITIES)
+    extra = set(data["capabilities"]) - names - optional
+    missing = names - set(data["capabilities"])
+    _require(not unknown and not extra and not missing, path,
+             "unknown or missing capabilities: " + ", ".join(sorted(unknown | extra | missing)))
     capabilities = frozenset(name for name, present in data["capabilities"].items() if present is True)
     _require(("nested" in capabilities) == ("hashed_nested" in capabilities), path,
              "unsupported nested runtime contract; build and use libcheckpoint_nested_hashed.contract.json")
