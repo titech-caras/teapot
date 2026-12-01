@@ -401,6 +401,7 @@
     "teapot_fault_x64_mprotect",
     "teapot_fault_x64_template",
     "teapot_fault_x64_window",
+    "teapot_nested_density",
     "teapot_nested_root_gen",
     "teapot_nested_seed_init",
     "teapot_nested_seed_word",

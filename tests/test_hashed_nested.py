@@ -181,6 +181,34 @@ class HashedNestedTests(unittest.TestCase):
                     outputs.append(result.stdout)
             self.assertTrue(all(output == outputs[0] for output in outputs))
             self.assertIn("depth2=", outputs[0])
+            # The same stubs under each density record. The driver checks every
+            # decision against the model; independently of the hash, each probe's
+            # nested visits 1..31 fill octaves 0..4, of which exactly
+            # sum(min(2^k, 2^j)) nest, and visit 32 starts octave 5.
+            for density in range(4):
+                output = outputs[0]
+                if density:
+                    define = f"-DTEST_CONTRACT_DENSITY={density}"
+                    run([compiler, *flags, define, "-c", Path(__file__).with_name("fixtures") / "hashed_nested.c",
+                         "-o", f"driver-{density}.o"])
+                    run([compiler, *flags, define, "-c", RUNTIME / "tests/contract_module_record.c",
+                         "-o", f"record-{density}.o"])
+                    link = [compiler, "-no-pie", f"driver-{density}.o", "probe.o", f"record-{density}.o",
+                            build / "libcheckpoint_nested_hashed.a", "-lm"]
+                    if arch.name == "riscv64":
+                        link += ["-Wl,--no-relax"]
+                    run([*link, "-o", f"density-{density}"])
+                    output = run([*emulator, root / f"density-{density}", root / "input"]).stdout
+                    (root / f"density-{density}.stdout").write_text(output)
+                nested = {}
+                for line in output.splitlines():
+                    if line.startswith("decision "):
+                        _, index, _, _, allowed = line.split()
+                        nested[index] = nested.get(index, 0) + int(allowed)
+                expected = sum(min(1 << octave, 1 << density) for octave in range(5))
+                self.assertEqual(len(nested), len(names))
+                self.assertTrue(all(expected <= count <= expected + 1 for count in nested.values()),
+                                (density, nested))
 
     def test_x64(self):
         self.check_arch(X64Architecture(), "gcc", [])

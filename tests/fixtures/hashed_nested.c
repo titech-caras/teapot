@@ -12,6 +12,13 @@
 #include "nested_model.h"
 #include "cases.h"
 
+/* The density in the linked module record (contract_module_record.c). */
+#ifdef TEST_CONTRACT_DENSITY
+#define DENSITY TEST_CONTRACT_DENSITY
+#else
+#define DENSITY 0
+#endif
+
 extern memory_history_t *memory_history_top;
 extern uint32_t *guard_list_top;
 extern uintptr_t checkpoint_target_metadata[];
@@ -48,7 +55,7 @@ void probe_outer(uint64_t depth, uint64_t direction, uint64_t flags) {
     site = (void *)checkpoint_target_metadata[CHECKPOINT_TARGET_BRANCH_COUNTER_ADDR / 8];
     assert(checkpoint_target_metadata[CHECKPOINT_TARGET_OUTCOME / 8] == expected_direction);
     assert(checkpoint_target_metadata[CHECKPOINT_TARGET_SITE_INDEX / 8] == index);
-    assert(model_decision(&reference, index, expected_direction, 0, &generation, teapot_nested_seed_word));
+    assert(model_decision(&reference, index, expected_direction, 0, &generation, teapot_nested_seed_word, DENSITY));
     assert(teapot_nested_root_gen == generation);
     visits |= 1;
     logged_write(11);
@@ -69,7 +76,8 @@ int probe_inner_restored(void) {
     assert(checkpoint_cnt == 1 && instruction_cnt == 29 && value == 11);
     assert(memory_history_top == memory_history + 1 && memory_history[0].addr == &value);
     assert(checkpoint_target_metadata[CHECKPOINT_TARGET_OUTCOME / 8] == expected_direction);
-    int expected = model_decision(&reference, index, expected_direction, 1, &generation, teapot_nested_seed_word);
+    int expected = model_decision(&reference, index, expected_direction, 1, &generation, teapot_nested_seed_word,
+                                  DENSITY);
     assert(entered == (unsigned)expected);
     assert(site->gen == reference.gen && site->tree[0] == reference.tree[0] && site->tree[1] == reference.tree[1]);
     printf("decision %" PRIu64 " %u %" PRIu64 " %d\n", index, attempts, expected_direction, expected);
@@ -88,6 +96,7 @@ void probe_finished(void) {
 
 int main(int argc, char **argv) {
     libcheckpoint_enable(argc, argv);
+    assert(teapot_nested_density == DENSITY);
     size_t size = 2 * AARCH64_SHADOW_STACK_SIZE;
     void *stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(stack != MAP_FAILED);

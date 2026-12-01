@@ -460,6 +460,10 @@ class NestedDensityContractTests(unittest.TestCase):
         for density in (1, 2, 3):
             with self.subTest(density=density), self.assertRaisesRegex(RuntimeContractError, "maximum of 0"):
                 nested.check(arch, abi, replace(options, nested_density=density))
+        # A current hashed archive implements densities 0..3.
+        capable = replace(nested, runtime={**nested.runtime, "nested_density_max": 3})
+        for density in (None, 0, 1, 2, 3):
+            capable.check(arch, abi, replace(options, nested_density=density))
         for density in (-1, 4, 1.0, True, "0"):
             with self.subTest(density=density), self.assertRaisesRegex(RuntimeContractError, "integer from 0 to 3"):
                 nested.check(arch, abi, replace(options, nested_density=density))
@@ -598,7 +602,7 @@ class FixtureRegenerationTests(unittest.TestCase):
                                                        shadow_mapping_enforcement=True)
                         fixture["runtime"]["signal_installer_coverage"] = 1
                         if nested:
-                            fixture["runtime"]["nested_density_max"] = 0
+                            fixture["runtime"]["nested_density_max"] = 3
                         fixture["fingerprint"] = abi_fingerprint(fixture["abi"])
                         for field in ("version", "fingerprint", "abi", "capabilities", "runtime"):
                             self.assertEqual(generated[field], fixture[field],

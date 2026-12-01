@@ -262,7 +262,7 @@ sysroot is left unchanged.
 
 ## Usage
 
-With `--enable-nested-speculation`, Teapot samples roots by branch outcome and uses hashed sampling inside each root. Configure libcheckpoint with `TEAPOT_BUILD_NESTED_RUNTIME=ON`, pass `libcheckpoint_nested_hashed.contract.json`, and link `checkpoint_nested_hashed`. The seed comes from the bytes of the file named by `argv[1]`. Set `TEAPOT_NESTED_SEED=<hex u64>` to supply a seed directly for stdin or replay. `--nested-density 0` selects the default schedule explicitly. This archive supports density zero. Its `VERBOSE` statistics print the seed and density.
+With `--enable-nested-speculation`, Teapot samples roots by branch outcome and uses hashed sampling inside each root. Configure libcheckpoint with `TEAPOT_BUILD_NESTED_RUNTIME=ON`, pass `libcheckpoint_nested_hashed.contract.json`, and link `checkpoint_nested_hashed`. The seed comes from the bytes of the file named by `argv[1]`. Set `TEAPOT_NESTED_SEED=<hex u64>` to supply a seed directly for stdin or replay. `--nested-density J` (0..3, default 0) takes 2^J samples per doubling of each branch outcome's visit count, for roots and for nested speculation; higher J costs more run time. All modules of a program must use the same J. Its `VERBOSE` statistics print the seed and density.
 
 Hashed-mode automatic seeding reads only regular files; non-regular inputs use the no-input seed, so use `TEAPOT_NESTED_SEED` for streams.
 A speculative application store that aliases the hashed site records can corrupt or rewind their tree/generation state; this inherited runtime-state aliasing limitation is accepted.

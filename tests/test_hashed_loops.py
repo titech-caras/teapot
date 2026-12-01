@@ -159,7 +159,7 @@ int main(int argc,char **argv) {
             model.arch[expected[current][1]]=selected ? 0:2;
             loop_sites[current]=model;
             seen=0;
-            assert(model_decision(&model,current,expected[current][1],0,&generation,teapot_nested_seed_word)==selected);
+            assert(model_decision(&model,current,expected[current][1],0,&generation,teapot_nested_seed_word,0)==selected);
             probes[current]();
             assert(seen==selected && generation==teapot_nested_root_gen);
             assert(memcmp(&model,&loop_sites[current],sizeof(model))==0);
