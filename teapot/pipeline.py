@@ -148,21 +148,26 @@ class InstrumentationOptions:
     # Rewrite-time fault-continue (both default off; byte-identical output off).
     enable_fault_continue: bool = False
     enable_fault_continue_secret_indirect: bool = False
+    enable_transient_store_guard: bool = False
+    enable_transient_store_guard_gated: bool = False
 
 
-def runtime_imports(arch, runtime_contract):
+def runtime_imports(arch, runtime_contract, options=None):
     """The runtime names Teapot's code refers to, which ImportSymbolsPass imports."""
     symbols = [*arch.checkpoint_lib_symbols(), runtime_contract.anchor]
     if runtime_contract.shadow_mapping_enforcement:
         symbols += ["teapot_shadow_registry", "teapot_shadow_registry_count",
                     "teapot_shadow_mapping_ready", "teapot_shadow_register_owned", "memory_history"]
+    if options is not None and options.enable_transient_store_guard:
+        from teapot.passes.transient.gadget_policy.store import GUARD_SYMBOLS
+        symbols += [*GUARD_SYMBOLS, "restore_checkpoint_SIGSEGV"]
     return symbols
 
 
 def runtime_names(arch, runtime_contract, options):
     """Every name by which the rewritten program refers to the runtime, which the program must not use: the
     imports and the wrappers DiftExtCallPass redirects external calls to."""
-    return [*runtime_imports(arch, runtime_contract),
+    return [*runtime_imports(arch, runtime_contract, options),
             *wrapper_destinations(options.enable_dift, runtime_contract.shadow_mapping_enforcement).values()]
 
 
@@ -429,7 +434,7 @@ class TeapotPipeline:
 
     def runtime_imports(self):
         """The runtime names Teapot's code refers to, which ImportSymbolsPass imports (runtime_imports)."""
-        return runtime_imports(self.arch, self.runtime_contract)
+        return runtime_imports(self.arch, self.runtime_contract, self.options)
 
     def runtime_names(self):
         """The names the program must not use (runtime_names)."""
@@ -852,7 +857,9 @@ class TeapotPipeline:
             if self.options.enable_mem_operand_gadgets:
                 extra_policies.append(TransientStorePolicyPass(
                     self.reg_manager, self.transient_section, self.decoder, self.arch,
-                    dift_layout=self.dift_layout))
+                    dift_layout=self.dift_layout,
+                    store_guard=self.options.enable_transient_store_guard,
+                    store_guard_gated=(self.options.enable_transient_store_guard_gated)))
                 memory_policy = self.arch.create_transient_mem_operand_policy_pass(
                     self.reg_manager,
                     self.transient_section,

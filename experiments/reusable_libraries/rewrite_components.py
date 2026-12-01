@@ -542,6 +542,10 @@ def main():
                         help="complete faulting transient loads with 0 and drop faulting transient stores (default off)")
     parser.add_argument("--fault-continue-secret-indirect", action="store_true",
                         help="with --fault-continue, add SecretIndirect for checked attacker-indirect bases")
+    parser.add_argument("--transient-store-guard", action="store_true",
+                        help="roll back transient stores into the runtime metadata interval")
+    parser.add_argument("--transient-store-guard-gated", action="store_true",
+                        help="with --transient-store-guard, check only tagged store addresses")
     parser.add_argument("--allow-executable-weak-callbacks", action="store_true", default=False,
                         help="explicitly retain executable weak callbacks after full binding-closure validation")
     parser.add_argument('--allow-runtime-symbol-lookup', action='store_true', default=False,
@@ -603,7 +607,9 @@ def main():
     args.instrumentation_options = InstrumentationOptions(
         aarch64_tag_storage=mode['tag_storage'], target_identification=args.target_identification,
         enable_fault_continue=args.fault_continue,
-        enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect)
+        enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect,
+        enable_transient_store_guard=args.transient_store_guard,
+        enable_transient_store_guard_gated=args.transient_store_guard_gated)
     # Once, before any cache lookup: a cached component skips the pipeline and
     # with it the rewrite-time check against this runtime.
     from gtirb_rewriting.abi import _ABIS

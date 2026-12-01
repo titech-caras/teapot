@@ -223,6 +223,8 @@ class RuntimeContract:
             required.add("aarch64_bti_pac")
         if options.enable_fault_continue:
             required.add("fault_continue")
+        if options.enable_transient_store_guard or options.enable_transient_store_guard_gated:
+            required.add("transient_store_guard")
         if options.enable_nested_speculation:
             required.update(("nested", "hashed_nested"))
         elif "nested" in self.capabilities:
@@ -265,6 +267,8 @@ class RuntimeContract:
                                     "build the runtime with -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON"),
             "fault_continue": ("the module carries a fault-continue table; build the runtime with "
                                "-DTEAPOT_ENABLE_FAULT_CONTINUE=ON"),
+            "transient_store_guard": ("the module guards transient stores against runtime metadata; build the "
+                                      "runtime with -DTEAPOT_ENABLE_TRANSIENT_STORE_GUARD=ON"),
         }
         for capability in sorted(required - self.capabilities):
             problems.append(f"capability {capability}: {remedies[capability]}")

@@ -76,7 +76,8 @@ COMPONENT_FIXED = {
     "enable_fault_publishing": "adaptive fault prechecks are whole-program only; drop --adaptive-fault-precheck",
 }
 COMPONENT_FREE = frozenset({"aarch64_tag_storage", "target_identification", "enable_fault_training",
-                            "enable_fault_continue", "enable_fault_continue_secret_indirect"})
+                            "enable_fault_continue", "enable_fault_continue_secret_indirect",
+                            "enable_transient_store_guard", "enable_transient_store_guard_gated"})
 
 
 def validate_options(options, isa: str, *, component: bool = False) -> ModeSpec:
@@ -103,6 +104,8 @@ def validate_options(options, isa: str, *, component: bool = False) -> ModeSpec:
         raise ModeError(f"--aarch64-tag-storage={options.aarch64_tag_storage} is only valid for AArch64 modules")
     if options.enable_fault_continue_secret_indirect and not options.enable_fault_continue:
         raise ModeError("--fault-continue-secret-indirect requires --fault-continue")
+    if options.enable_transient_store_guard_gated and not options.enable_transient_store_guard:
+        raise ModeError("the gated transient-store guard requires --transient-store-guard")
     if options.enable_fault_continue and options.enable_fault_publishing:
         raise ModeError("--fault-continue cannot be combined with --adaptive-fault-precheck: "
                         "the precheck stub ends the window at a low address instead of faulting")
