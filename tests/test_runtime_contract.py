@@ -1,10 +1,14 @@
+import io
 import json
+from contextlib import redirect_stderr
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import gtirb
 from gtirb_rewriting.abi import _ABIS
@@ -402,6 +406,74 @@ class CoverageModeTests(unittest.TestCase):
                     self.assertIn(module_contract.anchor, result.stderr)
 
 
+class NestedDensityContractTests(unittest.TestCase):
+    def test_density_rejections_precede_input_loading(self):
+        from teapot import cmdline
+        for arguments, manifest, expected in (
+                (["--nested-density", "0"], "x64", "requires --enable-nested-speculation"),
+                (["--enable-nested-speculation", "--nested-density", "1"], "x64-nested", "maximum of 0"),
+                (["--enable-nested-speculation", "--nested-density", "4"], "x64-nested", "invalid choice"),
+        ):
+            argv = ["teapot", "missing-input", "output", "--runtime-contract", str(fixture_contract_path(manifest))]
+            with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as err, \
+                    patch("sys.argv", [*argv, *arguments]), patch.object(gtirb.IR, "load_protobuf") as load_ir:
+                with self.assertRaises(SystemExit) as exited:
+                    cmdline.main()
+                self.assertIn(expected, err.getvalue() + str(exited.exception))
+                load_ir.assert_not_called()
+
+    def test_density_record_encoding(self):
+        for name, isa in ISAS.items():
+            # Exercise the wire format independently of the installed schedules.
+            contract = fixture_contract(name, nested=True)
+            contract = replace(contract, runtime={**contract.runtime, "nested_density_max": 3})
+            bits = capability_bits({"nested", "hashed_nested"})
+            records = {}
+            for density in (None, 0, 1, 2, 3):
+                with self.subTest(isa=name, density=density):
+                    module = gtirb.Module(name="probe", isa=isa)
+                    gtirb.Symbol(name=contract.anchor, payload=gtirb.ProxyBlock(module=module), module=module)
+                    options = InstrumentationOptions(enable_nested_speculation=True, nested_density=density)
+                    block = add_contract_record(module, contract, bits, options)
+                    data = bytes(block.byte_interval.contents)
+                    records[density] = data
+                    header_size, json_size = struct.unpack_from("<II", data, 8)
+                    expected_size = RECORD_HEADER_SIZE + (8 if density else 0)
+                    self.assertEqual(header_size, expected_size)
+                    policy = json.loads(data[header_size:header_size + json_size])["policy"]["options"]
+                    if density:
+                        self.assertEqual(struct.unpack_from("<Q", data, RECORD_HEADER_SIZE), (density,))
+                        self.assertEqual(policy["nested_density"], density)
+                    else:
+                        self.assertNotIn("nested_density", policy)
+            self.assertEqual(records[None], records[0])
+
+    def test_density_requires_nesting_and_runtime_support(self):
+        arch, abi = arch_and_abi("x64")
+        nested = fixture_contract("x64", nested=True)
+        options = InstrumentationOptions(enable_nested_speculation=True)
+        for density in (None, 0):
+            nested.check(arch, abi, replace(options, nested_density=density))
+        for density in (0, 1, 2, 3):
+            with self.subTest(density=density), self.assertRaisesRegex(RuntimeContractError, "requires --enable"):
+                fixture_contract("x64").check(arch, abi, InstrumentationOptions(nested_density=density))
+        for density in (1, 2, 3):
+            with self.subTest(density=density), self.assertRaisesRegex(RuntimeContractError, "maximum of 0"):
+                nested.check(arch, abi, replace(options, nested_density=density))
+        for density in (-1, 4, 1.0, True, "0"):
+            with self.subTest(density=density), self.assertRaisesRegex(RuntimeContractError, "integer from 0 to 3"):
+                nested.check(arch, abi, replace(options, nested_density=density))
+
+    def test_density_max_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, value in (("x64", 0), ("x64-nested", -1), ("x64-nested", 4), ("x64-nested", True)):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(
+                        RuntimeContractError, "nested_density_max|runtime values must be integers"):
+                    path = edited_contract(directory, name, lambda data: data["runtime"].update(nested_density_max=value),
+                                           refingerprint=False)
+                    load_runtime_contract(path)
+
+
 class ContractRecordTests(unittest.TestCase):
     def test_module_record_layout(self):
         contract = fixture_contract("aarch64")
@@ -525,6 +597,8 @@ class FixtureRegenerationTests(unittest.TestCase):
                         fixture["capabilities"].update(fault_training=False, fault_publishing=False,
                                                        shadow_mapping_enforcement=True)
                         fixture["runtime"]["signal_installer_coverage"] = 1
+                        if nested:
+                            fixture["runtime"]["nested_density_max"] = 0
                         fixture["fingerprint"] = abi_fingerprint(fixture["abi"])
                         for field in ("version", "fingerprint", "abi", "capabilities", "runtime"):
                             self.assertEqual(generated[field], fixture[field],

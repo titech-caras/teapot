@@ -172,6 +172,19 @@ class RuntimeContract:
         return DiftLayout(name=self.abi["dift.layout"], arch=self.isa, xor_mask=self.abi["dift.xor_mask"],
                           asan_shadow_offset=self.abi["dift.asan_shadow_offset"], app_ranges=ranges)
 
+    def check_nested_density(self, density, nested: bool) -> None:
+        if density is None:
+            return
+        if not nested:
+            raise RuntimeContractError("--nested-density requires --enable-nested-speculation")
+        if type(density) is not int or density not in range(4):
+            raise RuntimeContractError("--nested-density must be an integer from 0 to 3")
+        # Older manifests describe the original, density-zero schedule.
+        maximum = self.runtime.get("nested_density_max", 0)
+        if density > maximum:
+            raise RuntimeContractError(
+                f"--nested-density {density} exceeds the maximum of {maximum} in {self.path}")
+
     def check(self, arch, abi, options, dift_layout_name=None, *, riscv_profile="lp64d") -> Tuple[int, DiftLayout]:
         """Refuse a runtime Teapot does not emit for, or one the options need more of.
 
@@ -182,6 +195,7 @@ class RuntimeContract:
         if self.isa != arch.name:
             raise RuntimeContractError(
                 f"{self.path} describes a {self.isa} runtime; this module is {arch.name}")
+        self.check_nested_density(options.nested_density, options.enable_nested_speculation)
         expected = expected_abi(arch, abi)
         from teapot.riscv_profile import PURE, PURE_ABI, profile_name
         profile_name(riscv_profile)
@@ -444,6 +458,9 @@ def load_runtime_contract(path) -> RuntimeContract:
     _require(set(data["capabilities"]) == set(names), path,
              "unknown or missing capabilities: " + ", ".join(sorted(set(data["capabilities"]) ^ set(names))))
     capabilities = frozenset(name for name, present in data["capabilities"].items() if present is True)
+    if "nested_density_max" in data["runtime"]:
+        _require("hashed_nested" in capabilities and data["runtime"]["nested_density_max"] in range(4), path,
+                 "nested_density_max must be 0..3 in a hashed nested runtime")
     _require(("nested" in capabilities) == ("hashed_nested" in capabilities), path,
              "unsupported nested runtime contract; build and use libcheckpoint_nested_hashed.contract.json")
     _require(capability_bits(capabilities) == data["capability_bits"], path,

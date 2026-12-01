@@ -40,6 +40,9 @@ RECORD_HEADER_SIZE = FAULT_SITES_OFFSET + 8
 
 def module_contract(contract, required_bits: int, options, component_id=None) -> dict:
     recorded_options = asdict(options)
+    if not options.nested_density:
+        # The original record represents zero, including in its JSON payload.
+        del recorded_options["nested_density"]
     if options.enable_nested_speculation:
         # The emitted contract retains this field for existing hashed binaries.
         recorded_options["nested_policy"] = "hashed"
@@ -72,6 +75,9 @@ def _new_interval(module, section, contents):
 
 def add_contract_record(module: gtirb.Module, contract, required_bits: int, options,
                         component_id=None, *, fault_sites=None) -> gtirb.DataBlock:
+    contract.check_nested_density(options.nested_density, options.enable_nested_speculation)
+    if options.nested_density and not required_bits & (1 << CAPABILITIES.index("hashed_nested")):
+        raise ValueError("an extended density record requires the hashed_nested capability")
     required = bool(required_bits & (1 << CAPABILITIES.index("fault_training")))
     if required != (fault_sites is not None) or required != options.enable_fault_training:
         raise ValueError("fault table, option and runtime capability disagree")
@@ -81,9 +87,10 @@ def add_contract_record(module: gtirb.Module, contract, required_bits: int, opti
     text = json.dumps(module_contract(contract, required_bits, options, component_id), sort_keys=True,
                       separators=(",", ":"))
     payload = text.encode()
-    header = _HEADER.pack(RECORD_MAGIC, contract.version, RECORD_KIND_MODULE, RECORD_HEADER_SIZE,
+    extension = struct.pack("<Q", options.nested_density) if options.nested_density else b""
+    header = _HEADER.pack(RECORD_MAGIC, contract.version, RECORD_KIND_MODULE, RECORD_HEADER_SIZE + len(extension),
                           len(payload), int(contract.fingerprint, 16), required_bits)
-    contents = header + bytes(16) + payload
+    contents = header + bytes(16) + extension + payload
     contents += bytes(-len(contents) % 8)
 
     section = gtirb.Section(

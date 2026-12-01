@@ -112,6 +112,11 @@ def main():
         ),
     )
     parser.add_argument(
+        "--nested-density", type=int, choices=range(4), metavar="J",
+        help="Set the nested schedule density (0..3, default 0). Requires --enable-nested-speculation "
+             "and a runtime that supports the requested value.",
+    )
+    parser.add_argument(
         "--disable-indirect-transform",
         action="store_true",
         help="Skip text indirect-branch target markers.",
@@ -145,6 +150,7 @@ def main():
         parser.error("input and output are required")
     try:
         runtime_contract = load_runtime_contract(args.runtime_contract)
+        runtime_contract.check_nested_density(args.nested_density, args.enable_nested_speculation)
     except RuntimeContractError as error:
         sys.exit(f"teapot: {error}")
     if args.rewrite_progress:
@@ -170,6 +176,7 @@ def main():
         enable_port_gadgets=not args.disable_port_gadgets,
         enable_gadget_asan_check=not args.disable_gadget_asan_check,
         enable_nested_speculation=args.enable_nested_speculation,
+        nested_density=args.nested_density,
         aarch64_tag_storage=args.aarch64_tag_storage,
         target_identification=args.target_identification,
         debug_source=args.debug_source,

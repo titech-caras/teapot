@@ -63,6 +63,7 @@ COMPONENT_FIXED = {
     "enable_memlog": "drop --disable-memlog",
     "enable_checkpoints": "drop --disable-checkpoints",
     "enable_nested_speculation": "nested speculation is not supported; drop --enable-nested-speculation",
+    "nested_density": "drop --nested-density",
     "enable_indirect_transform": "drop --disable-indirect-transform",
     "enable_indirect_check": "drop --disable-indirect-check",
     "enable_conditional_branch_relax": "drop --disable-aarch64-relax",

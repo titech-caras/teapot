@@ -145,6 +145,8 @@ class InstrumentationOptions:
     # Internal, training-only API. No CLI/backend activation in this stage.
     enable_fault_training: bool = False
     enable_fault_publishing: bool = False
+    # None distinguishes an omitted option from an explicit zero without nesting.
+    nested_density: Optional[int] = None
 
 
 def runtime_imports(arch, runtime_contract):
