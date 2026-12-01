@@ -50,6 +50,23 @@ class ReplayEffect:
 class TransientDiftReplayMixin:
     REPLAY_SYMBOLS = TextDiftLLVMBase.REPLAY_SYMBOLS | {
         "memory_history_top", "dift_reg_queued_tags", "dift_reg_queue_pending"}
+    # --fault-continue: {input instruction number: scratchpad byte offset of the slot capturing the
+    # address of its memory operand}.  The runtime points a dropped store's slot at a dummy, so its
+    # replay writes the label there instead of the store's shadow, and a continued load's slot at a
+    # zeroed dummy, so its replay reads memory label 0 instead of the faulting address's shadow.
+    fault_continue_slots = None
+    _fc_operands = ()   # the memory operands the instruction being built reads or writes (_build_dift_patch)
+
+    def _load_scratchpad_addr(self, capture_operands, block, inst, inst_offset, mem_operand, *,
+                              capture_metadata=True):
+        slots = self.fault_continue_slots
+        if slots is not None and capture_metadata and mem_operand in self._fc_operands:
+            from teapot.preprocess.fault_continue import input_number
+            number = input_number(block, inst_offset)
+            if number is not None:
+                slots.setdefault(number, self.scratchpad_offset * 8)
+        return super()._load_scratchpad_addr(capture_operands, block, inst, inst_offset, mem_operand,
+                                             capture_metadata=capture_metadata)
 
     def __init__(self, reg_manager, section, decoder, arch, *, dift_layout,
                  insert_memlog=True, memory_policy=None, port_policy=None, extra_policies=(),
@@ -319,10 +336,12 @@ class TransientDiftReplayMixin:
         # Capture allocation and pending state follow the old eager builder.
         # No elided IR is generated until _select_replay has frozen a prefix.
         self._elision_pricing = self.shadow_mapping_enforcement
+        self._fc_operands = tuple(op for op in (kwargs.get('mem_write'), kwargs.get('mem_read')) if op is not None)
         try:
             patch = super()._build_dift_patch(block, inst, inst_offset, regs_read, regs_write, **kwargs)
         finally:
             self._elision_pricing = False
+            self._fc_operands = ()
         recipe = (ReplayRecipe(
             (block, inst, inst_offset, frozenset(regs_read), frozenset(regs_write)), tuple(kwargs.items()),
             capture_start, self.scratchpad_offset, getattr(self, '_queue_apply_requested', True),

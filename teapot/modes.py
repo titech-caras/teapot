@@ -76,7 +76,9 @@ COMPONENT_FIXED = {
     "x64_vector_state": "the vector state is chosen per site; drop --x64-vector-state",
     "enable_fault_publishing": "adaptive fault prechecks are whole-program only; drop --adaptive-fault-precheck",
 }
-COMPONENT_FREE = frozenset({"aarch64_tag_storage", "target_identification", "enable_fault_training"})
+COMPONENT_FREE = frozenset({"aarch64_tag_storage", "target_identification", "enable_fault_training",
+                            "enable_fault_continue", "enable_fault_continue_secret_indirect",
+                            "enable_transient_store_guard", "enable_transient_store_guard_gated"})
 
 
 def validate_options(options, isa: str, *, component: bool = False) -> ModeSpec:
@@ -101,6 +103,13 @@ def validate_options(options, isa: str, *, component: bool = False) -> ModeSpec:
                         f"{', '.join(sorted(known))}")
     if options.aarch64_tag_storage not in TAG_STORAGES[isa]:
         raise ModeError(f"--aarch64-tag-storage={options.aarch64_tag_storage} is only valid for AArch64 modules")
+    if options.enable_fault_continue_secret_indirect and not options.enable_fault_continue:
+        raise ModeError("--fault-continue-secret-indirect requires --fault-continue")
+    if options.enable_transient_store_guard_gated and not options.enable_transient_store_guard:
+        raise ModeError("the gated transient-store guard requires --transient-store-guard")
+    if options.enable_fault_continue and options.enable_fault_publishing:
+        raise ModeError("--fault-continue cannot be combined with --adaptive-fault-precheck: "
+                        "the precheck stub ends the window at a low address instead of faulting")
     if options.enable_fault_publishing and (isa not in ("x64", "aarch64", "riscv64") or
                                           not options.enable_checkpoints or options.debug_source):
         raise ModeError("adaptive fault prechecks require a supported 64-bit ISA, checkpoints and no source-line emission")

@@ -63,7 +63,7 @@ SCHEMA = "libcheckpoint-runtime-contract"
 # Capability names in the bit order of runtime_contract.h.
 CAPABILITIES = ("nested", "aarch64_bti_pac", "dift_runtime", "x64_vector_full", "coverage",
                 "riscv64_float_state", "x64_vector_sse", "x64_vector_avx", "fault_training", "fault_publishing",
-                "shadow_mapping_enforcement", "hashed_nested")
+                "shadow_mapping_enforcement", "hashed_nested", "fault_continue", "transient_store_guard")
 # A compatible pre-enforcement v2 contract remains eager. These facts are
 # required only when the new mode key is present; all fault ABI checks remain.
 SHADOW_MAPPING_ABI = {"shadow_registry.capacity": 64, "shadow_registry.entry_size": 24,
@@ -235,6 +235,10 @@ class RuntimeContract:
             required.add("fault_publishing")
         if options.target_identification == "aarch64-bti-pac":
             required.add("aarch64_bti_pac")
+        if options.enable_fault_continue:
+            required.add("fault_continue")
+        if options.enable_transient_store_guard or options.enable_transient_store_guard_gated:
+            required.add("transient_store_guard")
         if options.enable_nested_speculation:
             required.update(("nested", "hashed_nested"))
         elif "nested" in self.capabilities:
@@ -275,6 +279,10 @@ class RuntimeContract:
                                "TEAPOT_X64_VECTOR_STATE=auto, sse, avx or full"),
             "riscv64_float_state": ("a rollback would not restore the floating-point registers and FCSR; "
                                     "build the runtime with -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON"),
+            "fault_continue": ("the module carries a fault-continue table; build the runtime with "
+                               "-DTEAPOT_ENABLE_FAULT_CONTINUE=ON"),
+            "transient_store_guard": ("the module guards transient stores against runtime metadata; build the "
+                                      "runtime with -DTEAPOT_ENABLE_TRANSIENT_STORE_GUARD=ON"),
         }
         for capability in sorted(required - self.capabilities):
             problems.append(f"capability {capability}: {remedies[capability]}")
@@ -452,11 +460,15 @@ def load_runtime_contract(path) -> RuntimeContract:
     anchor = contract_anchor(version, fingerprint) + ("_hashed" if data["capabilities"].get("hashed_nested") else "")
     _require(data.get("anchor", anchor) == anchor,
              path, "the anchor symbol does not match the fingerprint")
-    names = CAPABILITIES[:11] if "shadow_mapping_enforcement" in abi else CAPABILITIES[:10]
+    names = set(CAPABILITIES[:11] if "shadow_mapping_enforcement" in abi else CAPABILITIES[:10])
     if "hashed_nested" in data["capabilities"]:
-        names = (*names, "hashed_nested")
-    _require(set(data["capabilities"]) == set(names), path,
-             "unknown or missing capabilities: " + ", ".join(sorted(set(data["capabilities"]) ^ set(names))))
+        names.add("hashed_nested")
+    optional = {"fault_continue", "transient_store_guard"}
+    unknown = set(data["capabilities"]) - set(CAPABILITIES)
+    extra = set(data["capabilities"]) - names - optional
+    missing = names - set(data["capabilities"])
+    _require(not unknown and not extra and not missing, path,
+             "unknown or missing capabilities: " + ", ".join(sorted(unknown | extra | missing)))
     capabilities = frozenset(name for name, present in data["capabilities"].items() if present is True)
     if "nested_density_max" in data["runtime"]:
         _require("hashed_nested" in capabilities and data["runtime"]["nested_density_max"] in range(4), path,

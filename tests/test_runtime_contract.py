@@ -599,7 +599,8 @@ class FixtureRegenerationTests(unittest.TestCase):
                         # eager fallback. Current builds add exactly this extension.
                         fixture["abi"].update(SHADOW_MAPPING_ABI, shadow_mapping_enforcement=1)
                         fixture["capabilities"].update(fault_training=False, fault_publishing=False,
-                                                       shadow_mapping_enforcement=True)
+                                                       shadow_mapping_enforcement=True,
+                                                       fault_continue=False, transient_store_guard=False)
                         fixture["runtime"]["signal_installer_coverage"] = 1
                         if nested:
                             fixture["runtime"]["nested_density_max"] = 3
