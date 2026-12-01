@@ -221,6 +221,8 @@ class RuntimeContract:
             required.add("fault_publishing")
         if options.target_identification == "aarch64-bti-pac":
             required.add("aarch64_bti_pac")
+        if options.enable_fault_continue:
+            required.add("fault_continue")
         if options.enable_nested_speculation:
             required.update(("nested", "hashed_nested"))
         elif "nested" in self.capabilities:
@@ -261,6 +263,8 @@ class RuntimeContract:
                                "TEAPOT_X64_VECTOR_STATE=auto, sse, avx or full"),
             "riscv64_float_state": ("a rollback would not restore the floating-point registers and FCSR; "
                                     "build the runtime with -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON"),
+            "fault_continue": ("the module carries a fault-continue table; build the runtime with "
+                               "-DTEAPOT_ENABLE_FAULT_CONTINUE=ON"),
         }
         for capability in sorted(required - self.capabilities):
             problems.append(f"capability {capability}: {remedies[capability]}")

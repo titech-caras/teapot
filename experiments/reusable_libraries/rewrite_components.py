@@ -538,6 +538,10 @@ def main():
     parser.add_argument("--preserve-selected-lifecycle", action="store_true")
     parser.add_argument("--preserve-nonlocal-jumps", action="store_true")
     parser.add_argument("--preserve-weak-imports", action="store_true")
+    parser.add_argument("--fault-continue", action="store_true",
+                        help="complete faulting transient loads with 0 and drop faulting transient stores (default off)")
+    parser.add_argument("--fault-continue-secret-indirect", action="store_true",
+                        help="with --fault-continue, add SecretIndirect for checked attacker-indirect bases")
     parser.add_argument("--allow-executable-weak-callbacks", action="store_true", default=False,
                         help="explicitly retain executable weak callbacks after full binding-closure validation")
     parser.add_argument('--allow-runtime-symbol-lookup', action='store_true', default=False,
@@ -597,7 +601,9 @@ def main():
     args.mode_layout, args.mode_tag_storage = mode['layout'], mode['tag_storage']
     target_for(isa, args.target_identification)
     args.instrumentation_options = InstrumentationOptions(
-        aarch64_tag_storage=mode['tag_storage'], target_identification=args.target_identification)
+        aarch64_tag_storage=mode['tag_storage'], target_identification=args.target_identification,
+        enable_fault_continue=args.fault_continue,
+        enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect)
     # Once, before any cache lookup: a cached component skips the pipeline and
     # with it the rewrite-time check against this runtime.
     from gtirb_rewriting.abi import _ABIS

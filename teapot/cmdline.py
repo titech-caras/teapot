@@ -21,6 +21,12 @@ def main():
     parser.add_argument("--adaptive-fault-precheck", action="store_true",
                         help="Emit validated scalar fault prechecks (requires an ISA-matched publishing runtime; "
                              "single-threaded only). TEAPOT_FAULT_ADAPTATION=0 disables activation at startup.")
+    parser.add_argument("--fault-continue", action="store_true",
+                        help="Complete a faulting transient load with 0 and drop a faulting transient store, "
+                             "as the comparison model's mode 1. Default off; output is byte-identical when off.")
+    parser.add_argument("--fault-continue-secret-indirect", action="store_true",
+                        help="With --fault-continue, also give the 0 SecretIndirect for a checked "
+                             "attacker-indirect base (the model's mode 2). Default off.")
     parser.add_argument('--force-checkpoint-df', action='store_true',
                         help='Save DF at every x64 checkpoint instead of selecting DF-sensitive sites')
     parser.add_argument('--x64-vector-state', choices=('auto', 'xmm0-7', 'sse', 'avx', 'full'),
@@ -178,6 +184,8 @@ def main():
         x64_vector_state=args.x64_vector_state,
         enable_fault_training=args.adaptive_fault_precheck,
         enable_fault_publishing=args.adaptive_fault_precheck,
+        enable_fault_continue=args.fault_continue,
+        enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect,
     )
     refusals = (RuntimeContractError, RuntimeNameError, RiscvProfileError)
     try:

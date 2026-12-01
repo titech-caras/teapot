@@ -145,6 +145,9 @@ class InstrumentationOptions:
     # Internal, training-only API. No CLI/backend activation in this stage.
     enable_fault_training: bool = False
     enable_fault_publishing: bool = False
+    # Rewrite-time fault-continue (both default off; byte-identical output off).
+    enable_fault_continue: bool = False
+    enable_fault_continue_secret_indirect: bool = False
 
 
 def runtime_imports(arch, runtime_contract):
@@ -195,6 +198,8 @@ class TeapotPipeline:
         self.linked_component = linked_component
         self.fault_training_sites = tuple(fault_training_sites)
         self.fault_training_threshold = fault_training_threshold
+        # --fault-continue: {input number: capture slot of a store's address} (lazy_dift).
+        self.fault_continue_slots = {}
         # The libcheckpoint archive this rewrite will be linked with, as
         # teapot.runtime_contract.load_runtime_contract read it.
         self.runtime_contract = runtime_contract
@@ -382,6 +387,7 @@ class TeapotPipeline:
         if self.options.target_identification == "aarch64-bti-pac":
             self.arch.finalize_bti_layout(self)
         fault_sites = None
+        fault_continue_table = None
         if self.options.enable_fault_publishing:
             if self.arch.name == "x64":
                 from teapot.preprocess.fault_windows import add_fault_windows
@@ -391,6 +397,16 @@ class TeapotPipeline:
                 from teapot.preprocess.fault_risc_windows import add_risc_fault_windows
                 fault_sites = add_risc_fault_windows(self.module, self.transient_section, self.local_section_bounds[2:],
                     self.reg_manager, self.arch.name, threshold=self.fault_training_threshold, marker=self.arch.nop_bytes)
+        if self.options.enable_fault_continue:
+            from teapot.preprocess.fault_continue import add_fault_continue_table
+            result = add_fault_continue_table(
+                self.module, self.transient_section, self.decoder, self.arch, self.abi,
+                secret_indirect=self.options.enable_fault_continue_secret_indirect,
+                slots=self.fault_continue_slots)
+            if result is not None:
+                fault_continue_table, site_count, gen_count = result
+                print(f"[teapot] fault-continue sites: {site_count} ({gen_count} instrumentation)",
+                      flush=True)
         self._pin_section_bounds()
         self._verify_target_markers()
         if source_lines is not None:
@@ -409,7 +425,7 @@ class TeapotPipeline:
             _export_static_dso_handle(self.module)
         add_contract_record(self.module, self.runtime_contract, self.contract_requirements, self.options,
                             self.linked_component.component_id if self.linked_component is not None else None,
-                            fault_sites=fault_sites)
+                            fault_sites=fault_sites, fault_continue_table=fault_continue_table)
 
     def runtime_imports(self):
         """The runtime names Teapot's code refers to, which ImportSymbolsPass imports (runtime_imports)."""
@@ -633,6 +649,9 @@ class TeapotPipeline:
             self.text_transient_mapping = copy_section(self.text_section, ".teapot_transient", self.decoder)
         # Before any pass inserts code into the copy: all of it is input now.
         self.arch.mark_transient_input(self.transient_section, self.decoder)
+        if self.options.enable_fault_continue:
+            from teapot.preprocess.fault_continue import mark_inputs
+            mark_inputs(self.transient_section, self.decoder)
         self.text_section_start_symbol, self.text_section_end_symbol = create_section_bounds(
             self.text_section, "text")
         # The local bounds stay in the IR in component mode too, where the
@@ -849,12 +868,15 @@ class TeapotPipeline:
                     dift_layout=self.dift_layout)
         if self.options.enable_dift:
             from teapot.passes.transient.lazy_dift import transient_replay_pass
-            pass_manager.add(transient_replay_pass(
+            replay = transient_replay_pass(
                 self.arch, self.reg_manager, self.transient_section, self.decoder,
                 dift_layout=self.dift_layout, insert_memlog=self.options.enable_memlog,
                 memory_policy=memory_policy, port_policy=port_policy, extra_policies=extra_policies,
                 shadow_mapping_enforcement=self.runtime_contract.shadow_mapping_enforcement,
-                immediate=self.options.eager_transient_dift))
+                immediate=self.options.eager_transient_dift)
+            if self.options.enable_fault_continue:
+                replay.fault_continue_slots = self.fault_continue_slots
+            pass_manager.add(replay)
         else:
             for policy in (memory_policy, port_policy, *extra_policies):
                 if policy is not None:

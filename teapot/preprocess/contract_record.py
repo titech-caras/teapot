@@ -38,8 +38,20 @@ FAULT_SITES_OFFSET = ANCHOR_OFFSET + 8
 RECORD_HEADER_SIZE = FAULT_SITES_OFFSET + 8
 
 
+FAULT_CONTINUE_MAGIC = 0x43465054  # "TPFC"
+FAULT_CONTINUE_KIND = 3
+FAULT_CONTINUE_VERSION = 2
+FAULT_CONTINUE_HEADER = struct.Struct("<IHHIIIIQ")  # magic, version, kind, header, count, flags, reserved, table
+_FAULT_CONTINUE_OPTIONS = ("enable_fault_continue", "enable_fault_continue_secret_indirect")
+
+
 def module_contract(contract, required_bits: int, options, component_id=None) -> dict:
     recorded_options = asdict(options)
+    # Off is the historical contract: omitting the keys keeps emitted objects
+    # byte-identical to the base trees.
+    for name in _FAULT_CONTINUE_OPTIONS:
+        if not recorded_options.get(name):
+            recorded_options.pop(name, None)
     if options.enable_nested_speculation:
         # The emitted contract retains this field for existing hashed binaries.
         recorded_options["nested_policy"] = "hashed"
@@ -71,7 +83,7 @@ def _new_interval(module, section, contents):
 
 
 def add_contract_record(module: gtirb.Module, contract, required_bits: int, options,
-                        component_id=None, *, fault_sites=None) -> gtirb.DataBlock:
+                        component_id=None, *, fault_sites=None, fault_continue_table=None) -> gtirb.DataBlock:
     required = bool(required_bits & (1 << CAPABILITIES.index("fault_training")))
     if required != (fault_sites is not None) or required != options.enable_fault_training:
         raise ValueError("fault table, option and runtime capability disagree")
@@ -85,6 +97,12 @@ def add_contract_record(module: gtirb.Module, contract, required_bits: int, opti
                           len(payload), int(contract.fingerprint, 16), required_bits)
     contents = header + bytes(16) + payload
     contents += bytes(-len(contents) % 8)
+    fault_continue_offset = None
+    if fault_continue_table is not None:
+        fault_continue_offset = len(contents)
+        contents += FAULT_CONTINUE_HEADER.pack(
+            FAULT_CONTINUE_MAGIC, FAULT_CONTINUE_VERSION, FAULT_CONTINUE_KIND,
+            FAULT_CONTINUE_HEADER.size, 0, 0, 0, 0)
 
     section = gtirb.Section(
         name=RECORD_SECTION, module=module,
@@ -95,6 +113,8 @@ def add_contract_record(module: gtirb.Module, contract, required_bits: int, opti
     interval.symbolic_expressions[ANCHOR_OFFSET] = gtirb.SymAddrConst(0, anchor)
     if fault_sites is not None:
         interval.symbolic_expressions[FAULT_SITES_OFFSET] = gtirb.SymAddrConst(0, fault_sites)
+    if fault_continue_offset is not None:
+        interval.symbolic_expressions[fault_continue_offset + 24] = gtirb.SymAddrConst(0, fault_continue_table)
     record = gtirb.Symbol(name=".L__teapot_contract_record", payload=block, module=module)
 
     # The assembler types a .note section as a note from its name.
@@ -111,6 +131,8 @@ def add_contract_record(module: gtirb.Module, contract, required_bits: int, opti
     sizes.data[gtirb.Offset(interval, ANCHOR_OFFSET)] = 8
     if fault_sites is not None:
         sizes.data[gtirb.Offset(interval, FAULT_SITES_OFFSET)] = 8
+    if fault_continue_offset is not None:
+        sizes.data[gtirb.Offset(interval, fault_continue_offset + 24)] = 8
     sizes.data[gtirb.Offset(note_interval, len(note_header))] = 8
     alignment = module.aux_data.setdefault(
         "alignment", gtirb.AuxData(type_name="mapping<UUID,uint64_t>", data={}))
