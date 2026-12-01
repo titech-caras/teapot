@@ -7,7 +7,7 @@ import unittest
 import capstone
 import gtirb
 from gtirb_functions import Function
-from gtirb_rewriting import Assembler, PassManager, X86Syntax
+from gtirb_rewriting import Assembler, Patch, PassManager, X86Syntax
 from teapot.liveness import LiveRegisterManager
 from teapot.utils.decoder import CachedGtirbInstructionDecoder
 from teapot.arch.decoders import x64_decoder
@@ -15,6 +15,7 @@ from teapot.arch.decoders import x64_decoder
 from teapot.arch import AArch64Architecture, RISCV64Architecture, X64Architecture
 from teapot.passes.common.asan_stack_pass import AsanStackPass
 from teapot.passes.common.canary_slot_analysis import CanarySlotAnalysis, UnsupportedCanarySlot
+from teapot.passes.mixins import RegInstAwarePassMixin, VisitorPassMixin
 from teapot.passes.preprocessing.import_symbols_pass import ImportSymbolsPass
 from test_live_register_preservation import make_module
 from runtime_contract_support import fixture_layout
@@ -30,6 +31,30 @@ X64_GCC = ["push rbx\nsub rsp, 0x20\nmov rax, qword ptr fs:[0x28]\nmov qword ptr
            "mov rdx, qword ptr [rsp+0x18]\nsub rdx, qword ptr fs:[0x28]\njne 1f\n1:",
            "add rsp, 0x20\npop rbx\nret", "call rax"]
 X64_GCC_EDGES = [(0, 1, FALL), (0, 2, BRANCH), (1, None, RETURN), (2, None, CALL)]
+
+
+class ScratchProbePass(VisitorPassMixin, RegInstAwarePassMixin):
+    """A later pass of the same round taking one scratch register before each given instruction,
+    as the x64 text DIFT pass does before each pop to record its stack address."""
+
+    def __init__(self, reg_manager, decoder, arch, points):
+        RegInstAwarePassMixin.__init__(self, reg_manager, decoder)
+        self.arch, self.points, self.taken = arch, points, {}
+
+    def begin_module(self, module, functions, rewriting_ctx):
+        VisitorPassMixin.begin_module(self, module, functions, rewriting_ctx)
+        function = next(iter(functions))
+        self.reg_manager.analyze(function)
+        for block, index in self.points:
+            free = self.reg_manager._free_registers_ordered(function, block, index)
+            self.taken[block, index] = free[0].name if free else None
+
+            @self.arch.constraints(scratch_registers=1)
+            def patch(ctx):
+                return f"lea {ctx.scratch_registers[0]}, [rsp]"
+            patch = self.allocate_registers(function, block, index)(patch)
+            offset = sum(inst.size for inst in list(self.decoder.get_instructions(block))[:index])
+            self.insert_at(block, offset, Patch.from_function(patch))
 
 
 class CanarySlotTests(unittest.TestCase):
@@ -321,6 +346,44 @@ class CanarySlotTests(unittest.TestCase):
         writes = [i for i, line in enumerate(text) if line.startswith("sb ")]
         self.assertEqual([text[i - 1].split(", ")[-1] for i in writes], ["0xff", "0", "0xff", "0"])
         self.assertTrue(writes[1] < reload < writes[2] < check < writes[3] < teardown)
+
+    def test_final_clear_base_stays_allocated_to_the_slot(self):
+        # x64 rbp is an allocatable scratch register. A frame-pointer epilogue reads rbp last in
+        # `lea rsp`, so the lift calls it dead on the callee-saved pops before `pop rbp`, where the
+        # final clear reads it. A later pass of the round must not take rbp in between: opus
+        # alg_unquant (r7) had `lea rbp, [rsp]` before `pop r15` from text DIFT, and the clear then
+        # unpoisoned the granule below the slot, leaving the slot's 0xff behind the frame.
+        arch = X64Architecture()
+        chunks = ["push rbp\nmov rbp, rsp\npush r15\npush r14\nsub rsp, 0x10\n"
+                  "mov rax, qword ptr fs:[0x28]\nmov qword ptr [rbp-0x18], rax\n"
+                  "mov rax, qword ptr fs:[0x28]\ncmp rax, qword ptr [rbp-0x18]\njne 1f\n1:",
+                  "lea rsp, [rbp-0x10]\npop r14\npop r15\npop rbp\nret", "call rax"]
+        self.assertEqual(self.sites(arch, chunks, X64_GCC_EDGES),
+                         [(0, 7, "rbp", -0x18, True), (0, 8, "rbp", -0x18, False), (0, 9, "rbp", -0x18, True),
+                          (1, 3, "rbp", -0x18, False)])
+        ir, module, blocks, _, decoder, abi = self.make_function(arch, chunks, X64_GCC_EDGES)
+        names = list(module.aux_data["liveRegisterNames"].data)
+        everything = (1 << len(names)) - 1
+        without_rbp = everything & ~(1 << names.index("rbp"))
+        # The lift's masks: rbp is the only dead scratch register on the pops (r14 and r15 are kept
+        # live, so a free register there can only be rbp).
+        epilogue = list(decoder.get_instructions(blocks[1]))
+        for inst, mask in zip(epilogue, (everything, without_rbp, without_rbp, without_rbp, everything)):
+            module.aux_data["liveRegisterSets"].data[gtirb.Offset(blocks[1], inst.address - blocks[1].address)] = mask
+        manager = LiveRegisterManager(module, abi, decoder)
+        window = [(blocks[0], 9)] + [(blocks[1], index) for index in range(4)]  # re-poison .. final clear
+        probe = ScratchProbePass(manager, decoder, arch, window)
+        passes = PassManager()
+        passes.add(ImportSymbolsPass(arch.checkpoint_lib_symbols()))
+        passes.add(AsanStackPass(manager, blocks[0].section, decoder, arch, False,
+                                 dift_layout=fixture_layout(arch.name)))
+        passes.add(probe)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            passes.run(ir)
+        self.assertIn("canary-slot poisoning .text: instrumented=1, sites=4", output.getvalue())
+        taken = {(blocks.index(block), index): name for (block, index), name in probe.taken.items()}
+        self.assertNotIn("rbp", taken.values(), taken)
 
 
 if __name__ == "__main__":

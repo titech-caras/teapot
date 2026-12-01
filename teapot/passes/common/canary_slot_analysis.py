@@ -49,6 +49,11 @@ class CanarySlotAnalysis:
     A function is instrumented only if no path from its entry leaves it, by
     return or by a transfer out of its blocks, with the slot still poisoned,
     and every such clear runs only where the slot is poisoned again.
+    The final clear reads the base after the code's own last read of it, where
+    the lift's liveness can call it dead (x64 rbp before `pop rbp`, behind the
+    callee-saved pops), so `live_bases` names, per (block, instruction index),
+    the base each re-poisoned slot needs intact there: the pass keeps it live
+    so that no later patch allocates it as a scratch register.
     """
 
     def __init__(self, arch, decoder):
@@ -61,6 +66,7 @@ class CanarySlotAnalysis:
         self.callee_saved = {arch.register_from_name(self.abi, name) for name in _CALLEE_SAVED[arch.name]}
 
     def analyze(self, function):
+        self.live_bases = {}
         blocks = set(function.get_all_blocks())
         entries = set(function.get_entry_blocks())
         instructions = {block: tuple(self.decoder.get_instructions(block)) for block in blocks}
@@ -245,6 +251,9 @@ class CanarySlotAnalysis:
             states, decoded = states_in[block], instructions[block]
             block_stores, block_checks = stores.get(block, {}), checks.get(block, {})
             for index, inst in enumerate(decoded):
+                for state in states:
+                    if isinstance(state, tuple):
+                        self.live_bases.setdefault((block, index), set()).add(state[0])
                 writes = self.arch.access_registers(self.abi, inst, 1)
                 last = index == len(decoded) - 1
                 call = self.abi.is_call_instruction(inst)

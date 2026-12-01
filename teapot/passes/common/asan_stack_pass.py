@@ -53,19 +53,27 @@ class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
         unpoison precedes the check's reload and its policy check."""
         if self.tag_storage != ASAN_TAG_STORAGE_SHADOW:
             return
+        analysis = CanarySlotAnalysis(self.arch, self.decoder)
         try:
-            sites = CanarySlotAnalysis(self.arch, self.decoder).analyze(function)
+            sites = analysis.analyze(function)
         except UnsupportedReturnSlot as error:
             self.canary_coverage["unsupported"] += 1
             self.canary_unsupported_reasons[str(error)] += 1
             return
         if sites:
-            self._insert_slot_sites(function, sites)
+            self._insert_slot_sites(function, sites, analysis.live_bases)
             self.canary_coverage["instrumented"] += 1
             self.canary_coverage["sites"] += len(sites)
 
-    def _insert_slot_sites(self, function: Function, sites):
+    def _insert_slot_sites(self, function: Function, sites, live_bases=None):
         self.reg_manager.analyze(function)
+        # From a reload to its final clear the slot is named by the reload's base. Keep an
+        # allocatable base (x64 rbp) live there, before this round's later passes allocate:
+        # otherwise a patch on the callee-saved pops before `pop rbp` may take rbp as a free
+        # scratch, and the clear then unpoisons the wrong granule.
+        allocatable = set(self.reg_manager.abi._scratch_registers())
+        for (block, index), bases in (live_bases or {}).items():
+            self.reg_manager.add_live_registers(function, block, index, bases & allocatable)
         for site in sites:
             self.reg_manager.add_live_registers(function, site.block, site.instruction_index, {site.base})
             patch = self.arch.asan_stack_patch(
