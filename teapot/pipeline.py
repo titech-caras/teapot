@@ -193,13 +193,16 @@ class TeapotPipeline:
     def __init__(self, ir: gtirb.IR, dift_layout_name=None,
                  options: InstrumentationOptions = InstrumentationOptions(), *,
                  linked_component=None, runtime_contract=None, fault_training_sites=(), fault_training_threshold=2,
-                 riscv_profile="lp64d", narrow_table_candidates=None):
+                 riscv_profile="lp64d", narrow_table_candidates=None, narrow_table_leave_unclaimed=()):
         self.ir = ir
         self.dift_layout_name = dift_layout_name
         self.options = options
         if narrow_table_candidates is not None and not options.aarch64_narrow_table_islands:
             raise ValueError('--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands')
         self.narrow_table_candidates = narrow_table_candidates
+        if narrow_table_leave_unclaimed and narrow_table_candidates is None:
+            raise ValueError('leave_unclaimed_fields requires --aarch64-narrow-table-islands-assume-unproved')
+        self.narrow_table_leave_unclaimed = frozenset(narrow_table_leave_unclaimed)
         self.linked_component = linked_component
         self.fault_training_sites = tuple(fault_training_sites)
         self.fault_training_threshold = fault_training_threshold
@@ -262,7 +265,8 @@ class TeapotPipeline:
             if self.arch.name != 'aarch64':
                 raise ValueError('--aarch64-narrow-table-islands requires AArch64')
             from teapot.arch.aarch64.narrow_islands import NarrowTableIslands
-            self.narrow_table_islands = NarrowTableIslands(self.arch.MAGIC_WORDS, self.narrow_table_candidates)
+            self.narrow_table_islands = NarrowTableIslands(self.arch.MAGIC_WORDS, self.narrow_table_candidates,
+                                                           self.narrow_table_leave_unclaimed)
             object.__setattr__(self.arch, "narrow_table_islands", self.narrow_table_islands)
         object.__setattr__(self.arch, "assume_private_jump_tables", self.options.assume_private_jump_tables)
         object.__setattr__(self.arch, "hashed_nested", self.options.enable_nested_speculation)

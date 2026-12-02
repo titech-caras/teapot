@@ -5,7 +5,7 @@ import logging
 import sys
 
 import gtirb
-from teapot.arch.aarch64.narrow_islands import add_assumed_islands_option, candidates_for_lift
+from teapot.arch.aarch64.narrow_islands import add_assumed_islands_option, candidates_for_lift, unclaimed_fields_for_lift
 
 from teapot.configs.runtime import ASAN_TAG_STORAGES, ASAN_TAG_STORAGE_SHADOW
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline
@@ -191,7 +191,9 @@ def main():
     try:
         pipeline = TeapotPipeline(ir, args.dift_layout, options, runtime_contract=runtime_contract,
                                   riscv_profile=args.riscv_profile, narrow_table_candidates=candidates_for_lift(
-                                      args.aarch64_narrow_table_islands_assume_unproved, args.input))
+                                      args.aarch64_narrow_table_islands_assume_unproved, args.input),
+                                  narrow_table_leave_unclaimed=unclaimed_fields_for_lift(
+                                      args.aarch64_narrow_table_islands_assume_unproved))
         pipeline.run()
     except refusals as error:
         sys.exit(f"teapot: {error}")

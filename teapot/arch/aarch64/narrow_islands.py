@@ -19,7 +19,9 @@ from teapot.utils.misc import symbol_address
 def add_assumed_islands_option(parser):
     parser.add_argument('--aarch64-narrow-table-islands-assume-unproved', metavar='CANDIDATES.json',
                         type=lambda path: json.loads(Path(path).read_text()),
-                        help='Test the listed unproved extents on their exact original lift. Requires islands.')
+                        help='Test the listed unproved extents on their exact original lift. Requires islands. '
+                             'An optional "leave_unclaimed_fields" list names residual scaled fields that keep '
+                             "DDisasm's expression instead of being refused.")
 
 
 def candidates_for_lift(manifest, path):
@@ -29,6 +31,16 @@ def candidates_for_lift(manifest, path):
         if hashlib.file_digest(stream, 'sha256').hexdigest() != manifest['lift_sha256']:
             raise ValueError('AArch64 narrow-table candidate manifest belongs to another lift')
     return manifest['lookups']
+
+
+def unclaimed_fields_for_lift(manifest):
+    """Opt-in "leave_unclaimed_fields" of a manifest already bound to its lift by candidates_for_lift.
+
+    Addresses are those the islands pass reports in its refusal, i.e. after widening. Each listed field must be an
+    unclaimed scaled field of the module; it keeps the expression DDisasm emitted. Unlisted fields still refuse."""
+    if manifest is None:
+        return frozenset()
+    return frozenset(int(address, 16) for address in manifest.get('leave_unclaimed_fields') or ())
 
 
 @dataclass
@@ -43,9 +55,11 @@ class Table:
 
 
 class NarrowTableIslands(Pass):
-    def __init__(self, markers, candidates=None):
+    def __init__(self, markers, candidates=None, leave_unclaimed=()):
         self.markers = tuple(markers)
         self.candidates = candidates or {}
+        self.leave_unclaimed = frozenset(leave_unclaimed)
+        self.left_unclaimed = []
         self.waivers = {}
         self.insertions = []
         self.groups = []
@@ -220,11 +234,25 @@ class NarrowTableIslands(Pass):
 
         # Account for every residual scaled field, including those that had no
         # recognized consumer. A symbolic run alone does not prove an extent.
-        for run in widening._tables(module).values():
-            for pos, _ in run['entries']:
-                if (run['interval'],pos) not in claimed:
-                    raise ValueError(f'AArch64 narrow table refused at {run["interval"].address+pos:#x}: '
-                                     'no proved bounded lookup covers this field')
+        residual = [(run['interval'].address+pos, run['width'], expr) for run in widening._tables(module).values()
+                    for pos, expr in run['entries'] if (run['interval'],pos) not in claimed]
+        unlisted = [address for address, _, _ in residual if address not in self.leave_unclaimed]
+        if unlisted:
+            more = (f' ({len(unlisted)} unclaimed fields: ' + ', '.join(map(hex, unlisted[:32])) +
+                    (', ...' if len(unlisted) > 32 else '') + ')') if len(unlisted) > 1 else ''
+            raise ValueError(f'AArch64 narrow table refused at {unlisted[0]:#x}: '
+                             'no proved bounded lookup covers this field' + more)
+        stale = sorted(self.leave_unclaimed - {address for address, _, _ in residual})
+        if stale:
+            raise ValueError('AArch64 narrow table: listed unclaimed fields are not residual scaled fields: ' +
+                             ', '.join(map(hex, stale)))
+        for address, width, expr in residual:
+            # Explicit opt-in (manifest leave_unclaimed_fields): keep DDisasm's expression.
+            record = dict(field=hex(address), width=width, target=hex(symbol_address(expr.symbol1)),
+                          base=hex(symbol_address(expr.symbol2)))
+            self.left_unclaimed.append(record)
+            print('[teapot] WARNING left unclaimed AArch64 narrow field as lifted ' +
+                  json.dumps(record, sort_keys=True), flush=True)
         if not records:
             return
 

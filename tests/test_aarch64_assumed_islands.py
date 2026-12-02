@@ -5,7 +5,8 @@ import unittest
 
 import gtirb
 
-from teapot.arch.aarch64.narrow_islands import NarrowTableIslands
+from teapot.arch.aarch64.architecture import AArch64Architecture
+from teapot.arch.aarch64.narrow_islands import NarrowTableIslands, unclaimed_fields_for_lift
 from teapot.passes.preprocessing.widen_aarch64_byte_jump_tables_pass import WidenAArch64ByteJumpTablesPass
 import test_aarch64_narrow_islands as fixtures
 
@@ -55,3 +56,75 @@ class AssumedIslandsTests(unittest.TestCase):
                             for e in owner.outgoing_edges))
         self.assertEqual(islands.waivers[lookup.load]['waived'], ['original_block_start'])
         self.assertEqual(islands.waivers[lookup.load]['split'], hex(target))
+
+
+class LeaveUnclaimedFieldsTests(unittest.TestCase):
+    """Opt-in manifest key leave_unclaimed_fields: listed residual scaled fields keep DDisasm's expression."""
+
+    @staticmethod
+    def residual_fixture(offsets=(2,)):
+        # DDisasm extends the table's symbolic run past its guarded extent (two entries) over
+        # following bytes, as in libpcre2-8 0x10f00 (17 guarded entries, run over 3 padding bytes).
+        _, module, data, cases = fixtures.NarrowIslandTests().fixture()
+        base = data.symbolic_expressions[1].symbol2
+        sizes = module.aux_data['symbolicExpressionSizes'].data
+        for offset in offsets:
+            data.symbolic_expressions[offset] = gtirb.SymAddrAddr(4, 0, base, base)
+            sizes[gtirb.Offset(data, offset)] = 1
+        return module, data
+
+    @staticmethod
+    def apply(module, islands):
+        from unittest.mock import patch
+        with patch.object(WidenAArch64ByteJumpTablesPass, '_validate_base_uses',
+                          side_effect=ValueError('unproved byte jump-table base exit')), \
+                contextlib.redirect_stdout(io.StringIO()) as log:
+            WidenAArch64ByteJumpTablesPass(islands=islands).end_module(module, [])
+        return log.getvalue()
+
+    def test_default_refuses_residual_field(self):
+        module, data = self.residual_fixture()
+        with self.assertRaisesRegex(ValueError, f'refused at {data.address + 2:#x}: no proved bounded lookup '
+                                                'covers this field$'):
+            self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS))
+
+    def test_refusal_lists_every_unlisted_field(self):
+        module, data = self.residual_fixture((2, 3))
+        a, b = data.address + 2, data.address + 3
+        with self.assertRaisesRegex(ValueError, f'refused at {a:#x}: .* \\(2 unclaimed fields: {a:#x}, {b:#x}\\)'):
+            self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS))
+        module, data = self.residual_fixture((2, 3))
+        with self.assertRaisesRegex(ValueError, f'refused at {b:#x}: no proved bounded lookup covers this field$'):
+            self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {a}))
+
+    def test_listed_field_keeps_lifted_expression(self):
+        module, data = self.residual_fixture()
+        field = data.address + 2
+        kept = data.symbolic_expressions[2]
+        islands = NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {field})
+        log = self.apply(module, islands)
+        self.assertIs(data.symbolic_expressions[2], kept)
+        self.assertEqual(islands.left_unclaimed, [dict(field=hex(field), width=1,
+                                                       target=hex(kept.symbol1.referent.address),
+                                                       base=hex(kept.symbol2.referent.address))])
+        self.assertIn('WARNING left unclaimed AArch64 narrow field as lifted', log)
+        # The guarded table itself is still islanded: both of its fields now name island labels.
+        for pos in (0, 1):
+            self.assertTrue(data.symbolic_expressions[pos].symbol1.name.startswith('.L__teapot_island_body_'))
+
+    def test_stale_listed_field_is_refused(self):
+        module, data = self.residual_fixture()
+        listed = {data.address + 2, data.address + 4}
+        with self.assertRaisesRegex(ValueError, f'not residual scaled fields: {data.address + 4:#x}$'):
+            self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, listed))
+        module, data = self.residual_fixture()
+        with self.assertRaisesRegex(ValueError, f'not residual scaled fields: {data.address + 1:#x}$'):
+            # A claimed table field is not residual either.
+            self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {data.address + 1,
+                                                                                    data.address + 2}))
+
+    def test_manifest_key(self):
+        self.assertEqual(unclaimed_fields_for_lift(None), frozenset())
+        self.assertEqual(unclaimed_fields_for_lift(dict(lookups={})), frozenset())
+        self.assertEqual(unclaimed_fields_for_lift(dict(lookups={}, leave_unclaimed_fields=['0x36ad1', '0x36AD2'])),
+                         frozenset({0x36ad1, 0x36ad2}))

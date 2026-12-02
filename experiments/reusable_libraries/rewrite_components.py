@@ -37,7 +37,7 @@ from teapot.configs.blacklist import is_blacklisted_function_name
 from teapot.configs.runtime import ROB_LEN, SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.arch import get_arch, module_isa_name
-from teapot.arch.aarch64.narrow_islands import add_assumed_islands_option, candidates_for_lift
+from teapot.arch.aarch64.narrow_islands import add_assumed_islands_option, candidates_for_lift, unclaimed_fields_for_lift
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
 from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
@@ -377,10 +377,13 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
                               narrow_table_candidates=candidates,
+                              narrow_table_leave_unclaimed=unclaimed_fields_for_lift(
+                                  manifest if candidates is not None else None),
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
     started = time.monotonic()
     pipeline.run()
     waivers = list(pipeline.narrow_table_islands.waivers.values()) if candidates else []
+    left_unclaimed = list(pipeline.narrow_table_islands.left_unclaimed) if candidates is not None else []
     rewrite_seconds = time.monotonic() - started
     if pipeline.reg_manager.analysis_source != "ddisasm":
         raise RuntimeError("component liveness unexpectedly fell back to Python")
@@ -480,6 +483,8 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "files": {name: sha(directory / name) for name in recorded}}
     if waivers:
         result['aarch64_narrow_table_waivers'] = sorted(waivers, key=lambda w: int(w['load'], 16))
+    if left_unclaimed:
+        result['aarch64_narrow_table_left_unclaimed'] = left_unclaimed
     dump(directory / "component.json", result)
     return result
 
