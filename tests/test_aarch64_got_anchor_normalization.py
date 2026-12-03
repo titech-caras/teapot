@@ -45,6 +45,14 @@ unsigned long provider_value = 21;
 extern unsigned long got_read(void);
 int main(void) { unsigned long value = got_read(); printf("%lu\\n", value); return value != 42; }
 """
+DEFINED_PROVIDER = """
+.data
+.balign 8
+.globl provider_value
+.type provider_value,%object
+provider_value: .xword 21
+.size provider_value,8
+"""
 
 
 @contextmanager
@@ -71,16 +79,17 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         return result
 
-    def fixture(self, root, extra=""):
-        (root / "input.S").write_text(ASM.format(extra=extra))
-        (root / "main.c").write_text(MAIN)
+    def fixture(self, root, extra="", *, defined=False):
+        (root / "input.S").write_text(ASM.format(extra=extra) + (DEFINED_PROVIDER if defined else ""))
+        (root / "main.c").write_text(MAIN.replace("unsigned long provider_value = 21;\n", "") if defined else MAIN)
         cc = "aarch64-linux-gnu-gcc"
         self.stage(root, "COMPILE-DSO", [cc, "-B/usr/lib/llvm-18/bin/", "-fuse-ld=lld",
             "-shared", "-nostdlib", "-g", "-Wl,-z,separate-code", "-Wl,-soname,libanchor.so",
             root / "input.S", "-o", root / "libanchor.so"])
         item = inspect(root / "libanchor.so", "selected")
         self.assertEqual([row[1] for row in item["aarch64_got_relocations"]], [1025])
-        self.assertTrue(item["aarch64_got_relocations"][0][4])
+        self.assertEqual(item["aarch64_got_relocations"][0][4], not defined)
+        self.assertEqual(bool(item["aarch64_got_relocations"][0][5]), defined)
         (root / "loader-relocations.json").write_text(json.dumps(item["aarch64_got_relocations"]) + "\n")
         self.stage(root, "LINK-MAIN", [cc, "-g", "-no-pie", "-rdynamic", root / "main.c",
             "-L" + str(root), "-lanchor", "-o", root / "main"])
@@ -98,8 +107,14 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
         return ir, prefix, baseline
 
     def test_real_adr_got_load_prints_links_and_runs(self):
-        with artifact_directory("positive") as root:
-            ir, prefix, baseline = self.fixture(root)
+        self.check_roundtrip(defined=False)
+
+    def test_real_adr_got_load_of_defined_object(self):
+        self.check_roundtrip(defined=True)
+
+    def check_roundtrip(self, *, defined):
+        with artifact_directory("defined" if defined else "positive") as root:
+            ir, prefix, baseline = self.fixture(root, defined=defined)
             normalization = NormalizeAArch64GotAnchorsPass(GtirbInstructionDecoder(ir.modules[0].isa))
             manager = PassManager()
             manager.add(normalization)

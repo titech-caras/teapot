@@ -38,7 +38,7 @@ def fixture():
         ({}, {"libprovider.so": {2: "PROVIDER_1"}}, {imported: (2, False)}),
         "tuple<mapping<uint16_t,tuple<sequence<string>,uint16_t>>,mapping<string,mapping<uint16_t,string>>,mapping<UUID,tuple<uint16_t,bool>>>")
     item = {"path": "/fixture/libcaller.so", "machine": "EM_AARCH64", "role": "selected",
-        "soname": "libcaller.so", "aarch64_got_relocations": [(0x2008, 1025, "provider_value", 0, True)],
+        "soname": "libcaller.so", "aarch64_got_relocations": [(0x2008, 1025, "provider_value", 0, True, 0)],
         "resolve_selected_versions": True}
     record_got_relocations(module, item)
     return module, item, imported
@@ -74,8 +74,8 @@ class VersionedGotIdentityTests(unittest.TestCase):
     def test_wrong_loader_name_still_refuses(self):
         module, item, imported = fixture()
         facts = module.aux_data[GOT_RELOCATIONS].data
-        for offset, (kind, name, addend, undefined) in list(facts.items()):
-            facts[offset] = (kind, 'different_import', addend, undefined)
+        for offset, (kind, name, addend, undefined, address) in list(facts.items()):
+            facts[offset] = (kind, 'different_import', addend, undefined, address)
         resolve_selected_symbol_versions(module, item, {"libprovider.so"})
         with self.assertRaisesRegex(ValueError, 'A64_GOT_FORWARDING_MISMATCH'):
             self.normalize(module)
@@ -86,6 +86,19 @@ class VersionedGotIdentityTests(unittest.TestCase):
         other = gtirb.Symbol('other_import', payload=gtirb.ProxyBlock(module=module), module=module)
         data.symbolic_expressions[8] = gtirb.SymAddrConst(0, other)
         resolve_selected_symbol_versions(module, item, {"libprovider.so"})
+        with self.assertRaisesRegex(ValueError, 'A64_GOT_FORWARDING_MISMATCH'):
+            self.normalize(module)
+
+    def test_defined_glob_dat_requires_the_original_object(self):
+        module, item, symbol = fixture()
+        section = gtirb.Section(name=".data", module=module)
+        data = gtirb.ByteInterval(address=0x3000, section=section, contents=bytes(16))
+        symbol.referent = gtirb.DataBlock(size=8, byte_interval=data)
+        module.aux_data["elfSymbolInfo"].data[symbol] = (8, "OBJECT", "GLOBAL", "DEFAULT", 3)
+        item["aarch64_got_relocations"] = [(0x2008, 1025, symbol.name, 0, False, 0x3000)]
+        record_got_relocations(module, item)
+        self.assertEqual(len(self.normalize(module).calls), 2)
+        symbol.referent = gtirb.DataBlock(size=8, offset=8, byte_interval=data)
         with self.assertRaisesRegex(ValueError, 'A64_GOT_FORWARDING_MISMATCH'):
             self.normalize(module)
 

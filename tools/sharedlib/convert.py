@@ -537,12 +537,12 @@ def resolve_selected_symbol_versions(module, item, selected_sonames):
     from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import GOT_RELOCATIONS
     got = module.aux_data.get(GOT_RELOCATIONS)
     if got is not None:
-        for offset, (kind, name, addend, imported) in list(got.data.items()):
+        for offset, (kind, name, addend, imported, defined_address) in list(got.data.items()):
             stored = offset.element_id.symbolic_expressions.get(offset.displacement)
             if isinstance(stored, gtirb.SymAddrConst) and stored.symbol in renamed_imports:
                 original, alias = renamed_imports[stored.symbol]
                 if imported and name == original:
-                    got.data[offset] = (kind, alias, addend, imported)
+                    got.data[offset] = (kind, alias, addend, imported, defined_address)
     for name, symbol in defaults:
         existing = list(module.symbols_named(name))
         if existing:
@@ -1598,10 +1598,20 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                         got is not None and got['sh_addr'] <= relocation['r_offset']
                         and relocation['r_offset'] + 8 <= got['sh_addr'] + got['sh_size']
                         for got in (elf.get_section_by_name('.got'), elf.get_section_by_name('.got.plt'))):
-                    symbol = dynsym.get_symbol(relocation['r_info_sym'])
+                    symbol_index = relocation['r_info_sym']
+                    symbol = dynsym.get_symbol(symbol_index)
+                    versions = elf.get_section_by_name('.gnu.version')
+                    version = versions.get_symbol(symbol_index)['ndx'] if versions is not None else 'VER_NDX_GLOBAL'
+                    defined_address = 0
+                    if (rtype == 1025 and isinstance(symbol['st_shndx'], int)
+                            and symbol['st_info']['type'] == 'STT_OBJECT'
+                            and symbol['st_info']['bind'] in ('STB_GLOBAL', 'STB_WEAK')
+                            and symbol['st_other']['visibility'] == 'STV_DEFAULT'
+                            and version in ('VER_NDX_GLOBAL', 1)):
+                        defined_address = symbol['st_value']
                     result['aarch64_got_relocations'].append((
                         relocation['r_offset'], rtype, symbol.name, relocation.entry.get('r_addend', 0),
-                        symbol['st_shndx'] == 'SHN_UNDEF'))
+                        symbol['st_shndx'] == 'SHN_UNDEF', defined_address))
         result['relocation_types'] = dict(counts)
         result['static_relocation_types'] = dict(static_counts)
         address_names = {}
