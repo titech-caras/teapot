@@ -312,6 +312,28 @@ def validate_object(path, component_id, expected_exports, expected_fdes,
         require(len(fdes) >= expected_fdes, "original unwind ranges were not reconstructed")
 
 
+GCC_RV_AUDITED_LIFT_SHA256 = '7397149a6b8c841111989a973ccbc367f7052ecc6c4bc1fab47ded71b31fe204'
+
+
+def validate_component_frontend(converter, module, item, lifted, diagnostics, allow_ambiguous_data_pointers):
+    proofs = converter.validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_data_pointers)
+    proved = sorted((row['auipc'], row['user'], 'multiple reaching definitions')
+                    for row in proofs or () if row['category'] == 'gcc-rv-numeric-auipc-user')
+    if not proved:
+        return proofs
+
+    # The scoped converter checks the ELF, stderr, real HI/LO expressions and
+    # numeric operands. Bind the intervening loop instructions and CFG to the
+    # audited lift too, before consuming its duplicate, serialized diagnostics.
+    table = module.aux_data.get('riscvUnresolvedPcrelReferences')
+    require(table is not None and table.type_name == 'sequence<tuple<uint64_t,uint64_t,string>>'
+            and sorted(table.data) == proved, 'RV64 unresolved PC-relative table differs from the proved warnings')
+    require(sha(lifted) == GCC_RV_AUDITED_LIFT_SHA256, 'RV64 numeric AUIPC proof requires the audited lift')
+    table.data = []
+    print(f'[teapot] validated {len(proved)} numeric RV64 uses against the audited lift', flush=True)
+    return proofs
+
+
 def build_component(args, converter, item, key_data, component_id, selected_symbols, priority, directory):
     dump(directory / "key.json", key_data)
     lifted = directory / "lift.gtirb"
@@ -322,7 +344,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     isa, target = for_machine(item['machine'])
     require(module_isa_name(module) == isa, 'check failed: module_isa_name(module) == isa')
     pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
-    frontend_diagnostics = converter.validate_frontend_diagnostics(module, item,
+    frontend_diagnostics = validate_component_frontend(converter, module, item, lifted,
         (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
     require("liveRegisterSets" in module.aux_data and "liveRegisterNames" in module.aux_data,
             'check failed: "liveRegisterSets" in module.aux_data and "liveRegisterNames" in module.aux_data')

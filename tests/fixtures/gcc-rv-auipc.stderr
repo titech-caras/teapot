@@ -1,0 +1,86 @@
+Building the initial gtirb representation [   37s]
+Processing module: cc1_r_base.eval_riscv64
+    disassembly              load [   28s]    compute [ 3h13m]  transform WARNING: Moving symbol to first block of section: $d.35
+WARNING: Moving symbol to first block of section: $d.29
+WARNING: Moving symbol to first block of section: $d.48
+WARNING: Moving symbol to first block of section: $d.46
+WARNING: Moving symbol to first block of section: $d.59
+WARNING: Moving symbol to first block of section: $d.59
+WARNING: Moving symbol to first block of section: $d.35
+WARNING: Moving symbol to first block of section: $d.42
+WARNING: Moving symbol to first block of section: $d.39
+WARNING: Moving symbol to first block of section: $d.33
+WARNING: Moving symbol to first block of section: $d.17
+WARNING: Moving symbol to first block of section: $d.22
+WARNING: Moving symbol to first block of section: $d.24
+WARNING: Moving symbol to first block of section: $d.17
+WARNING: Moving symbol to first block of section: $d.20
+WARNING: Moving symbol to first block of section: $d.21
+WARNING: Moving symbol to first block of section: $d.20
+WARNING: Moving symbol to first block of section: $d.26
+WARNING: Moving symbol to first block of section: $d.90
+WARNING: Moving symbol to first block of section: $d.130
+WARNING: Moving symbol to first block of section: $d.53
+WARNING: Moving symbol to first block of section: $d.141
+WARNING: Moving symbol to first block of section: $d.121
+WARNING: Moving symbol to first block of section: $d.41
+WARNING: Moving symbol to first block of section: $d.14
+WARNING: Moving symbol to first block of section: $d.40
+WARNING: Moving symbol to first block of section: $d.37
+WARNING: Moving symbol to first block of section: $d.30
+WARNING: Moving symbol to first block of section: $d.26
+WARNING: Moving symbol to first block of section: $d.35
+WARNING: Moving symbol to first block of section: $d.19
+WARNING: Moving symbol to first block of section: $d.11
+WARNING: Moving symbol to first block of section: $d.9
+WARNING: Moving symbol to first block of section: $d.28
+WARNING: Moving symbol to first block of section: $d.26
+WARNING: Moving symbol to first block of section: $d.16
+WARNING: Moving symbol to first block of section: $d.9
+WARNING: Moving symbol to first block of section: $d.25
+WARNING: Moving symbol to first block of section: $d.10
+WARNING: Moving symbol to first block of section: $d.18
+WARNING: Moving symbol to first block of section: $d.18
+WARNING: Moving symbol to first block of section: $d.10
+WARNING: Moving symbol to first block of section: $d.12
+WARNING: Moving symbol to first block of section: $d.15
+WARNING: Moving symbol to first block of section: $d.24
+WARNING: Moving symbol to first block of section: $d.12
+WARNING: Moving symbol to first block of section: $d.13
+WARNING: Moving symbol to first block of section: $d.19
+WARNING: Moving symbol to first block of section: $d.24
+WARNING: Moving symbol to first block of section: $d.9
+WARNING: Moving symbol to first block of section: $d.14
+WARNING: Moving symbol to first block of section: $d.28
+WARNING: Moving symbol to first block of section: $d.19
+WARNING: Moving symbol to first block of section: $d.10
+WARNING: Moving symbol to first block of section: $d.33
+WARNING: Moving symbol to first block of section: $d.17
+WARNING: Moving symbol to first block of section: $d.11
+WARNING: Moving symbol to first block of section: $d.9
+WARNING: Moving symbol to first block of section: $d.30
+WARNING: Moving symbol to first block of section: $d.37
+[ 1m53s]
+WARNING: unresolved RISC-V AUIPC pair at 0x798844 -> 0x798c22 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x798844 -> 0x798c28 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x798844 -> 0x798c36 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x798844 -> 0x798c40 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x798844 -> 0x798c4a (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x798844 -> 0x798c66 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x798844 -> 0x798c98 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x798844 -> 0x798cc0 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x798844 -> 0x798cc6 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x798844 -> 0x798cd0 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x79e516 -> 0x79f814 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x79e516 -> 0x79f818 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x79e516 -> 0x79f824 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x79e516 -> 0x79f862 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x79e516 -> 0x79f86a (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x79e516 -> 0x79f87e (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x79e59a -> 0x79f1ee (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x79e59a -> 0x79f1f4 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+WARNING: unresolved RISC-V AUIPC pair at 0x7a07c6 -> 0x7a0866 (multiple reaching definitions). Retained numeric operands may not survive relayout.
+                                                              
+    SCC analysis                              compute [    5s]  transform [   0ms]
+    no return analysis       load [    6s]    compute [ 4m40s]  transform [ 978ms]
+    function inference       load [    7s]    compute [ 4m55s]  transform [    3s]

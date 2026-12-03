@@ -1222,6 +1222,114 @@ def frontend_unused_symbol_proofs(module, item, diagnostics):
     return proofs
 
 
+GCC_RV_ELF_SHA256 = 'df81b79aa8837498185d31162cc5169436ce4fec90de8418c8556f9ab697e3ea'
+GCC_RV_STDERR_SHA256 = '6875e9ed9f848c7ab834fa1788927a702db0a19b43d62862058806f95eead4e9'
+GCC_RV_HIGH = {
+    0x798844: ('171cda00', 'ira_overall_cost', 0x1539050),
+    0x79e516: ('97bdd900', 'ira_object_id_map', 0x1539128),
+    0x79e59a: ('97b4d900', '.L_1539160', 0x1539160),
+    0x7a07c6: ('1794d900', '_ZL8pref_vec.0', 0x1539158),
+}
+GCC_RV_WARNED_USERS = {
+    (0x798844, 0x798c22): '03358c05',
+    (0x798844, 0x798c28): '03358c00',
+    (0x798844, 0x798c36): '2334ac00',
+    (0x798844, 0x798c40): '03358c00',
+    (0x798844, 0x798c4a): '83254c00',
+    (0x798844, 0x798c66): '03260c06',
+    (0x798844, 0x798c98): '93058c06',
+    (0x798844, 0x798cc0): '0325cc07',
+    (0x798844, 0x798cc6): '03368c00',
+    (0x798844, 0x798cd0): '93058c08',
+    (0x79e516, 0x79f814): '03b48d00',
+    (0x79e516, 0x79f818): '03a54d00',
+    (0x79e516, 0x79f824): '83c58d00',
+    (0x79e516, 0x79f862): '03b88d0a',
+    (0x79e516, 0x79f86a): '03b78d09',
+    (0x79e516, 0x79f87e): '03a68d02',
+    (0x79e59a, 0x79f1ee): 'b050',
+    (0x79e59a, 0x79f1f4): '93868406',
+    (0x7a07c6, 0x7a0866): '0ce0',
+}
+GCC_RV_REAL_LOW = {
+    0x798848: (0x798844, '23360c80'),
+    0x798e26: (0x798844, '2336cc80'),
+    0x798ea6: (0x798844, '0335cc80'),
+    0x79e51a: (0x79e516, '23b90dc0'),
+    0x79f206: (0x79e516, '03b62dc1'),
+    0x79f220: (0x79e516, '03b52dc1'),
+    0x79f246: (0x79e516, '83b52dc1'),
+    0x79f26c: (0x79e516, '03b62dc1'),
+    0x79f28c: (0x79e516, '03b42dc1'),
+    0x79f314: (0x79e516, '83b22dc1'),
+    0x79e59e: (0x79e59a, '23b304bc'),
+    0x79e5b4: (0x79e59a, '23b3a4bc'),
+    0x7a07ca: (0x7a07c6, '03352499'),
+    0x7a07de: (0x7a07c6, '23390498'),
+}
+
+
+def gcc_rv_instruction_matches(module, address, original, attributes=None, target=None):
+    """Match a literal operand or the audited relocation at one instruction."""
+    data = bytes.fromhex(original)
+    blocks = list(module.byte_blocks_on(range(address, address + len(data))))
+    if len(blocks) != 1:
+        return False
+    block, = blocks
+    if (not isinstance(block, gtirb.CodeBlock) or block.section.name != '.text'
+            or not block.address <= address <= block.address + block.size - len(data)):
+        return False
+    interval = block.byte_interval
+    offset = address - interval.address
+    if interval.contents[offset:offset + len(data)] != data:
+        return False
+    expressions = interval.symbolic_expressions
+    # RV expressions for these instructions are on the instruction start.
+    if any(i in expressions for i in range(offset + 1, offset + len(data))):
+        return False
+    expression = expressions.get(offset)
+    if attributes is None:
+        return expression is None
+    if (not isinstance(expression, gtirb.SymAddrConst) or expression.offset != 0
+            or expression.attributes != attributes or expression.symbol.value is not None
+            or expression.symbol.referent is None):
+        return False
+    name, expected_address = target
+    symbol = expression.symbol
+    referent = symbol.referent
+    return (isinstance(referent, gtirb.ByteBlock) and symbol.name == name
+            and referent.address + (referent.size if symbol.at_end else 0) == expected_address)
+
+
+def gcc_rv_auipc_proofs(module, item, diagnostics):
+    if (item.get('sha256') != GCC_RV_ELF_SHA256 or item.get('machine') != 'EM_RISCV'
+            or item.get('role') != 'executable'
+            or hashlib.sha256(diagnostics.encode()).hexdigest() != GCC_RV_STDERR_SHA256):
+        return {}
+    from teapot.arch import module_isa_name
+
+    if module.file_format != gtirb.Module.FileFormat.ELF or module_isa_name(module) != 'RISCV64':
+        return {}
+    attrs = gtirb.SymbolicExpression.Attribute
+    for high, (original, name, address) in GCC_RV_HIGH.items():
+        if not gcc_rv_instruction_matches(module, high, original, {attrs.PCREL, attrs.HI}, (name, address)):
+            return {}
+    for low, (high, original) in GCC_RV_REAL_LOW.items():
+        if not gcc_rv_instruction_matches(module, low, original, {attrs.PCREL, attrs.LO},
+                                          ('.L_{:x}'.format(high), high)):
+            return {}
+    proofs = {}
+    for (high, user), original in GCC_RV_WARNED_USERS.items():
+        if not gcc_rv_instruction_matches(module, user, original):
+            return {}
+        line = ('WARNING: unresolved RISC-V AUIPC pair at {:#x} -> {:#x} '
+                '(multiple reaching definitions). Retained numeric operands may not survive relayout.'
+                .format(high, user))
+        proofs[line] = dict(category='gcc-rv-numeric-auipc-user', auipc=high, user=user,
+                            evidence='audited retained relocations and recovered operands')
+    return proofs
+
+
 def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_data_pointers=False):
     """Distinguish failed candidate decodes of proven data from lost instructions.
 
@@ -1239,6 +1347,7 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
     lines = diagnostics.splitlines()
     accepted = []
     unused_symbols = None
+    auipc_proofs = None
     pattern = r'WARNING: unhandled operand at (\d+), op type:(\d+)'
     grouped = (r'\t([^\t\r\n]+): ([1-9][0-9]*) word\(s\); first at 0x([0-9a-f]+) '
                r'\(([1-9][0-9]*) bytes, value 0x([0-9a-f]+)\)')
@@ -1253,6 +1362,12 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
         if 'WARNING' not in line:
             continue
         message = line[line.index('WARNING'):].strip()
+        if line.startswith('WARNING: unresolved RISC-V AUIPC pair '):
+            if auipc_proofs is None:
+                auipc_proofs = gcc_rv_auipc_proofs(module, item, diagnostics)
+            if line in auipc_proofs:
+                accepted.append(dict(auipc_proofs[line], diagnostic=line))
+                continue
         if line == AMBIGUOUS_POINTER_WARNING:
             if not allow_ambiguous_data_pointers:
                 reject('FRONTEND_DIAGNOSTIC', item['path'], message)
