@@ -1,6 +1,7 @@
 """Explicit N52 opt-in, diagnostic retention and all three cache boundaries."""
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -36,6 +37,47 @@ class AmbiguityDiagnosticTests(unittest.TestCase):
     def setUp(self):
         self.module = gtirb.Module(name='fixture', isa=gtirb.Module.ISA.X64)
         self.item = item()
+
+    def test_unaligned_warning_requires_opt_in_and_original_bytes_in_plain_ir(self):
+        address = 0x500005
+        value = 0x402000
+        warning = ('WARNING: Keeping ambiguous data pointer guess as plain data. '
+                   'Unaligned word at 0x500005 (8 bytes, value 0x402000, source .rodata).')
+        content = bytes(5) + value.to_bytes(8, 'little')
+        section = gtirb.Section(name='.rodata', module=self.module)
+        interval = gtirb.ByteInterval(address=0x500000, contents=content, section=section)
+        gtirb.DataBlock(byte_interval=interval, offset=5, size=8)
+        self.module.aux_data['symbolicExpressionSizes'] = gtirb.AuxData({}, 'mapping<Offset,uint64_t>')
+        with tempfile.TemporaryDirectory() as work:
+            binary = Path(work) / 'input'
+            subprocess.run(['gcc', '-nostdlib', '-no-pie', '-Wl,--section-start=.rodata=0x500000',
+                            '-x', 'assembler', '-', '-o', str(binary)], check=True, capture_output=True,
+                           input=b'.text\n.globl _start\n_start: ret\n.section .rodata\n.space 5\n.quad 0x402000\n')
+            self.item['path'] = str(binary)
+            validate = converter.validate_frontend_diagnostics
+            with self.assertRaises(converter.Unsupported):
+                validate(self.module, self.item, warning, False)
+            row, = validate(self.module, self.item, warning, True)
+            self.assertEqual((row['address'], row['size'], row['value'], row['object']),
+                             (address, 8, value, '.rodata'))
+            for invalid in (warning.replace('0x500005', '0x500008'),
+                            warning.replace('0x402000', '0x402001'), warning + ' extra'):
+                with self.assertRaises(converter.Unsupported):
+                    validate(self.module, self.item, invalid, True)
+            relocated = Path(work) / 'input-with-relocs'
+            subprocess.run(
+                ['gcc', '-nostdlib', '-no-pie', '-Wl,--emit-relocs',
+                 '-Wl,--section-start=.text=0x402000,--section-start=.rodata=0x500000',
+                 '-x', 'assembler', '-', '-o', str(relocated)],
+                input=b'.text\n.globl _start\n_start: ret\n.section .rodata\n.space 5\n.quad _start\n',
+                check=True, capture_output=True)
+            with self.assertRaises(converter.Unsupported):
+                validate(self.module, dict(self.item, path=str(relocated)), warning, True)
+            interval.symbolic_expressions[5] = gtirb.SymAddrConst(
+                0, gtirb.Symbol(name='target', payload=value, module=self.module))
+            self.module.aux_data['symbolicExpressionSizes'].data[gtirb.Offset(interval, 5)] = 8
+            with self.assertRaises(converter.Unsupported):
+                validate(self.module, self.item, warning, True)
 
     def test_strict_default_and_nonboolean_policy_refuse(self):
         with self.assertRaises(converter.Unsupported):

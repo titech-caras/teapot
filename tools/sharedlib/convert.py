@@ -1330,16 +1330,46 @@ def gcc_rv_auipc_proofs(module, item, diagnostics):
     return proofs
 
 
+def preserved_plain_word(module, item, address, size, value):
+    """Check the original file bytes and the expression-free data field in the emitted IR."""
+    if size not in (4, 8) or address % size == 0 or address + size > 1 << 64 or value >= 1 << (8 * size):
+        return False
+    blocks = list(module.data_blocks_on(address))
+    if len(blocks) != 1 or blocks[0].address != address or blocks[0].size != size:
+        return False
+    interval = blocks[0].byte_interval
+    offset = blocks[0].offset
+    sizes = module.aux_data.get('symbolicExpressionSizes')
+    if sizes is None or gtirb.Offset(interval, offset) in sizes.data:
+        return False
+    for start in interval.symbolic_expressions:
+        if start < offset + size:
+            width = sizes.data.get(gtirb.Offset(interval, start))
+            if width is None or start + width > offset:
+                return False
+    with open(item['path'], 'rb') as stream:
+        elf = ELFFile(stream)
+        offsets = set(elf.address_offsets(address, size))
+        if len(offsets) != 1:
+            return False
+        if any(r['r_offset'] == address for section in elf.iter_sections()
+               if isinstance(section, RelocationSection) for r in section.iter_relocations()):
+            return False
+        stream.seek(offsets.pop())
+        original = stream.read(size)
+        expected = value.to_bytes(size, 'little' if elf.little_endian else 'big')
+    return original == expected == bytes(interval.contents[offset:offset + size])
+
+
 def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_data_pointers=False):
     """Distinguish failed candidate decodes of proven data from lost instructions.
 
     Arm64Loader tries each word in executable sections before code inference.
-    Its CIMM message is immediately followed by the addressed type-64 message;
-    that exact pair can share the same evidence. Only the exact N52 grouped
-    override diagnostic and, for RISC-V input, the exact legacy-relocation and
-    outside-section-guess override warnings are admitted by the explicit opt-in,
-    each returned as a record. They are unproven
-    heuristics, never a frontend_data_warning_proof. Inert local symbol warnings
+    Its paired CIMM and addressed type-64 messages can share one proof. The
+    grouped N52 diagnostic and the two RISC-V override warnings are retained
+    as unproven heuristics under explicit permission. A warning about a word
+    kept as plain data also requires permission and agreement between the
+    original ELF and the expression-free IR field. Inert local symbol warnings
     need a separate reference/identity proof. All other warnings fail.
     """
     if type(allow_ambiguous_data_pointers) is not bool:
@@ -1368,6 +1398,17 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
             if line in auipc_proofs:
                 accepted.append(dict(auipc_proofs[line], diagnostic=line))
                 continue
+        plain = re.fullmatch(r'WARNING: Keeping ambiguous data pointer guess as plain data\. '
+                             r'Unaligned word at 0x([0-9a-f]+) \(([48]) bytes, value 0x([0-9a-f]+), '
+                             r'source ([^\t\r\n]+)\)\.', line)
+        if plain:
+            address, size, value, owner = plain.groups()
+            address, size, value = int(address, 16), int(size), int(value, 16)
+            if not allow_ambiguous_data_pointers or not preserved_plain_word(module, item, address, size, value):
+                reject('FRONTEND_DIAGNOSTIC', item['path'], message)
+            accepted.append(dict(category='unaligned-word-kept-as-data', address=address, size=size,
+                                 value=value, object=owner, diagnostic=message))
+            continue
         if line == AMBIGUOUS_POINTER_WARNING:
             if not allow_ambiguous_data_pointers:
                 reject('FRONTEND_DIAGNOSTIC', item['path'], message)
