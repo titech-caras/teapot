@@ -337,7 +337,7 @@ def original_lookups(module, widening):
         if (not isinstance(expr, gtirb.SymAddrConst) or expr.offset or expr.attributes or
                 not isinstance(expr.symbol.referent, gtirb.CodeBlock) or expr.symbol.at_end):
             continue
-        count = widening._index_bound(block, load, lw, decoded, allow_stack_reload=True)
+        count = widening._index_bound(block, load, lw, decoded, allow_stack_reload=True, island_guards=True)
         if count is None:
             count = _guarded_index(widening, module, block, load, lw, decoded)
         reaching = widening._reaching_address(

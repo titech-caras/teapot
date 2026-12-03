@@ -10,6 +10,7 @@ import gtirb
 from elftools.elf.elffile import ELFFile
 from teapot.arch.aarch64.architecture import AArch64Architecture
 from teapot.arch.aarch64.narrow_islands import NarrowTableIslands
+from teapot.arch.aarch64.narrow_lookup import original_lookups
 from teapot.arch.aarch64.narrow_table_audit import RECORD, SECTION, audit_narrow_tables
 from teapot.passes.preprocessing.widen_aarch64_byte_jump_tables_pass import WidenAArch64ByteJumpTablesPass
 import test_widen_aarch64_byte_jump_tables as fixtures
@@ -92,6 +93,55 @@ class NarrowIslandTests(unittest.TestCase):
         data.contents[0] = 73
         with self.assertRaisesRegex(ValueError, 'entry 0 does not resolve'):
             self.prepare(module)
+
+    def guarded_lookup_count(self, guard_words, dispatch_words, *, adr_pos, local_table):
+        # Keep the fixture's guarded CFG, table relocations and case target.
+        _, module, _, guard, dispatch, data, _, _, _ = (
+            fixtures.WidenByteJumpTablesTests().loop_fixture(partial=True, register=28))
+        for block, address, words in ((guard, 0x3000 - 4 * len(guard_words), guard_words),
+                                      (dispatch, 0x3000, dispatch_words)):
+            contents = b''.join(word.to_bytes(4, 'little') for word in words)
+            block.byte_interval = gtirb.ByteInterval(section=block.section, address=address, contents=contents)
+            block.offset = 0
+            block.size = len(contents)
+        exprs = dispatch.byte_interval.symbolic_expressions
+        exprs[adr_pos * 4] = gtirb.SymAddrConst(0, next(module.symbols_named('loop_case0')))
+        if local_table:
+            table = next(module.symbols_named('loop_table'))
+            exprs[0] = gtirb.SymAddrConst(0, table)
+            exprs[4] = gtirb.SymAddrConst(0, table, {gtirb.SymbolicExpression.Attribute.LO12})
+        lookup, = original_lookups(module, WidenAArch64ByteJumpTablesPass())
+        self.assertEqual(lookup.table, data.address)
+        return lookup.count
+
+    def test_guarded_x8_with_scheduled_halfword_load(self):
+        # push_reload subtracts 65 in W8, compares W8 to 56 and branches HI.
+        guard = [0x39400908, 0x51010508, 0x7100e11f, 0x54001fe8]
+        for scheduled, expected in ((0x7940839c, 57),     # LDRH W28,[X28,#64]
+                                    (0x79408388, None),   # LDRH W8,[X28,#64]
+                                    (0x7840251c, None)):  # LDRH W28,[X8],#2
+            with self.subTest(scheduled=hex(scheduled)):
+                # Original 0x5c4224..0x5c424c, including the reloads after ADD.
+                dispatch = [0xf00005e9, 0x912cf129, scheduled, 0x10fff12a, 0x3868692b,
+                            0x8b0b094a, 0xf85e03a9, 0xf94017e8, 0x5280018d, 0x2a0903ec, 0xd61f0140]
+                self.assertEqual(self.guarded_lookup_count(guard, dispatch, adr_pos=3, local_table=True),
+                                 expected)
+
+    def test_full_x3_guard_of_halfword_table(self):
+        # asctoeg guards X3 at 0x5aafa0 and uses it in LDRH at 0x5aafac.
+        dispatch = [0x10fffa0a, 0x78637b92, 0x8b12094a, 0xd61f0140]
+        for compare, branch, expected in ((0xf101e87f, 0x540020e8, 123),    # CMP X3,#122 then B.HI
+                                          (0x7101e87f, 0x540020e8, None),  # CMP W3, high half unknown
+                                          (0xf101e89f, 0x540020e8, None),  # CMP X4
+                                          (0xf141e87f, 0x540020e8, None),  # shifted immediate
+                                          (0xf101e87f, 0x540020ec, None)): # signed B.GT
+            with self.subTest(compare=hex(compare), branch=hex(branch)):
+                self.assertEqual(self.guarded_lookup_count([compare, branch], dispatch,
+                                                           adr_pos=0, local_table=False), expected)
+        # Register 31 denotes SP in CMP and XZR in the load's index.
+        dispatch[1] = 0x787f7b92
+        self.assertIsNone(self.guarded_lookup_count([0xf101ebff, 0x540020e8], dispatch,
+                                                    adr_pos=0, local_table=False))
 
     def dense(self, count, signed):
         ir, module, data, cases = self.fixture(signed=signed)

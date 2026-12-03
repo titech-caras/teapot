@@ -528,7 +528,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         return assumptions
 
     @staticmethod
-    def _index_bound(block, index, load_word, decoded, *, allow_stack_reload=False):
+    def _index_bound(block, index, load_word, decoded, *, allow_stack_reload=False, island_guards=False):
         # A W-register bound does not constrain the high half of an X index.
         extension = (load_word >> 13) & 7
         if extension not in (2, 3, 6, 7):
@@ -552,6 +552,10 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             elif allow_stack_reload and word & 0xffc003ff == (0xf94003e0 | table_register):
                 # LDR Xt,[SP,#imm] without writeback preserves the index.
                 # The separate reaching-address proof must check the slot.
+                continue
+            elif island_guards and word & 0xffc00000 == 0x79400000:
+                # LDRH Wt,[Xn,#imm] has no writeback. The index-write check
+                # above already rules out Wt aliasing the tracked register.
                 continue
             elif (inst.mnemonic not in ('nop', 'adr', 'adrp', 'add', 'mov', 'movk', 'movn', 'movz')
                   and not inst.mnemonic.startswith('st')):
@@ -587,10 +591,14 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                 return None
             compare = instructions[compare_index]
             word = int.from_bytes(compare.bytes, 'little')
-            if (compare.mnemonic != 'cmp' or word & 0xffc0001f != 0x7100001f or
+            # CMP Xn,#imm followed by the unsigned guard bounds all of Xn
+            # when the load uses that full-width LSL index.
+            checked_x = (island_guards and extension == 3 and index_register != 31 and
+                         word & 0xffc0001f == 0xf100001f)
+            if (compare.mnemonic != 'cmp' or (word & 0xffc0001f != 0x7100001f and not checked_x) or
                     (word >> 5) & 31 != index_register):
                 return None
-            if extension in (3, 7) and not copied_word:
+            if extension in (3, 7) and not (copied_word or checked_x):
                 # Clang indexes with Xn after defining Wn just before CMP.
                 # A W comparison alone says nothing about Xn's high half.
                 for definition in reversed(instructions[:compare_index]):
