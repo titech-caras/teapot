@@ -112,18 +112,24 @@ class WaiverAnchors:
             self.lookups[int(load, 16)] = (row, anchors)
 
     def _bind(self, address, size, kind):
-        owners = [b for b in self.module.byte_blocks_on(range(address, address + size))
-                  if isinstance(b, kind) and b.address <= address and address + size <= b.address + b.size]
+        # The block holding the first byte; a table may span several data blocks of the lift, so its bytes are
+        # read from the block's interval.
+        owners = [b for b in self.module.byte_blocks_on(address)
+                  if isinstance(b, kind) and b.address <= address < b.address + max(b.size, 1)]
         if len(owners) != 1:
-            raise ValueError(f'AArch64 narrow-table waiver: {address:#x} is not inside exactly one '
+            raise ValueError(f'AArch64 narrow-table waiver: {address:#x} is not in exactly one '
                              f'{kind.__name__} of the lift ({len(owners)})')
         block, = owners
         delta = address - block.address
-        return block, delta, bytes(block.contents[delta:delta + size])
+        interval, start = block.byte_interval, block.offset + delta
+        if start + size > len(interval.contents):
+            raise ValueError(f'AArch64 narrow-table waiver: {address:#x}+{size} leaves its initialized interval')
+        return block, delta, bytes(interval.contents[start:start + size])
 
     def _now(self, anchor, what):
         block, delta, original = anchor
-        if block.module is not self.module or bytes(block.contents[delta:delta + len(original)]) != original:
+        start = block.offset + delta
+        if block.module is not self.module or bytes(block.byte_interval.contents[start:start + len(original)]) != original:
             raise ValueError(f'AArch64 narrow-table waiver: the {what} bytes changed before the islands snapshot')
         return block.address + delta
 
