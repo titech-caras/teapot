@@ -5,6 +5,7 @@ import logging
 import sys
 
 import gtirb
+from teapot.arch.aarch64.narrow_islands import add_assumed_islands_option, candidates_for_lift, unclaimed_fields_for_lift
 
 from teapot.arch import module_isa_name
 
@@ -157,6 +158,11 @@ def main():
             "expression widths that the GTIRB pretty-printer does not consume."
         ),
     )
+    add_assumed_islands_option(parser)
+    parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
+                        help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
+    parser.add_argument("--assume-private-jump-tables", action="store_true",
+                        help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
     args = parser.parse_args()
 
     if args.input is None or args.output is None:
@@ -175,6 +181,8 @@ def main():
 
     ir = gtirb.IR.load_protobuf(args.input)
     options = InstrumentationOptions(
+        assume_private_jump_tables=args.assume_private_jump_tables,
+        aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
         enable_dift=not args.disable_dift,
         eager_transient_dift=args.transient_dift == "eager",
         enable_asan=not args.disable_asan,
@@ -206,7 +214,10 @@ def main():
     refusals = (RuntimeContractError, RuntimeNameError, RiscvProfileError)
     try:
         pipeline = TeapotPipeline(ir, args.dift_layout, options, runtime_contract=runtime_contract,
-                                  riscv_profile=args.riscv_profile)
+                                  riscv_profile=args.riscv_profile, narrow_table_candidates=candidates_for_lift(
+                                      args.aarch64_narrow_table_islands_assume_unproved, args.input),
+                                  narrow_table_leave_unclaimed=unclaimed_fields_for_lift(
+                                      args.aarch64_narrow_table_islands_assume_unproved))
         pipeline.run()
     except refusals as error:
         sys.exit(f"teapot: {error}")
@@ -239,8 +250,8 @@ def main():
     print("[teapot] begin serialization", flush=True)
     save_protobuf_ordered(ir, args.output)
     print("[teapot] end serialization", flush=True)
-    if any(module.isa == gtirb.Module.ISA.X64 for module in ir.modules):
-        print("[teapot] x64 final links require "
+    if any(module.isa in (gtirb.Module.ISA.X64, gtirb.Module.ISA.ARM64) for module in ir.modules):
+        print("[teapot] x64/AArch64 final links require "
               "-Wl,-T,/path/to/teapot/scripts/X64EarlyRuntime.ld so Teapot's shadow "
               "is ready before ASan calls exported program functions "
               "(included in component layout.ld and checked by validate_linked).", flush=True)

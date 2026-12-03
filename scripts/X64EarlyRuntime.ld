@@ -1,4 +1,4 @@
-/* ASan initialization can call an exported, instrumented program function.
+/* x64 and AArch64: ASan initialization can call an exported, instrumented program function.
    Map Teapot's shadow first, without enabling speculation before main. */
 SECTIONS
 {

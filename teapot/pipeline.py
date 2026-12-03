@@ -43,6 +43,7 @@ from teapot.preprocess.copy_section import (
 from teapot.preprocess.contract_record import add_contract_record
 from teapot.preprocess.create_guards import create_guards
 from teapot.preprocess.integral_code_targets import normalize_integral_code_targets
+from teapot.preprocess.unused_dynamic_anchors import remove_unused_dynamic_anchors
 from teapot.preprocess.runtime_names import refuse_runtime_names, rename_local_runtime_symbols
 from teapot.preprocess.printable_names import rename_unprintable_symbols
 from teapot.runtime_exports import runtime_owned_names
@@ -123,6 +124,7 @@ def _add_arch_feature(module: gtirb.Module, feature: str):
 
 @dataclass(frozen=True)
 class InstrumentationOptions:
+    assume_private_jump_tables: bool = False
     enable_dift: bool = True
     eager_transient_dift: bool = False
     enable_asan: bool = True
@@ -152,6 +154,7 @@ class InstrumentationOptions:
     enable_fault_continue_secret_indirect: bool = False
     enable_transient_store_guard: bool = False
     enable_transient_store_guard_gated: bool = False
+    aarch64_narrow_table_islands: bool = False
 
 
 def runtime_imports(arch, runtime_contract, options=None):
@@ -200,10 +203,16 @@ class TeapotPipeline:
     def __init__(self, ir: gtirb.IR, dift_layout_name=None,
                  options: InstrumentationOptions = InstrumentationOptions(), *,
                  linked_component=None, runtime_contract=None, fault_training_sites=(), fault_training_threshold=2,
-                 riscv_profile="lp64d"):
+                 riscv_profile="lp64d", narrow_table_candidates=None, narrow_table_leave_unclaimed=()):
         self.ir = ir
         self.dift_layout_name = dift_layout_name
         self.options = options
+        if narrow_table_candidates is not None and not options.aarch64_narrow_table_islands:
+            raise ValueError('--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands')
+        self.narrow_table_candidates = narrow_table_candidates
+        if narrow_table_leave_unclaimed and narrow_table_candidates is None:
+            raise ValueError('leave_unclaimed_fields requires --aarch64-narrow-table-islands-assume-unproved')
+        self.narrow_table_leave_unclaimed = frozenset(narrow_table_leave_unclaimed)
         self.linked_component = linked_component
         self.fault_training_sites = tuple(fault_training_sites)
         self.fault_training_threshold = fault_training_threshold
@@ -264,6 +273,15 @@ class TeapotPipeline:
         self.mode = validate_options(self.options, self.arch.name, component=self.linked_component is not None)
         if self.mode.architecture is not None:
             self.arch = self.mode.architecture()
+        self.narrow_table_islands = None
+        if self.options.aarch64_narrow_table_islands:
+            if self.arch.name != 'aarch64':
+                raise ValueError('--aarch64-narrow-table-islands requires AArch64')
+            from teapot.arch.aarch64.narrow_islands import NarrowTableIslands
+            self.narrow_table_islands = NarrowTableIslands(self.arch.MAGIC_WORDS, self.narrow_table_candidates,
+                                                           self.narrow_table_leave_unclaimed)
+            object.__setattr__(self.arch, "narrow_table_islands", self.narrow_table_islands)
+        object.__setattr__(self.arch, "assume_private_jump_tables", self.options.assume_private_jump_tables)
         object.__setattr__(self.arch, "hashed_nested", self.options.enable_nested_speculation)
         from teapot.riscv_profile import PURE
         if self.riscv_profile == PURE:
@@ -294,6 +312,7 @@ class TeapotPipeline:
             _add_arch_feature(self.module, AARCH64_MTE_ARCH_FEATURE)
         self.text_section = [section for section in self.module.sections if section.name == ".text"][0]
         self.decoder = CachedGtirbInstructionDecoder(self.module.isa)
+        remove_unused_dynamic_anchors(self.module)
         rebound = normalize_integral_code_targets(self.module, self.decoder, self.arch)
         print(f"[teapot] integral direct transfers rebound: {rebound}", flush=True)
         unsupported = self.arch.unsupported_instructions(self.text_section, self.decoder)
@@ -348,6 +367,10 @@ class TeapotPipeline:
             object.__setattr__(self.arch, "lrsc_blocks",
                                {block.uuid for loop in self.rv_retry_loops for block in loop.blocks})
             print(f"[teapot] preserved RV64 LR/SC loops: {len(self.rv_retry_loops)}", flush=True)
+        if self.narrow_table_islands and self.narrow_table_islands.insertions:
+            manager = PassManager()
+            manager.add(self.narrow_table_islands)
+            self._run_pass_manager(manager, 'narrow table base registers')
         self._create_instrumentation_sections()
         self._run_pad_passes()
         if self.rv_retry_loops:
@@ -389,6 +412,9 @@ class TeapotPipeline:
         # unanchored pad sits between the patches at a block's start and the
         # others. Before the relaxers, which must see the final layout.
         self._run_transient_coalescing_passes()
+
+        if self.narrow_table_islands:
+            self.narrow_table_islands.emit(self.module, require_marked_targets=self.options.enable_indirect_transform)
 
         if self.options.target_identification == 'aarch64-bti-pac':
             # Outline before the in-place branch relaxer grows joined byte
@@ -588,6 +614,12 @@ class TeapotPipeline:
                                               if isinstance(block, gtirb.CodeBlock) and block.size}
             where = f"{site.address:#x}" if site.address is not None else str(site.uuid)
             call = ends_by_interval[interval].get(site.offset)
+            if transient_section.module.isa == gtirb.Module.ISA.ARM64:
+                from teapot.passes.common.aarch64_preserving_transfers import (
+                    return_pad_predecessor, is_relaxed_call_to_pad)
+                call, pad_offsets = return_pad_predecessor(site, ends_by_interval[interval])
+                if is_relaxed_call_to_pad(call, interval, pad_offsets):
+                    continue
             if call is None:
                 misplaced.append(f"nothing ends right before the return site at {where}")
                 continue

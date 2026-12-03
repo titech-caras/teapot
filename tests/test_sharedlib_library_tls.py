@@ -26,6 +26,9 @@ int main(void) { int a = bump(1), b = bump(2); printf("%d %d\n", a, b); return !
 ISAS = {
     'x64': dict(cc='gcc', ld='ld', ddisasm='ddisasm-x64', run=[], libdir=None,
                 model=['-ftls-model=local-dynamic']),
+    'aarch64': dict(cc='aarch64-linux-gnu-gcc', ld='aarch64-linux-gnu-ld', ddisasm='ddisasm-aarch64',
+                    run=['qemu-aarch64', '-L', '/usr/aarch64-linux-gnu'], libdir='/usr/aarch64-linux-gnu/lib',
+                    model=[]),
     'riscv64': dict(cc='riscv64-linux-gnu-gcc', ld='riscv64-linux-gnu-ld', ddisasm='ddisasm-riscv64',
                     run=['qemu-riscv64', '-L', '/usr/riscv64-linux-gnu'], libdir='/usr/riscv64-linux-gnu/lib',
                     model=[]),
@@ -54,7 +57,8 @@ class LibraryTlsTests(unittest.TestCase):
 
     def externals(self, isa):
         tools = ISAS[isa]
-        names = ('libc.so.6', Path(convert.ARCHITECTURES[{'x64': 'EM_X86_64', 'riscv64': 'EM_RISCV'}[isa]]
+        names = ('libc.so.6', Path(convert.ARCHITECTURES[{'x64': 'EM_X86_64', 'riscv64': 'EM_RISCV',
+                                                          'aarch64': 'EM_AARCH64'}[isa]]
                                    ['interpreter']).name)
         if tools['libdir']:
             return [str(Path(tools['libdir']) / name) for name in names]
@@ -94,7 +98,7 @@ class LibraryTlsTests(unittest.TestCase):
             text = next(s for s in elf.iter_sections() if s['sh_addr'] <= helper['st_value'] < s['sh_addr'] + s['sh_size'])
             helper_offset = helper['st_value'] - text['sh_addr'] + text['sh_offset']
         # A changed initializer or a helper that misses the block is refused.
-        for name, position in (('image', segment['p_offset']), ('helper', helper_offset + 12)):
+        for name, position in (('image', segment['p_offset']), ('helper', helper_offset + (5 if isa == 'aarch64' else 12))):
             bad = bytearray(monolith.read_bytes())
             bad[position] ^= 1
             (out / name).write_bytes(bad)
@@ -122,16 +126,8 @@ class LibraryTlsTests(unittest.TestCase):
         with self.assertRaisesRegex(convert.Unsupported, 'executable TLS together with selected-library TLS'):
             convert.validate_closure(executable, [selected], external)
 
-    @unittest.skipUnless(shutil.which('aarch64-linux-gnu-gcc'), 'requires an AArch64 compiler')
-    def test_aarch64_tlsdesc_is_refused_by_name(self):
-        directory = self.root / 'arm'
-        directory.mkdir()
-        (directory / 'lib.c').write_text(LIBRARY)
-        subprocess.run(['aarch64-linux-gnu-gcc', '-O2', '-shared', '-fPIC', 'lib.c', '-o', 'libtls.so'],
-                       cwd=directory, check=True)
-        with self.assertRaisesRegex(convert.Unsupported, '^UNSUPPORTED_TLS_MODEL: .*TLSDESC'):
-            convert.inspect(directory / 'libtls.so', 'selected')
-
+    def test_aarch64_tlsdesc_runs_after_merging(self):
+        self.check_isa('aarch64')
 
 if __name__ == '__main__':
     unittest.main()

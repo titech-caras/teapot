@@ -37,6 +37,7 @@ from teapot.configs.blacklist import is_blacklisted_function_name
 from teapot.configs.runtime import ROB_LEN, SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.arch import get_arch, module_isa_name
+from teapot.arch.aarch64.narrow_islands import add_assumed_islands_option, candidates_for_lift, unclaimed_fields_for_lift
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
 from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
@@ -355,6 +356,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         converter.localize_private_library_definitions(module, item)
         converter.bind_executable_interpositions(module, item)
         library_tls = converter.rewrite_library_tls(module, item)
+    dump(directory / 'cfi-lsda-bindings.json', converter.resolve_arm64_lsda_references(module, item))
     converter.validate_copy_forwarding(module, item)
     converter.align_executable_preinit_array(module, item, separate_crt=True)
     version_bindings = (converter.resolve_selected_symbol_versions(module, item, args.selected_sonames)
@@ -378,11 +380,18 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         except ValueError as error:
             converter.reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
     context = LinkedComponent(component_id, selected_symbols, own_exports)
+    manifest = getattr(args, 'aarch64_narrow_table_islands_assume_unproved', None)
+    candidates = candidates_for_lift(manifest, lifted) if manifest and manifest['input_sha256'] == item['sha256'] else None
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
+                              narrow_table_candidates=candidates,
+                              narrow_table_leave_unclaimed=unclaimed_fields_for_lift(
+                                  manifest if candidates is not None else None),
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
     started = time.monotonic()
     pipeline.run()
+    waivers = list(pipeline.narrow_table_islands.waivers.values()) if candidates else []
+    left_unclaimed = list(pipeline.narrow_table_islands.left_unclaimed) if candidates is not None else []
     rewrite_seconds = time.monotonic() - started
     if pipeline.reg_manager.analysis_source != "ddisasm":
         raise RuntimeError("component liveness unexpectedly fell back to Python")
@@ -493,6 +502,10 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",
               "liveness_contract": "standalone-ddisasm-abi-v1; missing instruction masks all-live",
               "files": {name: sha(directory / name) for name in recorded}}
+    if waivers:
+        result['aarch64_narrow_table_waivers'] = sorted(waivers, key=lambda w: int(w['load'], 16))
+    if left_unclaimed:
+        result['aarch64_narrow_table_left_unclaimed'] = left_unclaimed
     dump(directory / "component.json", result)
     return result
 
@@ -609,7 +622,14 @@ def main():
                         help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
+    add_assumed_islands_option(parser)
+    parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
+                        help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
+    parser.add_argument("--assume-private-jump-tables", action="store_true",
+                        help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
     args = parser.parse_args()
+    if args.aarch64_narrow_table_islands_assume_unproved is not None and not args.aarch64_narrow_table_islands:
+        parser.error('--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands')
     if not 1 <= args.jobs <= 8:
         parser.error("--jobs must be 1..8")
     try:
@@ -662,6 +682,8 @@ def main():
     args.mode_layout, args.mode_tag_storage = mode['layout'], mode['tag_storage']
     target_for(isa, args.target_identification)
     args.instrumentation_options = InstrumentationOptions(
+        assume_private_jump_tables=args.assume_private_jump_tables,
+        aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
         aarch64_tag_storage=mode['tag_storage'], target_identification=args.target_identification,
         enable_fault_continue=args.fault_continue,
         enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect,
@@ -693,7 +715,8 @@ def main():
                "external_libraries": sorted((item["soname"], item["sha256"]) for item in external),
                **tool_key,
                "runtime_contract": contract_identity(args.contract),
-               "options": asdict(args.instrumentation_options), "ROB_LEN": ROB_LEN,
+               "options": {k:v for k,v in asdict(args.instrumentation_options).items()
+                           if k != "aarch64_narrow_table_islands" or v}, "ROB_LEN": ROB_LEN,
                "mode": args.mode,
                "target_identification": args.target_identification,
                "liveness_contract": "standalone-ddisasm-abi-v1",
@@ -704,6 +727,11 @@ def main():
                "dift_layout": args.mode_layout, 'isa': isa,
                'component_targets_sha256': sha(args.teapot / 'experiments/reusable_libraries/targets.py'),
                'pointer_contract_producer_sha256': sha(args.teapot / 'tools/sharedlib/aarch64_return_abi.py')}
+    if args.aarch64_narrow_table_islands_assume_unproved is not None:
+        assumed = args.aarch64_narrow_table_islands_assume_unproved
+        require(any(item['sha256'] == assumed['input_sha256'] for item in [executable, *selected]),
+                'AArch64 narrow-table candidates belong to another component')
+        context['aarch64_narrow_table_islands_assume_unproved'] = assumed
     if args.riscv_profile == 'lp64-pure':
         context.update(converter.pure_cache_identity())
     dump(args.out / "inputs.json", {"executable": executable, "selected": selected, "external": external})
@@ -811,6 +839,74 @@ def component_tls_sections(isa, tls):
 }} INSERT BEFORE .init_array;"""
 
 
+def component_executable_span(component):
+    """The final-image span of one component's own executable sections.
+
+    A direct AArch64 branch reaches 128 MiB.  The component's text,
+    trampolines and transient copy are the only code it can branch between
+    before the final link, so keeping those three input sections adjacent
+    bounds every intra-component transfer by this sum.
+    """
+    cache = component.get('cache_path')
+    if not cache:
+        return None
+    path = Path(cache) / 'component.o'
+    if not path.is_file():
+        raise FileNotFoundError(f'component cache is missing its object: {path}')
+    with path.open('rb') as stream:
+        elf = ELFFile(stream)
+        total = 0
+        for name in ('.teapot_component_text', '.teapot_trampolines', '.teapot_transient'):
+            section = elf.get_section_by_name(name)
+            if section is not None:
+                total += section['sh_size']
+        return total
+
+
+def aarch64_component_layout(components):
+    """Keep every component's code and its transient copy adjacent.
+
+    Grouping all text first and all copies second makes the final distance
+    between one component's text and its own transient grow with every other
+    component, so a closure whose executable sections together exceed 128 MiB
+    needs linker veneers even though no single component does.  LLD's veneers
+    load the destination into x16, which is live on the rewritten internal
+    branch targets this audit protects.
+
+    The executable component is placed last.  Its lifecycle initialisers live
+    in the ordinary .text (and .init follows this block), so every other
+    component's text must stay within branch range of the front.  Ordering the
+    remaining components by ascending span puts the largest one immediately
+    before the executable: all smaller components still start within the sum
+    of the smaller spans, and the executable's own calls stay adjacent.
+    """
+    spans = [component_executable_span(component) for component in components]
+    if not components or any(span is None for span in spans):
+        return None
+    # Below the direct-branch range the original grouping is already safe.
+    # Leaving it untouched keeps every smaller closure's final link identical.
+    if sum(spans) <= 134217728 - 1048576:
+        return None
+    order = sorted(range(1, len(components)), key=lambda index: (spans[index], index))
+    order.append(0)
+    layout = ["SECTIONS {",
+              "  .teapot_linked_normal ALIGN(16) : {",
+              "    __teapot_linked_normal_start = .;",
+              "    __teapot_linked_transient_start = .;",
+              "  }"]
+    for index in order:
+        layout += [f"  .teapot_component_{index:03d} ALIGN(16) : {{",
+                   f"    KEEP(*component-{index:03d}.o(.teapot_component_text))",
+                   f"    KEEP(*component-{index:03d}.o(.teapot_trampolines))",
+                   f"    KEEP(*component-{index:03d}.o(.teapot_transient))",
+                   "  }"]
+    layout += ["  .teapot_linked_end ALIGN(16) : {",
+               "    __teapot_linked_normal_end = .;",
+               "    __teapot_linked_transient_end = .;",
+               "  }"]
+    return layout
+
+
 def component_layout(components, target_identification='software', tls=None):
     if target_identification not in TARGET_IDENTIFICATIONS:
         raise ValueError('unsupported target identification: ' + target_identification)
@@ -827,12 +923,15 @@ def component_layout(components, target_identification='software', tls=None):
                   "    . = ALIGN(16); KEEP(*(.teapot_bti_probe))",
                   "    . = ALIGN(65536); __teapot_bti_guard_end = .; }"]
     else:
-        layout = ["SECTIONS {", "  .teapot_component_text : ALIGN(16) {",
-              "    __teapot_linked_normal_start = .; KEEP(*(.teapot_component_text))",
-              "    __teapot_linked_normal_end = .; }",
-              "  .teapot_transient : ALIGN(16) {",
-              "    __teapot_linked_transient_start = .; KEEP(*(.teapot_transient))",
-              "    __teapot_linked_transient_end = .; }"]
+        layout = (aarch64_component_layout(components)
+                  if components and components[0].get('isa') == 'ARM64' else None)
+        if layout is None:
+            layout = ["SECTIONS {", "  .teapot_component_text : ALIGN(16) {",
+                  "    __teapot_linked_normal_start = .; KEEP(*(.teapot_component_text))",
+                  "    __teapot_linked_normal_end = .; }",
+                  "  .teapot_transient : ALIGN(16) {",
+                  "    __teapot_linked_transient_start = .; KEEP(*(.teapot_transient))",
+                  "    __teapot_linked_transient_end = .; }"]
     layout += ["} INSERT AFTER .text;", "SECTIONS {", "  .teapot_component_guards : ALIGN(4) {",
               "    __guard_start__teapot__ = .;"]
     total_guards = 0
@@ -850,7 +949,7 @@ def component_layout(components, target_identification='software', tls=None):
     # runtime's __start_/__stop_ walk refers to them.
     layout += ["    __guard_end__teapot__ = .; }",
                "  teapot_contract : ALIGN(8) { KEEP(*(teapot_contract)) }", "} INSERT AFTER .data;"]
-    if any(component.get('isa') == 'X64' for component in components):
+    if any(component.get('isa') in ('X64', 'ARM64') for component in components):
         layout.append((Path(_ROOT) / 'scripts/X64EarlyRuntime.ld').read_text())
     elif any(component.get('isa') == 'RISCV64' for component in components):
         layout.append((Path(_ROOT) / 'scripts/RISCV64EarlyRuntime.ld').read_text())

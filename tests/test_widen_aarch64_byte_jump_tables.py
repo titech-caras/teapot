@@ -19,11 +19,12 @@ from test_live_register_preservation import make_module
 class WidenByteJumpTablesTests(unittest.TestCase):
     @contextmanager
     def assert_left_narrow(self, module):
+        intervals = list(module.byte_intervals)
         def snapshot():
-            message = module._to_protobuf()
-            # The pass discards input-only pointer-return proof metadata.
-            message.aux_data.pop('teapotAArch64PointerReturnsV1', None)
-            return message.SerializeToString(deterministic=True)
+            # A retained signed table now gains link-only audit anchors. Its
+            # original bytes, symbolic expressions and CFG must stay intact.
+            return ([(bi, bi.size, bytes(bi.contents), dict(bi.symbolic_expressions))
+                     for bi in intervals], set(module.ir.cfg))
         before = snapshot()
         yield
         self.assertEqual(snapshot(), before)
@@ -71,6 +72,45 @@ class WidenByteJumpTablesTests(unittest.TestCase):
             module.aux_data['encodings'] = gtirb.AuxData({entries[0]: 'ascii'}, 'mapping<UUID,string>')
         return ir, module, setup, guard, dispatch, data, entries, cases, suffix
 
+    def test_bounded_target_with_missing_edge_in_same_function(self):
+        ir, module, _, _, dispatch, _, entries, cases, _ = self.loop_fixture(partial=True)
+        for edge in list(dispatch.outgoing_edges):
+            if edge.target is cases[1]:
+                ir.cfg.discard(edge)
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+        self.assertTrue(any(e.target is cases[1] for e in dispatch.outgoing_edges))
+
+    def test_stack_check_failure_does_not_consume_x5(self):
+        module, _, entries = self.call_exit_fixture(external='__stack_chk_fail', register=5,
+                                                   reads_after=True)
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_exception_allocation_has_no_x8_result_argument(self):
+        module, _, entries = self.call_exit_fixture(external='__cxa_allocate_exception', register=8)
+        bi = next(bi for bi in module.byte_intervals if bi.address == 0x1000)
+        bi.contents[12:16] = (0x710004ff).to_bytes(4, 'little')
+        word = int.from_bytes(bi.contents[20:24], 'little')
+        bi.contents[20:24] = ((word & ~(31 << 16)) | (7 << 16)).to_bytes(4, 'little')
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_public_tail_entry_has_no_scratch_argument(self):
+        import uuid
+        module, _, entries = self.call_exit_fixture([0x39400140, 0xd65f03c0])
+        edge = next(e for e in module.ir.cfg if e.label.type == gtirb.Edge.Type.Call)
+        caller, callee = edge.source, edge.target
+        caller.byte_interval.contents[caller.offset:caller.offset+4] = (0x14000000).to_bytes(4, 'little')
+        for old in list(caller.outgoing_edges):
+            module.ir.cfg.discard(old)
+        module.ir.cfg.add(gtirb.Edge(caller, callee, gtirb.Edge.Label(gtirb.Edge.Type.Branch)))
+        key = uuid.uuid4()
+        module.aux_data['functionEntries'].data[key] = {callee}
+        module.aux_data['functionBlocks'].data[key] = {callee}
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+
     def test_unproved_table_does_not_disable_independent_widening(self):
         ir, module, _, _, _, _, proven, _, _ = self.loop_fixture()
         other_ir, other, setup, _, _, data, narrow, _, _ = self.loop_fixture()
@@ -113,6 +153,28 @@ class WidenByteJumpTablesTests(unittest.TestCase):
                 else:
                     with self.assert_left_narrow(module):
                         WidenAArch64ByteJumpTablesPass().end_module(module, [])
+
+    def test_partial_bound_survives_scheduled_independent_stores(self):
+        # A symbolic prefix is not the switch extent. The real CMP bound must
+        # recover the missing field even when Clang puts stores before B.HI.
+        for word in (0xad0380a1, 0xf9000020, 0x39000020, 0xf8000420):
+            with self.subTest(word=hex(word)):
+                _, module, _, guard, _, _, entries, _, _ = self.loop_fixture(partial=True)
+                edit_byte_interval(guard.byte_interval, guard.offset + 4, 0,
+                                   word.to_bytes(4, 'little'))
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_scheduled_store_writeback_cannot_change_index(self):
+        _, module, _, guard, dispatch, _, _, _, _ = self.loop_fixture(partial=True)
+        # STR X0,[X8],#8 changes the index after CMP W8; no usable bound.
+        edit_byte_interval(guard.byte_interval, guard.offset + 4, 0,
+                           (0xf8008500).to_bytes(4, 'little'))
+        decoder = GtirbInstructionDecoder(module.isa)
+        decoded = lambda b: tuple(decoder.get_instructions(b))
+        load = decoded(dispatch)[0]
+        self.assertIsNone(WidenAArch64ByteJumpTablesPass._index_bound(
+            dispatch, 0, int.from_bytes(load.bytes, 'little'), decoded))
 
     def test_partial_table_bound_survives_address_setup(self):
         for clobber in (False, True):
@@ -191,11 +253,13 @@ class WidenByteJumpTablesTests(unittest.TestCase):
             WidenAArch64ByteJumpTablesPass().end_module(module, [])
         self.assertEqual((bytes(data.contents), bytes(setup.contents)), before)
 
-    def test_partial_table_requires_all_cfg_targets(self):
+    def test_partial_table_requires_same_function_targets(self):
         ir, module, setup, _, dispatch, data, _, cases, _ = self.loop_fixture(partial=True)
         for edge in list(dispatch.outgoing_edges):
             if edge.target is cases[0]:
                 ir.cfg.discard(edge)
+        for members in module.aux_data['functionBlocks'].data.values():
+            members.discard(cases[0])
         # Do not leave an unreachable predecessor of the guard: that would
         # independently (and correctly) fail the reaching-base proof first.
         for edge in list(cases[0].outgoing_edges):
@@ -384,12 +448,161 @@ class WidenByteJumpTablesTests(unittest.TestCase):
                     WidenAArch64ByteJumpTablesPass().end_module(module, [])
                     self.assertEqual([block.size for block in entries], [4, 4])
 
-    def test_caller_saved_base_still_cannot_cross_unknown_external_call(self):
-        module, data, _ = self.call_exit_fixture(external='unknown_consumer', register=10)
-        before = bytes(data.contents)
-        with self.assert_left_narrow(module):
-            WidenAArch64ByteJumpTablesPass().end_module(module, [])
-        self.assertEqual(bytes(data.contents), before)
+    def test_public_call_scratch_base_stays_tracked(self):
+        for register in (0, 8, 10, 15, 18):
+            for reads_after in (False, True):
+                with self.subTest(register=register, reads_after=reads_after):
+                    module, _, entries = self.call_exit_fixture(external='unknown_consumer',
+                        register=register, reads_after=reads_after)
+                    if register not in (10, 15) or reads_after:
+                        with self.assert_left_narrow(module):
+                            WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                    else:
+                        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                        self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_nonreturning_public_call_cannot_expose_scratch_afterward(self):
+        for register in (0, 10):
+            with self.subTest(register=register):
+                module, _, entries = self.call_exit_fixture(external='siglongjmp',
+                    register=register, reads_after=True)
+                if register == 0:
+                    with self.assert_left_narrow(module):
+                        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                else:
+                    WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                    self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_scalar_strlen_has_no_indirect_result_slot(self):
+        module, _, entries = self.call_exit_fixture(external='strlen', register=8)
+        bi = next(bi for bi in module.byte_intervals if bi.address == 0x1000)
+        # Keep the table base x8 distinct from the switch index w7.
+        bi.contents[12:16] = (0x710004ff).to_bytes(4, 'little')
+        word = int.from_bytes(bi.contents[20:24], 'little')
+        bi.contents[20:24] = ((word & ~(31 << 16)) | (7 << 16)).to_bytes(4, 'little')
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_indirect_call_does_not_take_scratch_arguments(self):
+        module, _, entries = self.call_exit_fixture(external='callback', register=10)
+        edge = next(e for e in module.ir.cfg if e.label.type == gtirb.Edge.Type.Call)
+        block = edge.source
+        block.byte_interval.contents[block.offset:block.offset+4] = (0xd63f0200).to_bytes(4, 'little')
+        module.ir.cfg.discard(edge)
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_tail_call_checks_callee_reads(self):
+        import uuid
+        for reads in (False, True):
+            with self.subTest(reads=reads):
+                module, _, entries = self.call_exit_fixture(([0x39400040] if reads else [0xd2800002]) + [0xd65f03c0], register=2)
+                edge = next(e for e in module.ir.cfg if e.label.type == gtirb.Edge.Type.Call)
+                caller, callee = edge.source, edge.target
+                caller.byte_interval.contents[caller.offset:caller.offset+4] = (0x14000000).to_bytes(4, 'little')
+                for old in list(caller.outgoing_edges):
+                    module.ir.cfg.discard(old)
+                module.ir.cfg.add(gtirb.Edge(caller, callee, gtirb.Edge.Label(gtirb.Edge.Type.Branch)))
+                key = uuid.uuid4()
+                module.aux_data['functionEntries'].data[key] = {callee}
+                module.aux_data['functionBlocks'].data[key] = {callee}
+                if reads:
+                    with self.assert_left_narrow(module):
+                        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                else:
+                    WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                    self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_read_free_callee_cycle_and_reading_exit(self):
+        for reads in (False, True):
+            with self.subTest(reads=reads):
+                module, _, entries = self.call_exit_fixture(
+                    [0x54000000] + ([0x39400140] if reads else []) + [0xd65f03c0])
+                edge = next(e for e in module.ir.cfg if e.label.type == gtirb.Edge.Type.Call)
+                callee = edge.target
+                after = gtirb.CodeBlock(offset=4, size=callee.size-4, byte_interval=callee.byte_interval)
+                callee.size = 4
+                module.ir.cfg.add(gtirb.Edge(callee, callee, gtirb.Edge.Label(gtirb.Edge.Type.Branch, True)))
+                module.ir.cfg.add(gtirb.Edge(callee, after, gtirb.Edge.Label(gtirb.Edge.Type.Fallthrough, True)))
+                if reads:
+                    with self.assert_left_narrow(module):
+                        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                else:
+                    WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                    self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_return_edge_recovers_pruned_call_continuation(self):
+        import uuid
+        for register in (10, 22):
+            with self.subTest(register=register):
+                ir, module, setup, guard, _, _, entries, _, _ = self.loop_fixture(register=register)
+                setup.byte_interval.contents[8:12] = (0x94000000).to_bytes(4, 'little')
+                for edge in list(setup.outgoing_edges):
+                    ir.cfg.discard(edge)
+                bi = gtirb.ByteInterval(address=0x4000, contents=(0xd65f03c0).to_bytes(4, 'little'), section=setup.section)
+                callee = gtirb.CodeBlock(size=4, byte_interval=bi)
+                key = uuid.uuid4()
+                module.aux_data['functionBlocks'].data[key] = {callee}
+                module.aux_data['functionEntries'].data[key] = {callee}
+                ir.cfg.add(gtirb.Edge(setup, callee, gtirb.Edge.Label(gtirb.Edge.Type.Call)))
+                ir.cfg.add(gtirb.Edge(callee, guard, gtirb.Edge.Label(gtirb.Edge.Type.Return)))
+                if register == 10:
+                    with self.assert_left_narrow(module):
+                        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                else:
+                    WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                    self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_bounded_switch_can_enter_shared_terminal_return(self):
+        for terminal in (0xd65f03c0, 0xd503201f):
+            with self.subTest(terminal=hex(terminal)):
+                ir, module, _, _, dispatch, data, entries, cases, _ = self.loop_fixture()
+                owner = cases[1]
+                bi = owner.byte_interval
+                bi.contents = bytearray(bytes(bi.contents[:owner.offset]) + (0xd503201f).to_bytes(4, 'little') + terminal.to_bytes(4, 'little'))
+                bi.size = len(bi.contents)
+                owner.size = 8
+                data.contents[1] = 2
+                del data.symbolic_expressions[1]
+                del module.aux_data['symbolicExpressionSizes'].data[gtirb.Offset(data, 1)]
+                if terminal != 0xd65f03c0:
+                    with self.assert_left_narrow(module):
+                        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                else:
+                    WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                    target = data.symbolic_expressions[4].symbol1.referent
+                    self.assertEqual(bytes(target.contents), bytes.fromhex('c0035fd6'))
+                    self.assertEqual(owner.size, 4)
+                    self.assertTrue(any(e.source is dispatch and e.target is target for e in ir.cfg))
+                    self.assertTrue(any(target in members for members in module.aux_data['functionBlocks'].data.values()))
+                    self.assertEqual([b.size for b in entries], [4, 4])
+
+    def test_unsigned_bound_on_taken_ls_edge(self):
+        for condition in (9, 8):  # B.LS proves the taken edge; B.HI does not.
+            with self.subTest(condition=condition):
+                ir, module, _, guard, dispatch, _, entries, _, _ = self.loop_fixture(partial=True)
+                bi = guard.byte_interval
+                bi.contents[guard.offset+4:guard.offset+8] = (0x54000020 | condition).to_bytes(4, 'little')
+                for edge in list(guard.outgoing_edges):
+                    ir.cfg.discard(edge)
+                    kind = gtirb.Edge.Type.Branch if edge.target is dispatch else gtirb.Edge.Type.Fallthrough
+                    ir.cfg.add(gtirb.Edge(guard, edge.target, gtirb.Edge.Label(kind, True, True)))
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertEqual([b.size for b in entries], [4, 4] if condition == 9 else [1, 1])
+
+    def test_unsigned_guard_copied_to_x_index(self):
+        _, module, _, guard, dispatch, _, entries, _, _ = self.loop_fixture(partial=True)
+        # CMP W0,#1; B.HI, then MOV W8,W0 before the X8 indexed lookup.
+        bi = dispatch.byte_interval
+        bi.contents[guard.offset:guard.offset+4] = (0x7100041f).to_bytes(4, 'little')
+        start = dispatch.offset
+        edit_byte_interval(bi, start, 0, (0x2a0003e8).to_bytes(4, 'little'))
+        dispatch.offset = start
+        dispatch.size += 4
+        word = int.from_bytes(bi.contents[start+4:start+8], 'little')
+        bi.contents[start+4:start+8] = ((word & ~(7 << 13)) | (3 << 13)).to_bytes(4, 'little')
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
 
     def test_unproved_returned_table_pointer_is_rejected(self):
         for register in (0, 1):
@@ -578,6 +791,99 @@ class WidenByteJumpTablesTests(unittest.TestCase):
                 self.assertEqual(instructions[2].mnemonic, 'ldr')
                 self.assertIn(('sxtw' if signed else 'uxtw') + ' #2', instructions[4].op_str)
 
+    def test_signed_halfword_lifted_as_unsigned_with_padding(self):
+        for padding in (bytes.fromhex('1f2003d5') * 2, bytes.fromhex('000020d4') * 2):
+            with self.subTest(padding=padding.hex()):
+                ir, module, source, data, entries, after = self.fixture(True, True)
+                correct = data.symbolic_expressions[0].symbol1
+                base = data.symbolic_expressions[0].symbol2
+                data.contents = b'\xff\xff\0\0end'
+                data.size = len(data.contents)
+                entries[0].size = entries[1].size = 2
+                entries[1].offset = 2
+                after.referent.offset = 4
+                data.symbolic_expressions[2] = data.symbolic_expressions.pop(1)
+                module.aux_data['symbolicExpressionSizes'].data = {gtirb.Offset(data, i): 2 for i in (0, 2)}
+                source.byte_interval.contents[8:12] = (0x78685929).to_bytes(4, 'little')
+                source.byte_interval.contents[16:20] = (0x8b29a909).to_bytes(4, 'little')
+                wrong_interval = gtirb.ByteInterval(address=correct.referent.address + 0x40000,
+                    contents=padding + bytes.fromhex('c0035fd6'), section=source.byte_interval.section)
+                wrong_block = gtirb.CodeBlock(offset=8, size=4, byte_interval=wrong_interval)
+                wrong = gtirb.Symbol('unsigned_wrong_case', payload=wrong_block, module=module)
+                data.symbolic_expressions[0] = gtirb.SymAddrAddr(4, 0, wrong, base)
+                key = next(iter(module.aux_data['functionBlocks'].data))
+                module.aux_data['functionBlocks'].data[key].update({correct.referent, base.referent})
+                if padding[:4] != bytes.fromhex('1f2003d5'):
+                    with self.assertRaisesRegex(ValueError, 'disagrees with its original lookup'):
+                        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                    continue
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertIs(data.symbolic_expressions[0].symbol1, correct)
+                self.assertEqual(bytes(data.contents[:4]), b'\xff' * 4)
+                self.assertEqual(entries[0].size, 4)
+                self.assertTrue(any(e.target is correct.referent for e in source.outgoing_edges))
+
+    def test_signed_byte_lifted_as_unsigned_with_padding(self):
+        for padding in (bytes.fromhex('1f2003d5') * 2, bytes.fromhex('000020d4') * 2):
+            with self.subTest(padding=padding.hex()):
+                ir, module, source, data, entries, after = self.fixture(True, True)
+                correct = data.symbolic_expressions[0].symbol1
+                base = data.symbolic_expressions[0].symbol2
+                data.contents = b'\xff\0end'
+                data.size = len(data.contents)
+                entries[0].size = entries[1].size = 1
+                entries[1].offset = 1
+                after.referent.offset = 2
+                module.aux_data['symbolicExpressionSizes'].data = {gtirb.Offset(data, i): 1 for i in (0, 1)}
+                source.byte_interval.contents[16:20] = (0x8b298909).to_bytes(4, 'little')
+                wrong_interval = gtirb.ByteInterval(address=correct.referent.address + 0x400,
+                    contents=padding + bytes.fromhex('c0035fd6'), section=source.byte_interval.section)
+                wrong_block = gtirb.CodeBlock(offset=8, size=4, byte_interval=wrong_interval)
+                wrong = gtirb.Symbol('unsigned_wrong_case', payload=wrong_block, module=module)
+                data.symbolic_expressions[0] = gtirb.SymAddrAddr(4, 0, wrong, base)
+                key = next(iter(module.aux_data['functionBlocks'].data))
+                module.aux_data['functionBlocks'].data[key].update({correct.referent, base.referent})
+                if padding[:4] != bytes.fromhex('1f2003d5'):
+                    with self.assertRaisesRegex(ValueError, 'disagrees with its original lookup'):
+                        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                    continue
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertIs(data.symbolic_expressions[0].symbol1, correct)
+                self.assertEqual(bytes(data.contents[:4]), b'\xff' * 4)
+                self.assertEqual(entries[0].size, 4)
+                self.assertTrue(any(e.target is correct.referent for e in source.outgoing_edges))
+
+    def test_wrong_signed_halfword_is_repaired_in_stay_narrow_fallback(self):
+        from unittest.mock import patch
+        for wrong in (False, True):
+            with self.subTest(wrong=wrong):
+                _, module, source, data, entries, after = self.fixture(True, True)
+                correct = data.symbolic_expressions[0].symbol1
+                base = data.symbolic_expressions[0].symbol2
+                data.contents = b'\xff\xff\0\0end'
+                data.size = len(data.contents)
+                entries[0].size = entries[1].size = 2
+                entries[1].offset = 2
+                after.referent.offset = 4
+                data.symbolic_expressions[2] = data.symbolic_expressions.pop(1)
+                module.aux_data['symbolicExpressionSizes'].data = {gtirb.Offset(data, i): 2 for i in (0, 2)}
+                source.byte_interval.contents[8:12] = (0x78685929).to_bytes(4, 'little')
+                source.byte_interval.contents[16:20] = (0x8b29a909).to_bytes(4, 'little')
+                if wrong:
+                    bi = gtirb.ByteInterval(address=correct.referent.address + 0x40000,
+                        contents=bytes.fromhex('c0035fd6'), section=source.byte_interval.section)
+                    target = gtirb.CodeBlock(size=4, byte_interval=bi)
+                    symbol = gtirb.Symbol('wrong_unsigned', payload=target, module=module)
+                    data.symbolic_expressions[0] = gtirb.SymAddrAddr(4, 0, symbol, base)
+                key = next(iter(module.aux_data['functionBlocks'].data))
+                module.aux_data['functionBlocks'].data[key].update({correct.referent, base.referent})
+                with patch.object(WidenAArch64ByteJumpTablesPass, '_validate_base_uses',
+                                  side_effect=ValueError('unproved byte jump-table base exit')):
+                    WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertEqual([b.size for b in entries], [2, 2])
+                self.assertIs(data.symbolic_expressions[0].symbol1, correct)
+                self.assertTrue(any(s.name == '.teapot_narrow_table_audit' for s in module.sections))
+
     def test_clang_moves_between_target_add_and_branch(self):
         for inserted in ('e0031faae103c0f2', '200000d000fc1791'):
             with self.subTest(inserted=inserted):
@@ -585,6 +891,55 @@ class WidenByteJumpTablesTests(unittest.TestCase):
                 edit_byte_interval(source.byte_interval, 20, 0, bytes.fromhex(inserted))
                 WidenAArch64ByteJumpTablesPass().end_module(module, [])
                 self.assertEqual([block.size for block in entries], [4, 4])
+
+    def test_clang_halfword_dispatch_after_neg_and_three_moves(self):
+        # Cpython: unsigned halfword load, then NEG + three MOVs before BR.
+        # A write to the computed branch target must still leave it narrow.
+        for destination in (28, 9):
+            with self.subTest(destination=destination):
+                _, module, source, data, entries, after = self.fixture(signed=False)
+                data.contents = b'\0\0\1\0end'
+                data.size = len(data.contents)
+                entries[0].size = entries[1].size = 2
+                entries[1].offset = 2
+                after.referent.offset = 4
+                data.symbolic_expressions[2] = data.symbolic_expressions.pop(1)
+                module.aux_data['symbolicExpressionSizes'].data = {
+                    gtirb.Offset(data, i): 2 for i in (0, 2)}
+                interval = source.byte_interval
+                interval.contents[8:12] = (0x78685929).to_bytes(4, 'little')
+                interval.contents[16:20] = (0x8b090909).to_bytes(4, 'little')
+                # NEG Wd,W25; MOV W20,#1; MOV W26,#1; MOV X23,X24.
+                words = [0x4b1903e0 | destination, 0x52800034,
+                         0x5280003a, 0xaa1803f7]
+                edit_byte_interval(interval, 20, 0,
+                                   b''.join(w.to_bytes(4, 'little') for w in words))
+                before = bytes(source.contents)
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertEqual([b.size for b in entries],
+                                 [4, 4] if destination == 28 else [2, 2])
+                if destination == 28:
+                    decoded = list(GtirbInstructionDecoder(module.isa).get_instructions(source))
+                    self.assertEqual(decoded[2].mnemonic, 'ldr')
+                    self.assertIn('uxtw #2', decoded[4].op_str)
+                    self.assertEqual(bytes(source.contents[20:36]), before[20:36])
+                else:
+                    self.assertEqual(bytes(source.contents), before)
+
+    def test_clang_sxtw_between_target_add_and_branch(self):
+        # Gobmk schedules SXTW X8,W2 after computing the target in X9.
+        # The same scheduling slot must still reject a target-register write.
+        for destination in (8, 9):
+            with self.subTest(destination=destination):
+                _, module, source, _, entries, _ = self.fixture(signed=False)
+                word = 0x93407c40 | destination  # SXTW Xd,W2.
+                edit_byte_interval(source.byte_interval, 20, 0, word.to_bytes(4, 'little'))
+                before = bytes(source.contents)
+                WidenAArch64ByteJumpTablesPass().end_module(module, [])
+                self.assertEqual([block.size for block in entries],
+                                 [4, 4] if destination == 8 else [1, 1])
+                if destination == 9:
+                    self.assertEqual(bytes(source.contents), before)
 
     def test_constant_move_between_load_and_code_base(self):
         _, module, source, _, entries, _ = self.fixture(signed=False)

@@ -215,3 +215,9 @@ preinit array, followed by runtime shadow setup and then ASan. For a cached
 component produced before this change, rename its single validated CRT
 `.preinit_array` input section to `.teapot_crt_preinit` with target objcopy
 before relinking. `validate_linked` checks the final pointer order.
+
+AArch64 links also use `scripts/X64EarlyRuntime.ld` (the existing shared
+early-runtime fragment): the runtime maps its helper and DIFT shadows before
+ASan can call an interposed executable export. Cached component objects can
+be relinked with this fragment; their instrumentation is unchanged. Use an
+ARM runtime with allocation-free early stack-map discovery.
