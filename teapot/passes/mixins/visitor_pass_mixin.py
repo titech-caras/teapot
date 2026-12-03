@@ -1,4 +1,5 @@
 import gtirb
+from teapot.configs.blacklist import ifunc_resolver_index
 from gtirb_functions import Function
 from gtirb_rewriting import Pass, RewritingContext
 from gtirb_rewriting.assembly import Register
@@ -40,11 +41,13 @@ class VisitorPassMixin(Pass):
 
     def begin_module(self, module: gtirb.Module, functions, rewriting_ctx: RewritingContext) -> None:
         self.module = module
+        self.ifunc_resolver_index = ifunc_resolver_index(module)
         self.rewriting_ctx = rewriting_ctx
 
     def end_module(self, module: gtirb.Module, functions) -> None:
         del self.rewriting_ctx
         del self.module
+        del self.ifunc_resolver_index
 
     def insert_at(self, block: gtirb.CodeBlock, offset: int, patch):
         arch = getattr(self, "arch", None)

@@ -1,4 +1,4 @@
-"""Refuse a program that uses the names of the runtime it will be linked with.
+"""Separate program-local names from the runtime and refuse nonlocal collisions.
 
 The rewritten program refers to the runtime by name: Teapot's code to the
 architecture's checkpoint_lib_symbols and the contract anchor, which
@@ -7,9 +7,10 @@ functions to the runtime's wrappers, which DiftExtCallPass redirects them to
 (TeapotPipeline.runtime_names). The rewriter binds each such name to the
 module's symbol of that name. A program that defines one, such as a static
 variable called scratchpad, would have the instrumentation use its object
-instead of the runtime's. Such a program is refused before anything is
-rewritten, not renamed around. Every symbol of such a name counts, whatever its
-binding, type or section, and a value (absolute) symbol too.
+instead of the runtime's. Before this check, the shared input preflight renames
+LOCAL definitions in place, preserving their identity and all code, data and
+auxdata references. Nonlocal definitions remain refused, regardless of type or
+section. Missing ELF binding information does not establish locality.
 
 A program that only refers to such a name (an undefined, imported symbol) is
 refused too: after the final link its references would reach the runtime's
@@ -76,6 +77,28 @@ def _undefined(module: gtirb.Module, symbol: gtirb.Symbol) -> bool:
         return False
     entry = _entry(module, symbol)
     return entry is None or entry[4] == SHN_UNDEF
+
+
+def rename_local_runtime_symbols(module: gtirb.Module, names: Iterable[str]) -> None:
+    """Free runtime names without changing the program's symbol references.
+
+    GTIRB expressions and symbol auxdata refer to the Symbol, not its spelling.
+    Keep that object (and its UUID, referent and ELF entry) intact. Use a neutral
+    name so even a runtime contract anchor loses its reserved prefix.
+    """
+    names = frozenset(names)
+    taken = set(names) | {symbol.name for symbol in module.symbols}
+    targets = sorted((symbol for symbol in module.symbols
+                      if symbol.name in names and _entry(module, symbol) is not None
+                      and _entry(module, symbol)[2] == "LOCAL" and not _undefined(module, symbol)),
+                     key=lambda symbol: (symbol.name, getattr(symbol.referent, "address", None) or
+                                         symbol.value or 0, symbol.uuid.bytes))
+    index = 0
+    for symbol in targets:
+        while f"__teapot_local_{index}" in taken:
+            index += 1
+        symbol.name = f"__teapot_local_{index}"
+        taken.add(symbol.name)
 
 
 def _forwarded_to(module: gtirb.Module, symbol: gtirb.Symbol):

@@ -63,7 +63,7 @@ class X64TransientRepPass(X64DiftOperandHelpers):
 
     def _build_rep_patch(self, effects, inst, block, *, function=None):
         # Capture this per patch: rendering occurs after visiting other functions.
-        propagate_tags = self.enable_dift and (function is None or not is_blacklisted_function(function))
+        propagate_tags = self.enable_dift and (function is None or not is_blacklisted_function(function, getattr(self, "ifunc_resolver_index", None)))
         state = ScratchpadSlots.X64_REP_STATE
         label = f".L__transient_rep{SYMBOL_SUFFIX}"
         count = "ecx" if effects.address_size == 4 else "rcx"

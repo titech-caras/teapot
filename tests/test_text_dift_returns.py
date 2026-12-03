@@ -35,9 +35,9 @@ func:
 .Lfunc_end0:
     .size func, .Lfunc_end0-func
 """)
-                self.assertIn(f"{branch} .Lfunc_end0", body)
+                self.assertIn(f"{branch} .L__teapot_dift_func_end0", body)
                 self.assertNotRegex(body, r"(?m)^\s*retq?\s*$")
-                self.assertTrue(body.rstrip().endswith(".Lfunc_end0:"))
+                self.assertTrue(body.rstrip().endswith(".L__teapot_dift_func_end0:"))
 
     @unittest.skipUnless(platform.machine() == "x86_64" and shutil.which("cc"),
                          "requires native x64 and C compiler")

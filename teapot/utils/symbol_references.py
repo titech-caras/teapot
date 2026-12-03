@@ -15,7 +15,9 @@ name resolve alike: the same place, or the same external, with the same ELF
 symbol entry (binding, type, visibility, section, size), the same complete
 version and the same forwarding target. Otherwise a LOCAL symbol referred to by
 its address gets an alias at exactly its place, named from its UUID, which no
-other symbol has. Any other reference to a shared name is refused
+other symbol has. For a defined global object conflicting only with private local
+objects, those local nodes receive unique names while the global linker name
+is preserved. Any remaining reference to a shared name is refused
 (AmbiguousReferenceError): to an external, to a GLOBAL, WEAK, versioned,
 forwarded, thread-local or GNU_IFUNC symbol, or through a GOT, PLT or TLS
 relocation. The symbol's linker identity, not only its address, decides what
@@ -208,6 +210,24 @@ def reference_symbol(symbol: gtirb.Symbol, attributes: Iterable = ()) -> gtirb.S
     peers = [other for other in module.symbols_named(symbol.name) if _resolution(other) != resolution]
     if not peers:
         return symbol
+    # Preserve a defined global object's linker name. Local object names are
+    # private to this module; rename those exact nodes, keeping every UUID-based
+    # reference and their ELF binding intact.
+    entry = _elf_info(symbol)
+    if (entry is not None and entry[1:3] == ("OBJECT", "GLOBAL")
+            and isinstance(symbol.referent, gtirb.DataBlock)
+            and gtirb.Section.Flag.ThreadLocal not in symbol.referent.section.flags
+            and _version(symbol) is None and _forwarded_to(symbol) is None
+            and all(_elf_info(peer) is not None
+                    and _elf_info(peer)[1:3] == ("OBJECT", "LOCAL")
+                    and isinstance(peer.referent, gtirb.DataBlock)
+                    and not _not_aliasable(peer, ()) for peer in peers)):
+        renames = [(peer, generate_distinct_label_name(".L__teapot_private_object", peer.uuid))
+                   for peer in peers]
+        if all(not list(module.symbols_named(name)) for _, name in renames):
+            for peer, name in renames:
+                peer.name = name
+            return symbol
     reason = _not_aliasable(symbol, attributes)
     if reason:
         others = sorted(peers, key=lambda other: other.uuid.bytes)

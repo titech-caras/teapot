@@ -34,7 +34,7 @@ class TransientCoveragePass(VisitorPassMixin, RegInstAwarePassMixin):
         super().end_module(module, functions)
 
     def visit_function(self, function: Function):
-        if is_blacklisted_function(function):
+        if is_blacklisted_function(function, getattr(self, "ifunc_resolver_index", None)):
             return
 
         if self.reg_manager is not None:

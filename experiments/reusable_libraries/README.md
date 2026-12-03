@@ -60,6 +60,29 @@ contract is the `libcheckpoint.contract.json` beside the libcheckpoint archive o
 fingerprint enters the key, so archives with the same ABI share components; each component's record lists
 the capabilities it needs. The runtime checks these records at startup. The conversion opt-in flags are the converter's.
 
+Executable C++ exceptions and `__cxa_atexit` are accepted by default. Keep
+libstdc++, libgcc_s, libc and libm external: the original code's symbolic LSDA
+and CFI are preserved through instrumentation, while the transient copy has no
+unwind entries. Static and function-local static destructors retain the
+executable's CRT lifecycle without `--preserve-selected-lifecycle`.
+Selected libraries still refuse exceptions; the other binding and loader
+restrictions in the converter contract continue to apply.
+Non-PIC executables may import libstdc++ weak typeinfo/vtable data through COPY
+relocations. These keep loader COPY semantics and require an exact external
+provider. Executable weak definitions, including inline/template COMDATs, retain
+their original binding and are accepted by default. Undefined weak imports such
+as `__cxa_pure_virtual` require `--preserve-weak-imports`. Selected-library weak
+definitions/copies and GNU-unique objects remain refused. Defined GNU_UNIQUE
+objects in the executable retain their binding, visibility and dynamic exports;
+external GNU_UNIQUE definitions share the loader's original unique-object identity.
+`LD_DYNAMIC_WEAK` is outside the converter contract.
+
+Use the Dockerfile's pinned DDisasm: its liveness masks include exceptional
+successors and preserve the registers read by the active CFI at calls, including
+callbacks from external libraries. Older masks can let instrumentation overwrite
+a value needed by a catch handler. Teapot continues to consume DDisasm's masks;
+it does not impose a separate C++ register-allocation policy.
+
 For integer-only LP64 inputs, explicitly pass `--riscv-profile lp64-pure`;
 `riscv64-lp64-pure` is then the default mode for that profile. The normal
 `riscv64` mode remains LP64D and does not accept a pure runtime. All executable,
@@ -116,6 +139,27 @@ runtime. The script gathers every component's normal and transient code into two
 gives each component its own coverage-guard storage, based on the guard-start symbol after input-section
 alignment.
 
+If `components.json` contains `required_linker_flags`, pass every entry to the
+final linker (with `-Xlinker` before each entry when using a compiler driver).
+These preserve the executable's existing GNU_UNIQUE dynamic object exports and
+definitions also provided by external DSOs (executable interposition);
+the reconstructed objects retain their original binding and visibility.
+GNU_UNIQUE definitions remain unsupported in selected libraries.
+
+After the final link, validate retained COPY destinations and those original
+dynamic exports against the admission record:
+
+```sh
+PYTHONPATH=. python3 -m tools.sharedlib.validate_linked --inputs OUT/inputs.json FINAL_ELF
+```
+
+When linking the pinned honggfuzz archives, repeat `--fuzzer-archive PATH` for
+each archive in the validator command. On x64 and RV64 the generated layout
+can retain an executable's own TLS alongside those archives. The validator
+checks each original variable's thread-pointer displacement and the original
+TLS initializer, including pointer relocations. On x64 a zero-filled archive
+prefix can become part of the file image when the executable has initialized TLS.
+
 Both RV profiles use `-Wl,--no-relax` at the owned instrumented final
 compiler-driver link; pure also uses `-Wl,-z,separate-code`. These are plain
 flags and do not change baseline or object-assembly flags.
@@ -150,4 +194,17 @@ Fresh lifts refuse unexplained frontend warnings.
 
 - Restore points are placed from each component's standalone liveness. Near the ROB limit, instruction counters,
   and so which reports appear, can therefore differ from a whole-program rewrite of the same program.
-- No nested speculation, no parallel execution and no constructor ordering beyond the converter's contract.
+- Nested speculation only with `--enable-nested-speculation` and the hashed nested runtime
+  (`libcheckpoint_nested_hashed`) for every component. Each component numbers its hashed
+  checkpoint sites from zero, so equal site indices in different components share hash inputs.
+- No parallel execution and no constructor ordering beyond the converter's contract.
+
+
+For x64 final links, the generated `layout.ld` places libcheckpoint's existing
+instrumentation-state preinit before ASan's preinit. ASan can call executable
+exports such as `pthread_key_create` before main; the DIFT shadow must already
+exist at that point. This keeps the program's original interposition and leaves
+checkpoint enabling at main. `validate_linked` rejects an instrumented x64 ELF
+whose runtime preinit is not first. For standalone Teapot output, add
+`-Wl,-T,/path/to/teapot/scripts/X64EarlyRuntime.ld` to the final link. Existing
+component objects can be relinked with that script, without rewriting them.

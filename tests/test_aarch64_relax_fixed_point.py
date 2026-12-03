@@ -99,6 +99,25 @@ def build_skip_case():
 
 
 class AArch64RelaxFixedPointTests(unittest.TestCase):
+    def test_external_call_growth_keeps_cfi_after_the_complete_call(self):
+        module, interval, blocks = build_layout_growth_case()
+        start = ('.cfi_startproc', [], module.uuid)
+        state = ('.cfi_def_cfa_offset', [32], module.uuid)
+        end = ('.cfi_endproc', [], module.uuid)
+        module.aux_data['cfiDirectives'] = gtirb.AuxData({
+            gtirb.Offset(blocks[1], 0): [start],
+            gtirb.Offset(blocks[1], 4): [state],
+            gtirb.Offset(blocks[3], 4): [end],
+        }, 'mapping<Offset,sequence<tuple<string,sequence<int64_t>,UUID>>>')
+        AArch64Architecture().relax_conditional_branches(module, direct_pads={})
+        self.assertEqual(blocks[1].size, 12)
+        self.assertEqual(blocks[3].size, 12)
+        self.assertEqual(module.aux_data['cfiDirectives'].data, {
+            gtirb.Offset(blocks[1], 0): [start],
+            gtirb.Offset(blocks[1], 12): [state],
+            gtirb.Offset(blocks[3], 12): [end],
+        })
+
     def test_skip_labels_are_named_by_address_not_at_random(self):
         names = []
         for _ in range(2):
@@ -141,13 +160,13 @@ class AArch64RelaxFixedPointTests(unittest.TestCase):
         ):
             AArch64Architecture().relax_conditional_branches(module, direct_pads={})
 
-        self.assertEqual(blocks[-1].offset, 48)
+        self.assertEqual(blocks[-1].offset, 72)
         self.assertEqual(
-            interval.contents[:12],
-            bytes.fromhex("100000901002009100023fd6"),
+            interval.contents[20:24],
+            bytes.fromhex("00025fd6"),  # trusted RET x16, after saving IP0 and setting LR
         )
 
-    def test_relaxed_branch_to_a_direct_label_lands_on_the_pad(self):
+    def test_relaxed_branch_keeps_the_exact_direct_entry_after_restoring_ip(self):
         # bl body; b body; pad: nop; body: ret. Direct transfers name the label
         # after the pad; relaxed into BLR/BR, they are indirect and must land
         # on the pad itself.
@@ -191,10 +210,14 @@ class AArch64RelaxFixedPointTests(unittest.TestCase):
         ):
             arch.relax_conditional_branches(module, direct_pads={label: pad})
 
-        # Both became ADRP/ADD/BR(L) through IP0, to the pad.
-        self.assertEqual(len(interval.symbolic_expressions), 4)
-        self.assertEqual({expression.symbol for expression in interval.symbolic_expressions.values()},
-                         {pad})
+        # Both trusted continuations share a private restore, then enter the
+        # original direct label. The public pad is still intact at its symbol.
+        self.assertEqual(interval.contents[blocks[2].offset:blocks[2].offset + 4],
+                         (0xD503201F).to_bytes(4, 'little'))
+        landing = interval.symbolic_expressions[8].symbol.referent
+        self.assertIs(interval.symbolic_expressions[blocks[1].offset + 24].symbol.referent, landing)
+        self.assertEqual(landing.offset + landing.size, label.referent.offset)
+        self.assertNotIn(pad, {e.symbol for e in interval.symbolic_expressions.values()})
 
 
 if __name__ == "__main__":

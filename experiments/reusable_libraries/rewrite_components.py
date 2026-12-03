@@ -39,7 +39,7 @@ from teapot.datacls.linked_component import LinkedComponent
 from teapot.arch import get_arch, module_isa_name
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
-from teapot.utils.serialization import compact_for_pprinter, save_protobuf_ordered
+from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
 from experiments.reusable_libraries.targets import (
     for_machine, mode_for, mode_metadata, target_for, MODES, TARGET_IDENTIFICATIONS)
 
@@ -64,7 +64,7 @@ def dump(path, value):
 
 def component_assembler_argv(module, compiler, assembly, output, isa, tag_storage):
     from teapot.fault_risc_assembly import fault_risc_assembler_flags
-    return [compiler, "-c", assembly, "-o", output,
+    return [compiler, "-c", "-Wa,--fatal-warnings", assembly, "-o", output,
             *(['-mno-relax', '-Wa,-mno-relax'] if isa == 'RISCV64' else []),
             *(['-march=armv8.5-a+memtag'] if tag_storage == 'mte' else []),
             *fault_risc_assembler_flags(module)]
@@ -230,7 +230,9 @@ def exports(item, converter, functions_only=True):
                 or symbol['name'] in item.get('executable_interpositions', ())
                 or (symbol["binding"] != "STB_GLOBAL" and not (
                     item['role'] == 'executable' and
-                    symbol['name'] in item.get('executable_weak_callbacks', ())))
+                    (symbol['name'] in item.get('executable_weak_callbacks', ()) or
+                     (symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS')
+                      and symbol['type'] == 'STT_OBJECT'))))
                 or symbol["visibility"] != "STV_DEFAULT"):
             continue
         names.add(converter.reconstructed_symbol_name(symbol, item))
@@ -348,9 +350,11 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
             UUID(row['function_uuid']): (function_fingerprint(module, UUID(row['function_uuid'])), row['id'])
             for row in evidence['records']}, SCHEMA)
         dump(directory / 'pointer-return-contracts.json', evidence)
+    library_tls = None
     if item["role"] == "selected":
         converter.localize_private_library_definitions(module, item)
         converter.bind_executable_interpositions(module, item)
+        library_tls = converter.rewrite_library_tls(module, item)
     converter.validate_copy_forwarding(module, item)
     converter.align_executable_preinit_array(module, item)
     version_bindings = (converter.resolve_selected_symbol_versions(module, item, args.selected_sonames)
@@ -359,6 +363,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     if args.preserve_selected_lifecycle:
         dump(directory / "lifecycle.json", converter.preserve_selected_lifecycle(module, item, priority))
     own_exports = exports(item, converter)
+    private_namesakes = converter.rename_private_export_namesakes(module, item, own_exports)
     for name in own_exports:
         definitions = [symbol for symbol in module.symbols_named(name)
                        if isinstance(symbol.referent, gtirb.CodeBlock)]
@@ -397,14 +402,27 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     compact_stats = compact_for_pprinter(ir)
     dump(directory / "compaction.json", asdict(compact_stats))
     print("[teapot] compact component output " + json.dumps(asdict(compact_stats)), flush=True)
-    save_protobuf_ordered(ir, instrumented)
+    instrumented, expression_sidecar = save_pprinter_input(ir, instrumented)
     # --layout: rewritten intervals keep their original addresses while growing, so they can
     # overlap; the pprinter finds function aliases by address and would otherwise print a
     # normal function's .size inside a transient function that shares its address.
     printer = [args.pprinter, "--ir", instrumented, "--asm", directory / "raw.S",
                "--policy", "complete", "--shared", "no", "--layout"]
+    if expression_sidecar is not None:
+        # Rewriting is finished. Release analysis state before the printer
+        # restores the expression maps in its own process.
+        import gc
+        del pipeline
+        gc.collect()
+        printer += ["--symbolic-expression-sidecar", expression_sidecar]
+        dump(directory / "printer-input.json", {
+            "ir": instrumented.name, "symbolic_expression_sidecar": expression_sidecar.name,
+            "sidecar_required": True, "format": "GTIRBSE1"})
     if item["role"] == "selected" and not args.preserve_selected_lifecycle:
         printer += ["--skip-section", ".init", ".fini"]
+    if instrumented.with_suffix('.payload').exists():
+        printer = [sys.executable, args.teapot / 'tools/sharedlib/pprinter_payload.py',
+                   '--ir', instrumented, '--', *printer]
     run(directory, "print", printer)
     # The printer emits Teapot's section flags and global guard bounds itself.
     from teapot.fault_risc_assembly import emit_fault_risc_scopes
@@ -419,9 +437,20 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     validate_object(directory / "component.o", component_id, own_exports, len(item["application_fdes"]),
                     item['machine'], converter.eh_cfi_entries, args.target_identification,
                     riscv_profile=getattr(args, 'riscv_profile', 'lp64d'))
-    recorded = ["key.json", "lift.gtirb", "instrumented.gtirb", "raw.S", "component.o",
+    recorded = ["key.json", "lift.gtirb", instrumented.name, "raw.S", "component.o",
                 "selected-version-bindings.json", "compaction.json",
                 "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json"]
+    if expression_sidecar is not None:
+        recorded += [expression_sidecar.name, "printer-input.json"]
+    if instrumented.with_suffix('.payload').exists():
+        loader_receipt = json.loads(instrumented.with_suffix('.loader.json').read_text())
+        recorded += [instrumented.with_suffix('.payload').name,
+                     instrumented.with_suffix('.loader.json').name,
+                     loader_receipt['loader_filename']]
+    if isa == 'RISCV64':
+        from teapot.arch.riscv64.relocation_audit import audit_branch_relocations
+        dump(directory / 'branch-range-audit.json', audit_branch_relocations(directory / 'component.o'))
+        recorded.append('branch-range-audit.json')
     if assembly.name != "raw.S":
         recorded.append(assembly.name)
     if args.preserve_selected_lifecycle:
@@ -431,10 +460,13 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     result = {"component_id": component_id, "role": item["role"], "input_sha256": item["sha256"],
               "allow_runtime_symbol_lookup": item.get("allow_runtime_symbol_lookup", False),
               "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
+              "relocation_complete_data": getattr(args, "relocation_complete_data", False),
               "allow_executable_weak_callbacks": args.allow_executable_weak_callbacks,
               "executable_weak_callbacks": sorted(item.get('executable_weak_callbacks', ())),
               **mode_metadata(isa, args.mode, args.target_identification),
               "exports": sorted(own_exports), "linked_exports": sorted(exports(item, converter, False)),
+              "private_export_namesakes": private_namesakes, "library_tls": library_tls,
+              "version_namesakes": item.get("version_namesakes", []),
               "guard_count": guard_count, "coverage": coverage,
               "shadow_mapping_enforcement": args.contract.shadow_mapping_enforcement,
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",
@@ -546,10 +578,14 @@ def main():
                         help="roll back transient stores into the runtime metadata interval")
     parser.add_argument("--transient-store-guard-gated", action="store_true",
                         help="with --transient-store-guard, check only tagged store addresses")
+    parser.add_argument("--enable-nested-speculation", action="store_true",
+                        help="hashed nested speculation; link checkpoint_nested_hashed in every component")
     parser.add_argument("--allow-executable-weak-callbacks", action="store_true", default=False,
                         help="explicitly retain executable weak callbacks after full binding-closure validation")
     parser.add_argument('--allow-runtime-symbol-lookup', action='store_true', default=False,
                         help='allow executable/selected-DSO loader imports; dynamically loaded code stays uninstrumented')
+    parser.add_argument('--relocation-complete-data', action='store_true', default=False,
+                        help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
     args = parser.parse_args()
@@ -609,7 +645,8 @@ def main():
         enable_fault_continue=args.fault_continue,
         enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect,
         enable_transient_store_guard=args.transient_store_guard,
-        enable_transient_store_guard_gated=args.transient_store_guard_gated)
+        enable_transient_store_guard_gated=args.transient_store_guard_gated,
+        enable_nested_speculation=args.enable_nested_speculation)
     # Once, before any cache lookup: a cached component skips the pipeline and
     # with it the rewrite-time check against this runtime.
     from gtirb_rewriting.abi import _ABIS
@@ -642,6 +679,7 @@ def main():
                "conversion_options": conversion_options,
                "allow_runtime_symbol_lookup": args.allow_runtime_symbol_lookup,
                "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
+               "relocation_complete_data": getattr(args, "relocation_complete_data", False),
                "dift_layout": args.mode_layout, 'isa': isa,
                'component_targets_sha256': sha(args.teapot / 'experiments/reusable_libraries/targets.py'),
                'pointer_contract_producer_sha256': sha(args.teapot / 'tools/sharedlib/aarch64_return_abi.py')}
@@ -659,9 +697,15 @@ def main():
         link_support.append(converter.build_lifecycle_dispatcher(args, objects[0], objects[1:], order).name)
     if args.target_identification == 'aarch64-bti-pac':
         link_support.append(build_bti_startup(args).name)
-    layout = component_layout(components, args.target_identification)
+    tls_adapter = converter.build_library_tls_adapter(args, selected)
+    if tls_adapter:
+        link_support.append(tls_adapter.name)
+    layout = component_layout(components, args.target_identification, executable.get("tls_layout"))
     (args.out / "layout.ld").write_text(layout)
     total_guards = sum(component['guard_count'] for component in components)
+    required_linker_flags = converter.executable_export_link_flags(executable)
+    if isa == 'ARM64':
+        required_linker_flags.append('--emit-relocs')
     for index, component in enumerate(components):
         shutil.copyfile(Path(component["cache_path"]) / "component.o",
                         args.out / ("component-{:03d}.o".format(index)))
@@ -671,9 +715,12 @@ def main():
                                            "loaded modules are uninstrumented; merged selected definitions need not be discoverable"
                                            if args.allow_runtime_symbol_lookup else "no alternate runtime symbol lookup"),
                                        "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
+                                       "relocation_complete_data": getattr(args, "relocation_complete_data", False),
                                        **mode_metadata(isa, args.mode, args.target_identification),
                                        "runtime_contract": contract_identity(args.contract),
                                        "link_support": link_support,
+                                       **({'required_linker_flags': required_linker_flags}
+                                          if required_linker_flags else {}),
                                        **({'riscv_final_link_requirements': {
                                            'status': 'required_not_linked',
                                            'profile': args.riscv_profile,
@@ -683,6 +730,7 @@ def main():
     print(json.dumps({"components": len(components), "cache_hits": sum(c["cache_hit"] for c in components),
                       "allow_runtime_symbol_lookup": args.allow_runtime_symbol_lookup,
                       "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
+                      "relocation_complete_data": getattr(args, "relocation_complete_data", False),
                       "total_guards": total_guards}), flush=True)
 
 
@@ -704,7 +752,45 @@ def build_bti_startup(args):
     return obj
 
 
-def component_layout(components, target_identification='software'):
+def component_tls_sections(isa, tls):
+    """Keep the main TLS template next to TP when archive members add .tbss."""
+    if not tls or tls['misalignment'] or isa not in ('X64', 'RISCV64'):
+        return ''
+    align = max(1, tls['align'])
+    tdata = '.tdata .tdata.* .gnu.linkonce.td.*'
+    tbss = '.tbss .tbss.* .gnu.linkonce.tb.* .tcommon'
+    if isa == 'X64':
+        # Variant II: put archive zeros below the executable. Pad the prefix so
+        # the original distance from its first byte to aligned TP is preserved.
+        span = (tls['memsz'] + align - 1) // align * align
+        first = '.tdata' if tls['filesz'] else '.tbss'
+        main_sections = tdata if tls['filesz'] else tbss
+        trailing_bss = f'.tbss : {{ *({tbss}) }}' if tls['filesz'] else ''
+        return f"""SECTIONS {{
+  {first} : ALIGN({align}) {{
+    *.a:*({tbss})
+    . = ALIGN(. + {span}, ALIGNOF({first})) - {span};
+    *({main_sections})
+  }}
+  {trailing_bss}
+}} INSERT BEFORE .init_array;"""
+    if not tls['filesz']:
+        # Variant I, a single .tbss: the normal executable-first input order
+        # already puts the executable at offset zero.
+        return ''
+    # Keep archive alignment from rounding up the beginning of the main .tbss.
+    # Separate NOBITS outputs need an explicit address: .tbss does not advance
+    # the ordinary location counter in a GNU ld script.
+    return f"""SECTIONS {{
+  .tdata ALIGN(MAX({align}, MAX(ALIGNOF(.tdata), ALIGNOF(.teapot_archive_tbss)))) : {{ *({tdata}) }}
+  .tbss : {{ *component-000.o({tbss}) }}
+  .teapot_archive_tbss ALIGN(ADDR(.tdata) + {tls['memsz']}, MAX(1, ALIGNOF(.teapot_archive_tbss))) : {{
+    *.a:*({tbss})
+  }}
+}} INSERT BEFORE .init_array;"""
+
+
+def component_layout(components, target_identification='software', tls=None):
     if target_identification not in TARGET_IDENTIFICATIONS:
         raise ValueError('unsupported target identification: ' + target_identification)
     if target_identification == 'aarch64-bti-pac':
@@ -743,6 +829,10 @@ def component_layout(components, target_identification='software'):
     # runtime's __start_/__stop_ walk refers to them.
     layout += ["    __guard_end__teapot__ = .; }",
                "  teapot_contract : ALIGN(8) { KEEP(*(teapot_contract)) }", "} INSERT AFTER .data;"]
+    if any(component.get('isa') == 'X64' for component in components):
+        layout.append((Path(_ROOT) / 'scripts/X64EarlyRuntime.ld').read_text())
+    if tls:
+        layout.append(component_tls_sections(components[0]['isa'], tls))
     return "\n".join(layout) + "\n"
 
 

@@ -168,6 +168,9 @@ def copy_section(section: gtirb.Section, name: str,
     symbol_list = [s for s in section.module.symbols
                    if isinstance(s.referent, gtirb.CodeBlock) and s.referent.section.name == section.name]
     symbol_copy_mapping = {}
+    pcrel_proof = module.aux_data.get("riscvRelocationBackedPcrelAnchors")
+    if pcrel_proof is not None:
+        pcrel_proof.data = {getattr(symbol, "uuid", symbol) for symbol in pcrel_proof.data}
     for symbol in symbol_list:
         symbol_copy = gtirb.Symbol(
             name=symbol.name + SYMBOL_SUFFIX,
@@ -177,6 +180,8 @@ def copy_section(section: gtirb.Section, name: str,
             module=section.module
         )
         symbol_copy_mapping[symbol.uuid] = symbol_copy
+        if pcrel_proof is not None and symbol.uuid in pcrel_proof.data:
+            pcrel_proof.data.add(symbol_copy.uuid)
 
     section_start_symbol = gtirb.Symbol(
         name=".__transient_start" + SYMBOL_SUFFIX,

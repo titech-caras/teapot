@@ -4,7 +4,7 @@ from teapot.utils.symbol_references import reference_name
 
 
 class RISCV64RelaxUnconditionalBranchesPass(Pass):
-    """Relax internal jumps and ABI transfers to external functions."""
+    """Relax internal branches/jumps and ABI transfers to external functions."""
 
     # JAL reaches just under +/-1 MiB. Relax at 768 KiB, then let the
     # architecture driver relayout and rescan until later growth reaches a
@@ -44,9 +44,10 @@ class RISCV64RelaxUnconditionalBranchesPass(Pass):
                 continue
             instruction = instructions[-1]
             is_tail = self.arch.is_unconditional_jump(instruction)
+            is_conditional = self.arch.is_branch_mnemonic(instruction.mnemonic)
             is_call = (instruction.mnemonic == "jal" and
                        instruction.reg_name(instruction.operands[0].reg) == "ra")
-            if not (is_tail or is_call):
+            if not (is_tail or is_call or is_conditional):
                 continue
 
             byte_interval_offset = block.offset + instruction.address - block.address
@@ -54,7 +55,7 @@ class RISCV64RelaxUnconditionalBranchesPass(Pass):
             if not isinstance(expression, gtirb.SymAddrConst):
                 continue
             target = expression.symbol.referent
-            if isinstance(target, gtirb.ProxyBlock) and expression.offset == 0:
+            if isinstance(target, gtirb.ProxyBlock) and expression.offset == 0 and not is_conditional:
                 # The final address is unknown in this module (including
                 # selected components). Use the psABI long form: ra for a
                 # call, or t1 for a tail. t1 is caller-saved and not an argument
@@ -83,7 +84,7 @@ class RISCV64RelaxUnconditionalBranchesPass(Pass):
                     Patch.from_function(long_external)))
                 self.relaxed += 1
                 continue
-            if not is_tail:
+            if not (is_tail or is_conditional):
                 continue
             if (not isinstance(target, gtirb.CodeBlock) or target.address is None or
                     target.section not in sections):
@@ -121,9 +122,19 @@ class RISCV64RelaxUnconditionalBranchesPass(Pass):
                 )
                 self.direct_landing_pads += 1
 
+            # GNU as expands a distant conditional into inverse-branch + JAL.
+            # Beyond JAL reach that still overflows; branch over our existing
+            # register-preserving long transfer on the untaken path instead.
+            skip = f".L__rv64_relax_skip_{self.arch.next_label_number('pcrel')}__teapot__"
+            inverse = {"beq":"bne", "bne":"beq", "blt":"bge", "bge":"blt",
+                       "bltu":"bgeu", "bgeu":"bltu"}
+            condition = (self.arch.retarget_last_operand(
+                inverse[instruction.mnemonic], instruction.op_str, skip) if is_conditional else "")
+
             @self.arch.constraints()
-            def long_jump(ctx, target_name=landing_name):
-                return self.arch.jump_symbol_with_first_spill_restore(target_name, "t0")
+            def long_jump(ctx, target_name=landing_name, guard=condition, end=skip):
+                transfer = self.arch.jump_symbol_with_first_spill_restore(target_name, "t0")
+                return f"{guard}\n{transfer}\n{end}:" if guard else transfer
 
             replacements.append((
                 block,

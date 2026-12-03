@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 import gtirb
 from elftools.elf.elffile import ELFFile
@@ -45,20 +46,33 @@ NONLOCAL_JUMPS = {'longjmp', '_longjmp', 'siglongjmp', '__longjmp', '__siglongjm
                  'setcontext', '__setcontext', 'swapcontext', '__swapcontext'}
 UNWIND_UNSUPPORTED = {'__cxa_throw', '__cxa_rethrow', '__cxa_atexit',
                       '_Unwind_Resume'} | NONLOCAL_JUMPS
+EXECUTABLE_CXX_UNWIND = {'__cxa_throw', '__cxa_rethrow', '__cxa_atexit', '_Unwind_Resume'}
 CRT_WEAK = {'__gmon_start__', '_ITM_registerTMCloneTable',
             '_ITM_deregisterTMCloneTable', '__cxa_finalize'}
 RELOCS_X64 = {1, 6, 7, 8}  # 64, GLOB_DAT, JUMP_SLOT, RELATIVE; COPY is resolved separately.
 ARCHITECTURES = {
     'EM_X86_64': {'name': 'x64', 'relocations': RELOCS_X64, 'copy': 5,
                  'relative': 8, 'got': 6, 'plt': 7, 'emulation': 'elf_x86_64',
-                 'interpreter': '/lib64/ld-linux-x86-64.so.2'},
+                 'interpreter': '/lib64/ld-linux-x86-64.so.2', 'tls_ie': 18, 'tls_dynamic': {16, 17, 36}},
     'EM_AARCH64': {'name': 'aarch64', 'relocations': {257, 1025, 1026, 1027},
                    'copy': 1024, 'relative': 1027, 'got': 1025, 'plt': 1026,
-                   'emulation': 'aarch64linux', 'interpreter': '/lib/ld-linux-aarch64.so.1'},
+                   'emulation': 'aarch64linux', 'interpreter': '/lib/ld-linux-aarch64.so.1',
+                   'tls_ie': 1030, 'tls_dynamic': {1028, 1029, 1031}},
     'EM_RISCV': {'name': 'riscv64', 'relocations': {2, 3, 5}, 'copy': 4,
                  'relative': 3, 'got': 2, 'plt': 5, 'emulation': 'elf64lriscv',
-                 'interpreter': '/lib/ld-linux-riscv64-lp64d.so.1'},
+                 'interpreter': '/lib/ld-linux-riscv64-lp64d.so.1', 'tls_ie': 11, 'tls_dynamic': {6, 7, 8, 9, 12}},
 }
+# An executable's own thread-local storage uses the Local-Exec and Initial-Exec
+# models only: 'tls_ie' is the TP-offset GOT relocation of an IE access.
+# General/Local-Dynamic and TLSDESC ('tls_dynamic': DTPMOD, DTPREL/DTPOFF and
+# TLSDESC relocations) are refused in it.
+# A selected library's own (.symtab-local) TLS is merged into the executable's
+# block. Its __tls_get_addr calls are rewritten to static helpers (see
+# rewrite_library_tls): LIBRARY_TLS gives the module-index relocation of a
+# tls_index GOT pair and the bias of its stored offset (TLS_DTV_OFFSET).
+# AArch64 uses TLSDESC, which the frontend lifts as plain GOT data and the
+# AArch64 printer cannot spell; that model stays refused by name.
+LIBRARY_TLS = {'EM_X86_64': (16, 0), 'EM_RISCV': (7, 0x800)}
 
 # Known x64 glibc/GCC CRT bodies. Only RIP-relative operands and cross-function
 # branch displacements vary; their actual targets are checked separately. This
@@ -80,6 +94,17 @@ class Unsupported(RuntimeError):
 
 def reject(code, path, detail):
     raise Unsupported('{}: {}: {}'.format(code, path, detail))
+
+
+def executable_export_link_flags(item):
+    """Retain original exports needed by external DSOs and GNU_UNIQUE lookup."""
+    if item['role'] != 'executable':
+        return []
+    return ['--export-dynamic-symbol=' + name for name in sorted({
+        symbol['name'] for symbol in item['symbols']
+        if symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS')
+        and symbol['type'] == 'STT_OBJECT' and symbol['section'] != 'SHN_UNDEF'}
+        | set(item.get('external_interposition_exports', ())))]
 
 
 @contextmanager
@@ -321,7 +346,7 @@ def copy_relocation_symbol(elf, section, relocation, symbols, path, role):
     # Only identical complete identities describe one COPY destination.
     if len(matches) > 1 and all(symbol == matches[0] for symbol in matches):
         matches = matches[:1]
-    if (len(matches) != 1 or raw['type'] != 'STT_OBJECT' or raw['binding'] != 'STB_GLOBAL'
+    if (len(matches) != 1 or raw['type'] != 'STT_OBJECT' or raw['binding'] not in ('STB_GLOBAL', 'STB_WEAK')
             or raw['visibility'] != 'STV_DEFAULT' or not isinstance(raw['section'], int)
             or raw['address'] != relocation['r_offset'] or raw['size'] <= 0):
         reject('COPY_RELOCATION', path, 'COPY must name its defined, sized data destination')
@@ -344,14 +369,40 @@ def validate_copy_forwarding(module, item):
                    and isinstance(target.referent, gtirb.ProxyBlock)
                    and target.name.split('@')[0] == symbol['name']
                    and info and info.data.get(source, ())[:4] ==
-                   (symbol['size'], 'OBJECT', 'GLOBAL', 'DEFAULT')]
+                   (symbol['size'], 'OBJECT', symbol['binding'].removeprefix('STB_'), 'DEFAULT')]
         if len(matches) != 1:
             reject('COPY_RELOCATION', item['path'], 'missing external COPY forwarding: ' + symbol['name'])
 
 
-def validate_linked_copies(elf, executable):
-    """The final loader must still initialize every admitted COPY destination."""
-    copies = executable.get('copy_relocations', ())
+def copy_provider_aliases(copy, providers):
+    """Aliases must be the same versioned object in the recorded external DSO."""
+    symbol = copy['symbol']
+    matches = [p for p in providers if p.get('soname') == copy['provider']]
+    if len(matches) != 1:
+        return set()
+    provider = matches[0]
+    if not provider.get('sha256') or sha(provider['path']) != provider['sha256']:
+        reject('COPY_RELOCATION', provider['path'],
+               'COPY provider changed since inspection')
+    originals = [s for s in provider['symbols'] if s['name'] == symbol['name']
+                 and s.get('version') == symbol.get('version')
+                 and s['size'] == symbol['size'] and s['type'] == 'STT_OBJECT'
+                 and isinstance(s['section'], int)]
+    if len(originals) != 1:
+        return set()
+    original = originals[0]
+    return {s['name'] for s in provider['symbols']
+            if all(s.get(k) == original.get(k) for k in
+                   ('section', 'address', 'size', 'type', 'visibility', 'version'))
+            and s['binding'] in ('STB_GLOBAL', 'STB_WEAK')}
+
+
+def validate_linked_copies(elf, executable, providers=(), selected=()):
+    """The final loader must still initialize every admitted COPY destination.
+    A COPY whose provider was merged (one of the selected) has no loader copy;
+    tools/sharedlib/validate_linked.py proves it became the library's object."""
+    merged = {item['soname'] for item in selected}
+    copies = [copy for copy in executable.get('copy_relocations', ()) if copy.get('provider') not in merged]
     if not copies:
         return
     symbols, _, _ = dynamic_symbol_records(elf)
@@ -371,8 +422,39 @@ def validate_linked_copies(elf, executable):
         symbol = copy['symbol']
         matches = [candidate for candidate in actual if all(candidate.get(key) == symbol.get(key)
                    for key in ('name', 'version', 'size'))]
+        if not matches:
+            aliases = copy_provider_aliases(copy, providers)
+            matches = [candidate for candidate in actual
+                       if candidate['name'] in aliases
+                       and all(candidate.get(k) == symbol.get(k) for k in
+                               ('version', 'version_library', 'size'))
+                       and any(original['name'] == symbol['name']
+                               and isinstance(original['section'], int)
+                               and all(original.get(k) == candidate.get(k) for k in
+                                       ('address', 'section', 'size', 'type', 'visibility', 'version', 'version_library'))
+                               and original['binding'] == symbol['binding']
+                               for original in symbols)]
         if len(matches) != 1 or copy['provider'] not in needed:
             reject('COPY_RELOCATION', executable['path'], 'final loader COPY lost: ' + symbol['name'])
+
+
+def validate_linked_executable_exports(elf, executable):
+    """Check that relinking retained the original external lookup identities."""
+    names = {flag.split('=', 1)[1] for flag in executable_export_link_flags(executable)}
+    if not names:
+        return
+    actual, _, _ = dynamic_symbol_records(elf)
+    for symbol in executable['symbols']:
+        if symbol['name'] not in names or symbol['section'] == 'SHN_UNDEF':
+            continue
+        keys = ('name', 'binding', 'type', 'visibility', 'version', 'version_default')
+        if symbol['type'] == 'STT_OBJECT':
+            keys += ('size',)
+        matches = [candidate for candidate in actual
+                   if isinstance(candidate['section'], int)
+                   and all(candidate.get(key) == symbol.get(key) for key in keys)]
+        if len(matches) != 1:
+            reject('MISSING_EXECUTABLE_EXPORT', executable['path'], symbol['name'])
 
 
 def selected_version_name(soname, name, version):
@@ -522,11 +604,21 @@ RISCV_CFI_RELOCATIONS = {
     52: (1, 6, 'sub'), 53: (1, 6, 'set'),
     54: (1, 8, 'set'), 55: (2, 16, 'set'), 56: (4, 32, 'set'), 57: (4, 32, 'pcrel'),
 }
+# Clang's AArch64 personality/LSDA encoding can use PREL64, which pyelftools
+# does not implement. The other entries are its existing AArch64 CFI recipes.
+AARCH64_CFI_RELOCATIONS = {
+    257: (8, 64, 'set'), 258: (4, 32, 'set'),
+    260: (8, 64, 'pcrel'), 261: (4, 32, 'pcrel'),
+}
 
 
 def riscv_cfi_value(kind, value, symbol, addend, place):
     """Apply one supported psABI relocation, preserving unaffected field bits."""
-    _, bits, operation = RISCV_CFI_RELOCATIONS[kind]
+    return cfi_relocation_value(RISCV_CFI_RELOCATIONS[kind], value, symbol, addend, place)
+
+
+def cfi_relocation_value(recipe, value, symbol, addend, place):
+    _, bits, operation = recipe
     mask = (1 << bits) - 1
     operand = symbol + addend
     if operation == 'add':
@@ -541,16 +633,17 @@ def riscv_cfi_value(kind, value, symbol, addend, place):
 
 
 def eh_cfi_entries(elf, path):
-    """Read CFI without skipping the RV64 ET_REL relocation/validation step.
+    """Read CFI with the target's ET_REL relocations applied for validation.
 
-    pyelftools 0.32 has no RISC-V relocation recipes. Apply the limited CFI
+    pyelftools lacks RISC-V recipes and AArch64 PREL64. Apply the limited CFI
     recipes to a private in-memory section copy before invoking its decoder.
     Original ET_REL bytes/relocations are untouched and still go to the linker.
     ET_REL code addresses remain section-relative, as in other architectures;
     this is not a final executable load-address or unwind-execution proof.
     """
-    if elf['e_machine'] != 'EM_RISCV' or elf['e_type'] != 'ET_REL':
+    if elf['e_machine'] not in ('EM_RISCV', 'EM_AARCH64') or elf['e_type'] != 'ET_REL':
         return elf.get_dwarf_info().EH_CFI_entries()
+    recipes = RISCV_CFI_RELOCATIONS if elf['e_machine'] == 'EM_RISCV' else AARCH64_CFI_RELOCATIONS
     eh_index = elf.get_section_index('.eh_frame')
     if eh_index is None:
         return []
@@ -562,15 +655,15 @@ def eh_cfi_entries(elf, path):
         symbols = elf.get_section(relocations['sh_link'])
         for relocation in relocations.iter_relocations():
             kind, offset = relocation['r_info_type'], relocation['r_offset']
-            if not relocation.is_RELA() or kind not in RISCV_CFI_RELOCATIONS:
+            if not relocation.is_RELA() or kind not in recipes:
                 reject('UNSUPPORTED_CFI_RELOCATION', path, str(kind))
             # GNU ld 2.42 subtracts S before adding A for SUB relocations,
             # unlike the psABI's V-S-A. Assembler-produced CFI uses A=0 here.
             # Do not validate a different unwind table from what that linker
             # will emit for a hand-crafted/nonstandard nonzero SUB addend.
-            if RISCV_CFI_RELOCATIONS[kind][2] == 'sub' and relocation['r_addend'] != 0:
+            if recipes[kind][2] == 'sub' and relocation['r_addend'] != 0:
                 reject('UNSUPPORTED_CFI_RELOCATION', path, 'nonzero SUB addend')
-            width, _, _ = RISCV_CFI_RELOCATIONS[kind]
+            width, _, _ = recipes[kind]
             if offset < 0 or offset + width > len(data):
                 reject('INVALID_CFI_RELOCATION', path, 'field outside .eh_frame')
             if relocation['r_info_sym'] >= symbols.num_symbols():
@@ -587,8 +680,8 @@ def eh_cfi_entries(elf, path):
             else:
                 reject('UNRESOLVED_CFI_RELOCATION', path, symbol.name)
             value = int.from_bytes(data[offset:offset + width], 'little')
-            relocated = riscv_cfi_value(kind, value, address, relocation['r_addend'],
-                                       eh['sh_addr'] + offset)
+            relocated = cfi_relocation_value(recipes[kind], value, address, relocation['r_addend'],
+                                             eh['sh_addr'] + offset)
             data[offset:offset + width] = relocated.to_bytes(width, 'little')
     dwarf = elf.get_dwarf_info(relocate_dwarf_sections=False)
     dwarf.eh_frame_sec = dwarf.eh_frame_sec._replace(stream=io.BytesIO(data))
@@ -895,8 +988,11 @@ def validate_linked_riscv_startup(elf, path):
     if table is None:
         reject('MISSING_LINKED_GP_METADATA', path, 'symbol table required')
     static = [sym_record(symbol) for symbol in table.iter_symbols() if symbol.name]
+    # Retained --emit-relocs entries are already applied, as in inspect().
     relocations = {relocation['r_offset']: relocation
                    for section in elf.iter_sections() if isinstance(section, RelocationSection)
+                   if not (not section['sh_flags'] & 2 and
+                           elf.get_section(section['sh_link'])['sh_type'] == 'SHT_SYMTAB')
                    for relocation in section.iter_relocations()}
     image = StartupImage(elf, static, relocations, elf.get_section_by_name('.dynsym'), path)
     image.rv_preinit(elf.get_section_by_name('.preinit_array'), static, allow_call_pair=True)
@@ -961,6 +1057,108 @@ def frontend_data_warning_proof(module, item, address):
             'recovered_data_blocks': sorted((b.address, b.size) for b in blocks)}
 
 
+def frontend_mapping_symbol_witness(module, item, symbols):
+    """Match the original .eh_frame labels and exclude even lost ELF references."""
+    indexes = module.aux_data['elfSymbolTabIdxInfo'].data
+    selected, moved = {}, {}
+    with Path(item['path']).open('rb') as stream:
+        elf = ELFFile(stream)
+        for symbol in symbols:
+            if not indexes.get(symbol):
+                return {}
+            for table, index in indexes[symbol]:
+                original = elf.get_section_by_name(table).get_symbol(index)
+                if (table != '.symtab' or original.name != symbol.name or original['st_size']
+                        or original['st_info']['type'] != 'STT_NOTYPE'
+                        or original['st_info']['bind'] != 'STB_LOCAL'
+                        or not isinstance(original['st_shndx'], int) or original['st_shndx'] == 0):
+                    return {}
+                section = elf.get_section(original['st_shndx'])
+                if original['st_value'] < section['sh_addr']:
+                    if section.name != '.eh_frame':
+                        return {}
+                    selected[table, index] = symbol.name
+                    moved.setdefault(symbol.name, []).append(dict(
+                        table=table, index=index, address=original['st_value'],
+                        section='.eh_frame', section_start=section['sh_addr']))
+        for section in elf.iter_sections():
+            if isinstance(section, RelocationSection):
+                table = elf.get_section(section['sh_link']).name
+                for relocation in section.iter_relocations():
+                    moved.pop(selected.get((table, relocation['r_info_sym'])), None)
+    return moved
+
+
+def frontend_unused_symbol_proofs(module, item, diagnostics):
+    """Inert local labels only; a name alone is not a symbol identity or proof."""
+    from teapot.arch import module_isa_name
+
+    if module is None or module.file_format != gtirb.Module.FileFormat.ELF:
+        return {}
+    names = set(re.findall(
+        r'WARNING: (?:Moving symbol to first block of section|Found integral symbol pointing into existing block):\s*(\S+)',
+        diagnostics))
+    info = module.aux_data.get('elfSymbolInfo')
+    indexes = module.aux_data.get('elfSymbolTabIdxInfo')
+    if not names or info is None or indexes is None:
+        return {}
+    groups = {name: list(module.symbols_named(name)) for name in names}
+    symbols = {s for group in groups.values() for s in group}
+    used = {s for bi in module.byte_intervals for expression in bi.symbolic_expressions.values()
+            for s in expression.symbols if s in symbols}
+    ids = {s.uuid: s for s in symbols}
+
+    def references(value):
+        if isinstance(value, gtirb.Node):
+            if value.uuid in ids:
+                used.add(ids[value.uuid])
+        elif isinstance(value, gtirb.Offset):
+            references(value.element_id)
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                references(key)
+                references(child)
+        elif isinstance(value, (tuple, list, set)):
+            for child in value:
+                references(child)
+        elif isinstance(value, uuid.UUID) and value in ids:
+            used.add(ids[value])
+
+    # ELF bookkeeping describes a symbol; every other UUID use is conservatively
+    # a reference, including CFI, forwarding, function names and unknown schemas.
+    for key, aux in module.aux_data.items():
+        if key not in ('elfSymbolInfo', 'elfSymbolTabIdxInfo') and any(
+                kind in aux.type_name for kind in ('UUID', 'Offset')):
+            references(aux.data)
+    proofs, mappings = {}, []
+    original_names = {s['name'] for s in item.get('static_symbols', ())}
+    original_names.update(s['name'] for s in item.get('symbols', ()))
+    for name, group in groups.items():
+        if not group or any(info.data.get(s, ())[:4] not in (
+                (0, 'NOTYPE', 'LOCAL', 'DEFAULT'), (0, 'NONE', 'LOCAL', 'DEFAULT')) for s in group):
+            continue
+        if re.fullmatch(r'\$d\.[0-9]+', name) and module_isa_name(module) in ('ARM64', 'RISCV64'):
+            moved = [s for s in group if isinstance(s.referent, gtirb.DataBlock)
+                     and s.referent.section.name == '.eh_frame'
+                     and s.referent.address == s.referent.section.address]
+            if moved and not any(s in used for s in moved):
+                mappings.extend(group)
+        elif re.fullmatch(r'\.L_[0-9a-f]+', name) and len(group) == 1 and group[0] not in used:
+            symbol, = group
+            if (symbol.value == int(name[3:], 16) and not symbol.at_end and indexes.data.get(symbol) == []
+                    and name not in original_names and info.data[symbol][4] == 0
+                    and any(b.address < symbol.value < b.address + b.size
+                            for b in module.byte_blocks_on(symbol.value))):
+                proofs[name] = dict(category='unreferenced-integral-symbol', symbol=name,
+                                    address=symbol.value, evidence='unused inferred local label')
+    if mappings:
+        for name, witness in frontend_mapping_symbol_witness(module, item, mappings).items():
+            proofs[name] = dict(category='unreferenced-mapping-symbol', symbol=name,
+                                evidence='unused moved mapping labels; original ELF has no references to these identities',
+                                moved_input_symbols=witness)
+    return proofs
+
+
 def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_data_pointers=False):
     """Distinguish failed candidate decodes of proven data from lost instructions.
 
@@ -968,12 +1166,14 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
     Its CIMM message is immediately followed by the addressed type-64 message;
     that exact pair can share the same evidence. Only the exact N52 grouped
     override diagnostic is admitted by the explicit opt-in. It is an unproven
-    heuristic, never a frontend_data_warning_proof. All other warnings fail.
+    heuristic, never a frontend_data_warning_proof. Inert local symbol warnings
+    need a separate reference/identity proof. All other warnings fail.
     """
     if type(allow_ambiguous_data_pointers) is not bool:
         reject('FRONTEND_POLICY', item['path'], 'explicit boolean policy required')
     lines = diagnostics.splitlines()
     accepted = []
+    unused_symbols = None
     pattern = r'WARNING: unhandled operand at (\d+), op type:(\d+)'
     grouped = (r'\t([^\t\r\n]+): ([1-9][0-9]*) word\(s\); first at 0x([0-9a-f]+) '
                r'\(([1-9][0-9]*) bytes, value 0x([0-9a-f]+)\)')
@@ -1018,12 +1218,29 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
         if (item['role'] == 'selected' and item['entry'] == 0 and
                 message == 'WARNING: Failed to set module entry point.'):
             continue
+        # The RV frontend forwards a module-local tls_index GOT pair to a symbol
+        # named after its relocation, which is unnamed. rewrite_library_tls
+        # replaces every reference to the pair and refuses any it cannot.
+        if (item['role'] == 'selected' and item.get('tls_index_slots') and item['machine'] == 'EM_RISCV'
+                and message == 'WARNING: Could not find GLOBAL/WEAK symbol for'):
+            accepted.append({'category': 'unnamed-tls-index-forwarding', 'diagnostic': message,
+                             'evidence': 'references rewritten by rewrite_library_tls'})
+            continue
         integral = re.fullmatch(r'WARNING: Found integral symbol pointing into existing block:\s*(\S+)', message)
         if integral and integral[1] in item.get('allow_integral_constant_symbols', []):
             accepted.append({'category': 'integral-constant', 'symbol': integral[1],
                              'diagnostic': message, 'evidence': 'caller named integral authorization',
                              'constant_value_preservation_claimed': False})
             continue
+        moved = re.fullmatch(r'WARNING: Moving symbol to first block of section:\s*(\S+)', message)
+        if integral or moved:
+            if unused_symbols is None:
+                unused_symbols = frontend_unused_symbol_proofs(module, item, diagnostics)
+            proof = unused_symbols.get((integral or moved)[1])
+            expected = 'unreferenced-integral-symbol' if integral else 'unreferenced-mapping-symbol'
+            if proof is not None and proof['category'] == expected:
+                accepted.append(dict(proof, diagnostic=message))
+                continue
         match = re.fullmatch(pattern, message)
         if message == 'WARNING: unsupported CIMM operand' and index < len(lines):
             following = re.fullmatch(pattern, lines[index].strip())
@@ -1043,6 +1260,8 @@ def frontend_argv(args, item, irpath):
     command = [args.ddisasm, item['path'], '--ir', irpath, '-j', str(args.jobs)]
     if args.allow_ambiguous_data_pointers:
         command.append('--allow-ambiguous-data-pointers')
+    if getattr(args, 'relocation_complete_data', False):
+        command.append('--relocation-complete-data')
     return command
 
 
@@ -1173,6 +1392,11 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                        any(s['section'] != 'SHN_UNDEF' for s in lookup)):
             reject('RUNTIME_SYMBOL_LOOKUP', path, ', '.join(sorted(all_names & LOOKUP)))
         unsupported_unwind = set(UNWIND_UNSUPPORTED)
+        if role == 'executable':
+            # Executables retain their CRT, __dso_handle and init/fini arrays.
+            # DDisasm's symbolic LSDA and CFI follow the normal code through
+            # the same rewrite/print path used by whole-program Teapot.
+            unsupported_unwind -= EXECUTABLE_CXX_UNWIND
         if preserve_selected_lifecycle:
             unsupported_unwind.discard('__cxa_atexit')
         if preserve_nonlocal_jumps:
@@ -1183,9 +1407,11 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
             if machine != 'EM_X86_64' and sec.name == '.note.gnu.property' and sec['sh_size']:
                 reject('UNSUPPORTED_PROPERTY_CONTRACT', path,
                        'selected Arm/RV GNU properties require an explicit preserved enforcement contract')
-            if sec['sh_flags'] & 0x400:
-                reject('TLS_SECTION', path, sec.name)
-            unsupported_startup = sec.name in {'.gcc_except_table', '.ctors', '.dtors'} or \
+            if sec['sh_flags'] & 0x400 and role != 'executable' and machine not in LIBRARY_TLS:
+                reject('UNSUPPORTED_TLS_MODEL', path, sec.name + ': selected-library TLS on AArch64 is TLSDESC, '
+                       'which the frontend lifts as unrelocated GOT data and the AArch64 printer cannot spell')
+            unsupported_startup = sec.name in {'.ctors', '.dtors'} or \
+                (sec.name == '.gcc_except_table' and role != 'executable') or \
                 (sec.name == '.preinit_array' and not rv_executable)
             if unsupported_startup and sec['sh_size']:
                 reject('UNSUPPORTED_STARTUP_OR_UNWIND_SECTION', path, sec.name)
@@ -1194,9 +1420,14 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
         for symbol in symbols + static:
             if symbol['type'] in ('STT_GNU_IFUNC', 'STT_LOOS'):
                 reject('IFUNC_SYMBOL', path, symbol['name'])
-            if symbol['type'] == 'STT_TLS':
+            # Only a library's private TLS is merged; an exported or imported
+            # TLS symbol would bind another module's accesses to this block.
+            if symbol['type'] == 'STT_TLS' and role != 'executable' and (
+                    machine not in LIBRARY_TLS or any(symbol is s for s in symbols)):
                 reject('TLS_SYMBOL', path, symbol['name'])
-            if symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS'):
+            if symbol['binding'] in ('STB_GNU_UNIQUE', 'STB_LOOS') and not (
+                    role == 'executable' and symbol['type'] == 'STT_OBJECT'
+                    and symbol['section'] != 'SHN_UNDEF'):
                 reject('GNU_UNIQUE_BINDING', path, symbol['name'])
             if symbol['binding'] == 'STB_WEAK':
                 crt_data_alias = (role == 'executable' and symbol['name'] == 'data_start'
@@ -1209,7 +1440,14 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                      and symbol['type'] in ('STT_FUNC', 'STT_NOTYPE') and not symbol.get('version')))
                 if callback and role == 'selected':
                     result['executable_weak_callbacks'].append(symbol['name'])
-                if not crt_data_alias and not callback and (symbol['section'] != 'SHN_UNDEF' or
+                # The executable is first in glibc's normal lookup scope;
+                # its weak definitions bind like global definitions. Keep
+                # their original binding, including C++ COMDAT definitions.
+                executable_definition = (role == 'executable'
+                    and symbol['section'] != 'SHN_UNDEF'
+                    and symbol['type'] in ('STT_FUNC', 'STT_OBJECT', 'STT_NOTYPE')
+                    and symbol['visibility'] in ('STV_DEFAULT', 'STV_HIDDEN'))
+                if not crt_data_alias and not callback and not executable_definition and (symbol['section'] != 'SHN_UNDEF' or
                         (not preserve_weak_imports and symbol['name'].split('@')[0] not in CRT_WEAK)):
                     reject('WEAK_BINDING', path, symbol['name'])
             if symbol['visibility'] not in ('STV_DEFAULT', 'STV_HIDDEN'):
@@ -1240,6 +1478,7 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
             result['aarch64_got_relocations'] = []
         counts = Counter()
         static_counts = Counter()
+        tls_slots = []
         for sec in elf.iter_sections():
             if not isinstance(sec, RelocationSection):
                 continue
@@ -1257,7 +1496,19 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                     symbol = copy_relocation_symbol(elf, sec, relocation, symbols, path, role)
                     result.setdefault('copy_relocations', []).append({
                         'address': relocation['r_offset'], 'symbol': symbol})
-                elif rtype not in architecture['relocations']:
+                elif (role == 'selected' and rtype == LIBRARY_TLS.get(machine, (None,))[0]
+                        and not relocation['r_info_sym'] and not relocation.entry.get('r_addend', 0)):
+                    tls_slots.append(relocation['r_offset'])
+                elif rtype in architecture['tls_dynamic']:
+                    reject('UNSUPPORTED_TLS_MODEL', path, 'dynamic TLS relocation {} (General/Local-Dynamic or '
+                           'TLSDESC); only Local-Exec and Initial-Exec are supported, and module-local '
+                           'General/Local-Dynamic in an x64 or RV64 selected library'.format(rtype))
+                elif rtype not in architecture['relocations'] and not (
+                        role == 'executable' and rtype == architecture['tls_ie']) and not (
+                        # GNU ld leaves an all-zero R_*_NONE for an Initial-Exec
+                        # GOT slot it resolved statically; the loader ignores it.
+                        role == 'executable' and rtype == 0 and not relocation['r_offset']
+                        and not relocation['r_info'] and not relocation.entry.get('r_addend', 0)):
                     reject('UNSUPPORTED_RELOCATION', path, str(rtype))
                 relocations[relocation['r_offset']] = dict(relocation.entry)
                 if machine == 'EM_AARCH64' and any(
@@ -1374,6 +1625,12 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                         continue
                     result['fde_count'] += 1
                     start, size = entry['initial_location'], entry['address_range']
+                    if role == 'executable' and size == 0:
+                        # No instruction can unwind through an empty range.
+                        # The frontend omits its CFI directives; the linker
+                        # regenerates .eh_frame_hdr from the retained FDEs.
+                        result['zero_length_fde_count'] = result.get('zero_length_fde_count', 0) + 1
+                        continue
                     sections = [s.name for s in elf.iter_sections()
                                 if s['sh_addr'] <= start < s['sh_addr'] + s['sh_size'] and s['sh_flags'] & 2]
                     names = sorted(address_names.get(start, set()))
@@ -1395,7 +1652,218 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                 reject('UNWIND_DECODE', path, str(error))
         result['static_symbols'] = static
         result['input_data_regions'] = arm64_input_data_regions(elf, static)
+        layout = tls_layout(elf)
+        if layout:
+            result['tls_layout'] = layout
+        if role == 'selected' and (layout or tls_slots):
+            result['tls_index_slots'] = library_tls_slots(elf, path, layout, tls_slots, relocations)
         return result
+
+
+def library_tls_slots(elf, path, layout, slots, relocations):
+    """[GOT address, block offset] of each module-local tls_index of a selected library."""
+    segment = next((s for s in elf.iter_segments() if s['p_type'] == 'PT_TLS'), None)
+    if (not layout or not slots or not layout['symbols'] or layout['misalignment']
+            or any(segment['p_vaddr'] <= address < segment['p_vaddr'] + segment['p_filesz'] for address in relocations)):
+        reject('TLS_SECTION', path, 'library TLS needs named variables, an aligned template without '
+               'relocations, and module-local tls_index accesses')
+    bias = LIBRARY_TLS[elf['e_machine']][1]
+    result = []
+    for address in sorted(slots):
+        word = [s for s in elf.iter_sections() if s['sh_type'] == 'SHT_PROGBITS'
+                and s['sh_addr'] <= address and address + 16 <= s['sh_addr'] + s['sh_size']]
+        if len(word) != 1 or address + 8 in relocations:
+            reject('UNSUPPORTED_TLS_MODEL', path, 'tls_index at {} has no static offset'.format(hex(address)))
+        start = address + 8 - word[0]['sh_addr']
+        offset = int.from_bytes(word[0].data()[start:start + 8], 'little', signed=True) + bias
+        if not 0 <= offset <= layout['memsz']:
+            reject('UNSUPPORTED_TLS_MODEL', path, 'tls_index at {} is outside the block'.format(hex(address)))
+        result.append([address, offset])
+    return result
+
+
+def tls_image_pointers(elf, segment, symtab):
+    """Retained absolute relocations to uniquely named, defined non-TLS symbols."""
+    absolute = {'EM_X86_64': 1, 'EM_AARCH64': 257, 'EM_RISCV': 2}.get(elf['e_machine'])
+    if elf.elfclass != 64 or absolute is None or symtab is None:
+        return []
+    data, pointers = segment.data(), []
+    byteorder = 'little' if elf.little_endian else 'big'
+    for section in elf.iter_sections():
+        if not isinstance(section, RelocationSection) or not section.is_RELA() or section['sh_flags'] & 2:
+            continue
+        table = elf.get_section(section['sh_link'])
+        target = elf.get_section(section['sh_info']) if section['sh_info'] else None
+        if (table['sh_type'] != 'SHT_SYMTAB' or table['sh_offset'] != symtab['sh_offset']
+                or target is None or not target['sh_flags'] & 0x400):
+            continue
+        for relocation in section.iter_relocations():
+            offset = relocation['r_offset'] - segment['p_vaddr']
+            if relocation['r_info_type'] != absolute or not 0 <= offset <= len(data) - 8:
+                continue
+            symbol = table.get_symbol(relocation['r_info_sym'])
+            if (not symbol.name or not isinstance(symbol['st_shndx'], int) or symbol['st_shndx'] == 0
+                    or symbol['st_info']['type'] == 'STT_TLS'
+                    or len(symtab.get_symbol_by_name(symbol.name) or []) != 1):
+                continue
+            value = int.from_bytes(data[offset:offset + 8], byteorder)
+            if value == symbol['st_value'] + relocation['r_addend']:
+                pointers.append({'offset': offset, 'symbol': symbol.name,
+                                 'addend': relocation['r_addend'], 'value': value})
+    return pointers
+
+
+def tls_layout(elf):
+    """The thread-pointer offsets of an executable's TLS block: PT_TLS sizes,
+    alignment and start misalignment, its initialization image, and every
+    defined TLS symbol's template offset. Equal layouts give every variable the
+    same TP offset, so numeric TP offsets in code stay valid."""
+    segment = next((s for s in elf.iter_segments() if s['p_type'] == 'PT_TLS'), None)
+    if segment is None:
+        return None
+    symtab = elf.get_section_by_name('.symtab')
+    # Variables have a size; labels (GCC's .LANCHOR section anchors, mapping
+    # symbols) do not. The frontend renames duplicate local names with a
+    # _disambig_ suffix, so a variable is its base name, offset and size.
+    symbols = sorted([s.name.split('_disambig_')[0], s['st_value'], s['st_size']]
+                     for s in (symtab.iter_symbols() if symtab else ())
+                     if s['st_info']['type'] == 'STT_TLS' and s['st_shndx'] != 'SHN_UNDEF' and s['st_size'])
+    layout = {'filesz': segment['p_filesz'], 'memsz': segment['p_memsz'], 'align': segment['p_align'],
+              'misalignment': segment['p_vaddr'] % max(segment['p_align'], 1),
+              'image_sha256': hashlib.sha256(segment.data()).hexdigest(), 'symbols': symbols}
+    pointers = tls_image_pointers(elf, segment, symtab)
+    if pointers:
+        layout['image_pointers'] = pointers
+    return layout
+
+
+def tls_initial_image_matches(elf, original, linked, start=0):
+    pointers = original.get('image_pointers', ())
+    if not pointers and start == 0 and original['filesz'] == linked['filesz']:
+        return original['image_sha256'] == linked['image_sha256']
+    segment = next(s for s in elf.iter_segments() if s['p_type'] == 'PT_TLS')
+    image = segment.data()
+    end = start + original['filesz']
+    # The archive and any alignment padding must initialize to zero, including
+    # a NOBITS prefix materialized in .tdata by the x64 linker script.
+    if any(image[:start]) or any(image[end:]):
+        return False
+    data = bytearray(image[start:end])
+    if len(data) != original['filesz']:
+        return False
+    symtab = elf.get_section_by_name('.symtab')
+    if pointers and symtab is None:
+        return False
+    byteorder = 'little' if elf.little_endian else 'big'
+    for pointer in pointers:
+        symbols = symtab.get_symbol_by_name(pointer['symbol']) or []
+        offset = pointer['offset']
+        if (len(symbols) != 1 or not isinstance(symbols[0]['st_shndx'], int)
+                or symbols[0]['st_shndx'] == 0 or symbols[0]['st_info']['type'] == 'STT_TLS'
+                or not 0 <= offset <= len(data) - 8):
+            return False
+        if int.from_bytes(data[offset:offset + 8], byteorder) != symbols[0]['st_value'] + pointer['addend']:
+            return False
+        # Rebase only verified pointers for the original byte-image comparison.
+        # Every other initialized byte is still covered by the original hash.
+        data[offset:offset + 8] = pointer['value'].to_bytes(8, byteorder)
+    return hashlib.sha256(data).hexdigest() == original['image_sha256']
+
+
+# The honggfuzz ad03559 coverage archives that fuzzing links use (libhfuzz.a,
+# libhfcommon.a from /mnt/server-storage/lin/codex-fuzz-e2e-20261104-r1/honggfuzz/
+# <isa>), by sha256: the zero-initialized TLS variables (name, size) each defines.
+FUZZER_ARCHIVE_TLS = {
+    # x64
+    '625ef3b4b567994abc7ca2a656e291a06dd42bcf095fd2fddb2286cd0a039d6e': (('__sancov_lowest_stack', 8), ('localInitOnce', 4)),
+    '0024e64d2b405e0182a6390182205a47bfe5c734d63c7c132f7a081994122abb':
+        (('rndState', 16), ('rndThreadOnce', 4), ('signame.15', 32), ('str.11', 4096)),
+    # aarch64
+    'f39994a20ce1dfe2bb30cac8ba77495a3c50655052d0a53d97bfdd35157fb1e6': (('__sancov_lowest_stack', 8), ('localInitOnce', 4)),
+    '62c12c269a2e4fe8588a30447e3cd405f2130fb1b2a31c798eacf3227bb007de':
+        (('rndState', 16), ('rndThreadOnce', 4), ('signame.15', 32), ('str.11', 4096)),
+    # riscv64
+    '18e2890c04e984b7724936ce2b94ebef6599ee4cd8a92bd5b44b1f28269e9bc3': (('__sancov_lowest_stack', 8), ('localInitOnce', 4)),
+    'f3c333490e1c6447a943c98c63a667b8830b4763f5477cb9b8e0941d0a9f3999':
+        (('rndState', 16), ('rndThreadOnce', 4), ('signame.15', 32), ('str.11', 4096)),
+}
+
+
+def fuzzer_archive_tls(paths):
+    """The TLS variables that the given pinned fuzzer archives may add to a final link."""
+    allowed = Counter()
+    for path in paths:
+        digest = sha(path)
+        if digest not in FUZZER_ARCHIVE_TLS:
+            raise ValueError(f'{path}: not a pinned fuzzer archive (sha256 {digest})')
+        allowed.update(FUZZER_ARCHIVE_TLS[digest])
+    return allowed
+
+
+def tls_tp_base(machine, layout):
+    """TP-relative displacement of byte zero of the executable's PT_TLS."""
+    residue = layout['misalignment']
+    if machine == 'EM_RISCV':
+        return residue
+    if machine == 'EM_X86_64':
+        size = layout['memsz']
+        return -size - ((-residue - size) % max(1, layout['align']))
+    raise ValueError(f'unsupported archive TLS layout for {machine}')
+
+
+def archive_tls_layout_matches(elf, original, linked, allowed):
+    machine = elf['e_machine']
+    if machine not in ('EM_X86_64', 'EM_RISCV') or not original['symbols']:
+        return False
+    # Locate the entire original block at its original address relative to TP.
+    start = tls_tp_base(machine, original) - tls_tp_base(machine, linked)
+    end = start + original['memsz']
+    if (start < 0 or end > linked['memsz'] or linked['filesz'] > linked['memsz']
+            or linked['align'] < original['align']):
+        return False
+    if any(offset < 0 or offset + size > original['memsz'] for _, offset, size in original['symbols']):
+        return False
+    expected = Counter((name, start + offset, size) for name, offset, size in original['symbols'])
+    actual = Counter(map(tuple, linked['symbols']))
+    if expected - actual:
+        return False
+    extra = list((actual - expected).elements())
+    if not extra or Counter((name, size) for name, _, size in extra) - allowed:
+        return False
+    # Outside the executable block, account for each byte with a pinned
+    # variable or alignment padding. Archives precede it on x64, follow on RV.
+    low, high = (0, start) if machine == 'EM_X86_64' else (end, linked['memsz'])
+    if (machine == 'EM_X86_64' and end != linked['memsz']) or (machine == 'EM_RISCV' and start != 0):
+        return False
+    align = max(1, linked['align'])
+    for _, offset, size in sorted(extra, key=lambda symbol: symbol[1]):
+        if not low <= offset < low + align or offset + size > high:
+            return False
+        low = offset + size
+    return high - low < align and tls_initial_image_matches(elf, original, linked, start)
+
+
+def validate_linked_tls(elf, executable, fuzzer_tls=None):
+    """Keep the executable's TP displacements and initializer, including when
+    a final link adds zero-initialized variables from pinned fuzzer archives."""
+    original, linked = executable.get('tls_layout'), tls_layout(elf)
+    if fuzzer_tls and original is None and linked is not None and linked['filesz'] == 0:
+        names = Counter((name, size) for name, _, size in linked['symbols'])
+        end = max((offset + size for _, offset, size in linked['symbols']), default=0)
+        align = max(linked['align'], 1)
+        if not names - fuzzer_tls and linked['memsz'] <= -(-end // align) * align:
+            return
+    same = (original is None) == (linked is None)
+    if original and linked:
+        missing = Counter(map(tuple, original['symbols'])) - Counter(map(tuple, linked['symbols']))
+        same = not missing and all(original[k] == linked[k] for k in original
+                                   if k not in ('symbols', 'image_sha256', 'image_pointers'))
+        same = same and tls_initial_image_matches(elf, original, linked)
+        if (not same and fuzzer_tls and executable.get('machine') == elf['e_machine']
+                and elf.elfclass == 64 and elf['e_type'] == 'ET_EXEC'):
+            same = archive_tls_layout_matches(elf, original, linked, fuzzer_tls)
+    if not same:
+        raise ValueError('linked TLS layout differs from the original executable: {} != {}'.format(linked, original))
 
 
 def validate_closure(executable, selected, external):
@@ -1438,8 +1906,13 @@ def validate_closure(executable, selected, external):
     for item in selected:
         if set(item.get('executable_weak_callbacks', ())) - set(executable.get('executable_weak_callbacks', ())):
             reject('WEAK_BINDING', item['path'], 'weak import has no executable callback definition')
-    # A COPY source must be a uniquely resolved, retained external object.
-    # It cannot be folded into a selected object, nor guessed from an unrelated DSO.
+    # A COPY source must be a uniquely resolved object, never guessed from an
+    # unrelated DSO. A retained external keeps its loader COPY. A selected
+    # provider is merged: its definition becomes the one object that both the
+    # executable and the library bind by name (validate_linked_merged_copy).
+    # Under DT_SYMBOLIC the library bound its own references to a second
+    # object, so merging would change which object it uses. A weak COPY keeps
+    # its libstdc++-only, external-only rule.
     copies = executable.get('copy_relocations', ())
     reachable = set()
     pending = list(executable['needed']) if copies else []
@@ -1453,21 +1926,26 @@ def validate_closure(executable, selected, external):
                    for candidate in item['symbols']
                    if candidate['name'] == symbol['name'] and candidate['section'] != 'SHN_UNDEF'
                    and candidate['visibility'] == 'STV_DEFAULT'
-                   and candidate['binding'] in ('STB_GLOBAL', 'STB_WEAK')
+                   and candidate['binding'] in ('STB_GLOBAL', 'STB_WEAK', 'STB_GNU_UNIQUE', 'STB_LOOS')
                    and (candidate.get('version') == symbol.get('version') if symbol.get('version')
                         else not candidate.get('version') or candidate.get('version_default'))]
-        if (len(matches) != 1 or matches[0][0]['role'] != 'external'
+        if (len(matches) != 1
+                or (matches[0][0]['role'] == 'selected' and matches[0][0].get('symbolic_lookup'))
                 or matches[0][1]['type'] != 'STT_OBJECT' or matches[0][1]['size'] != symbol['size']
                 or not isinstance(matches[0][1]['section'], int)
+                or (symbol['binding'] == 'STB_WEAK' and (matches[0][0]['soname'] != 'libstdc++.so.6'
+                                                         or matches[0][0]['role'] != 'external'))
                 or symbol.get('version_library') not in (None, matches[0][0]['soname'])):
-            reject('COPY_RELOCATION', executable['path'], 'COPY provider is not an exact external object: ' + symbol['name'])
+            reject('COPY_RELOCATION', executable['path'], 'COPY provider is not an exact object: ' + symbol['name'])
         copy['provider'] = matches[0][0]['soname']
-    # The executable is first in the loader scope. Admit only its strong,
-    # unversioned dynsym definition preempting one ordinary selected DSO.
-    # Other duplicate shapes, including DT_SYMBOLIC self-binding, still refuse.
-    definitions = {}
+    # The executable is first in the loader scope. Preserve its original
+    # exports when only external DSOs also define them. Selected duplicates
+    # keep the ordinary strong-definition contract below.
+    definitions, hidden = {}, {}
+    executable.pop('external_interposition_exports', None)
     for item in selected:
         item['executable_interpositions'] = []
+        item.pop('version_namesakes', None)
     for item in [executable] + selected + external:
         for symbol in item['symbols']:
             if item is executable and any(symbol == copy['symbol'] for copy in copies):
@@ -1478,7 +1956,34 @@ def validate_closure(executable, selected, external):
                 continue
             if symbol['visibility'] == 'STV_HIDDEN':
                 continue
+            if item['role'] == 'selected' and symbol.get('version') and not symbol.get('version_default'):
+                hidden.setdefault(symbol['name'], []).append((item, symbol))
+                continue
             definitions.setdefault(symbol['name'], []).append((item, symbol))
+    # ld.so binds a versioned reference to the definition of that version
+    # (glibc dl-lookup.c check_match), so a selected library's hidden
+    # (non-default, "@") version does not take references to an external
+    # DSO's version of the same name. resolve_selected_symbol_versions gives
+    # it a private linker name and leaves the name to the external definition.
+    # Admitted only when every reference names another version (lookup
+    # matches version names, not files) that exactly one external DSO
+    # defines. ld.so may bind an unversioned reference to a hidden definition
+    # (version index 2) and a versioned reference to an unversioned
+    # definition, so those stay refused as ambiguous.
+    for name, entries in hidden.items():
+        (item, symbol), others = entries[0], definitions.get(name, [])
+        bound = sorted({(other['soname'], s['version']) for other, s in others if s.get('version')})
+        references = [s for i in [executable] + selected + external for s in i['symbols']
+                      if s['name'] == name and s['section'] == 'SHN_UNDEF']
+        if (len(entries) == 1 and others and len(bound) == len(others)
+                and all(other['role'] == 'external' for other, _ in others)
+                and symbol['version'] not in {version for _, version in bound}
+                and all((s.get('version_library'), s.get('version')) in bound for s in references)):
+            item['version_namesakes'] = item.get('version_namesakes', []) + [{
+                'name': name, 'version': symbol['version'], 'bound': bound,
+                'linker_name': selected_version_name(item['soname'], name, symbol['version'])}]
+        else:
+            definitions.setdefault(name, []).extend(entries)
     for name, entries in definitions.items():
         items = [item for item, _ in entries]
         paths = {item['path'] for item in items}
@@ -1489,7 +1994,9 @@ def validate_closure(executable, selected, external):
             ordinary = lambda s: (s['binding'] == 'STB_GLOBAL' and
                 s['visibility'] == 'STV_DEFAULT' and isinstance(s['section'], int) and
                 s['type'] in ('STT_FUNC', 'STT_OBJECT') and not s.get('version'))
-            if (len(entries) == 2 and len(main) == len(dso) == 1 and
+            if main and not dso:
+                executable.setdefault('external_interposition_exports', []).append(name)
+            elif (len(entries) == 2 and len(main) == len(dso) == 1 and
                     ordinary(main[0][1]) and ordinary(dso[0][1]) and
                     main[0][1]['type'] == dso[0][1]['type'] and
                     not dso[0][0].get('symbolic_lookup')):
@@ -1499,6 +2006,11 @@ def validate_closure(executable, selected, external):
                        '{} also defined in {}'.format(name, ', '.join(sorted(paths))))
         if name in CRT_WEAK - {'__cxa_finalize'}:
             reject('CALLABLE_CRT_HOOK', items[0]['path'], name)
+    # Merged library TLS joins the executable's block in ordinary link order;
+    # only the generated layout keeps the executable's own TP offsets, and
+    # it does not place library blocks.
+    if executable.get('tls_layout') and any(item.get('tls_index_slots') for item in selected):
+        reject('UNSUPPORTED_TLS_MODEL', executable['path'], 'executable TLS together with selected-library TLS')
     selected_sonames = {item['soname'] for item in selected}
     for item in [executable] + selected:
         for version in item['versions']:
@@ -1656,6 +2168,175 @@ def localize_private_library_definitions(module, item):
             info[symbol] = row[:2] + ('LOCAL',) + row[3:]
 
 
+def rename_private_export_namesakes(module, item, names):
+    """Free an export's name from LOCAL definitions of the same spelling.
+
+    A linked DSO may keep a private function named like one of its exports at
+    another address (zstd 1.5.7: two ZSTD_decompressContinue). The export is the
+    one non-LOCAL code symbol at its dynamic symbol's address. Everything after
+    the lift finds exports by name, so give the LOCAL namesakes neutral names,
+    as runtime names are freed. The frontend resolves PLT/GOT forwarding by name
+    too and can pick a namesake (zstd: the PLT stub of ZSTD_decompressContinue
+    forwarded to the private legacy body). A dynamic relocation never binds to
+    a LOCAL symbol, so forwarding to a namesake is rebound to the export.
+    Any other shape is left for the caller to refuse.
+    """
+    from teapot.preprocess.runtime_names import rename_local_runtime_symbols
+
+    addresses = {}
+    for symbol in item['symbols']:
+        if symbol['section'] != 'SHN_UNDEF':
+            for name in {reconstructed_symbol_name(symbol, item)} | (
+                    {symbol['name']} if symbol.get('version_default') else set()):
+                addresses.setdefault(name, set()).add(symbol['address'])
+    info = module.aux_data['elfSymbolInfo'].data
+    rows = []
+    for name in sorted(names):
+        code = [s for s in module.symbols_named(name) if isinstance(s.referent, gtirb.CodeBlock)]
+        exported = [s for s in code if info.get(s, (0, '', 'GLOBAL'))[2] != 'LOCAL']
+        if len(code) > 1 and len(exported) == 1 and exported[0].referent.address in addresses.get(name, ()):
+            rows.append((name, exported[0], [s for s in module.symbols_named(name) if s is not exported[0]]))
+    rename_local_runtime_symbols(module, [name for name, _, _ in rows])
+    forwarding = module.aux_data.get('symbolForwarding')
+    forwarding = forwarding.data if forwarding is not None else {}
+    records = []
+    for name, export, others in rows:
+        private = [s for s in others if s.name != name]
+        rebound = sorted(source.name for source, target in forwarding.items() if target in private)
+        for source in [source for source, target in forwarding.items() if target in private]:
+            forwarding[source] = export
+        records.append({'export': name, 'address': export.referent.address, 'forwarding_rebound': rebound,
+                        'renamed': sorted([s.name, getattr(s.referent, 'address', None)] for s in private)})
+    return records
+
+
+def library_tls_namespace(item):
+    return '__teapot_tls_' + content_key(['tls', item['soname']])[:16]
+
+
+def library_tls_helper(item, offset):
+    return '{}_at_{}'.format(library_tls_namespace(item), offset)
+
+
+def rewrite_library_tls(module, item):
+    """Replace a selected library's __tls_get_addr calls by static helpers.
+
+    The library reaches its own TLS through tls_index GOT pairs: x64 Local-
+    Dynamic (lea pair(%rip),%rdi; call __tls_get_addr) and RV General-Dynamic
+    (auipc/addi a0 = pair; ...; call __tls_get_addr). The call returns the
+    address of the module block plus the pair's offset; the code then adds
+    the original numeric (DTPOFF) offsets. A merged library has no module of
+    its own, the loader no longer fills the pair, and no linker relaxation may
+    be left for instrumentation to split (x64 Teapot puts DIFT stores between
+    the lea and the call). So each call goes to a helper of the same ABI that
+    returns that address from the library's merged block,
+    __teapot_tls_<ns>_block, and the argument setup becomes nops. DTPOFF
+    operands are printed as their original numbers again: they stay offsets
+    from the address the helper returns, whichever register carries it.
+    validate_linked proves the block keeps its layout and the helpers' values.
+    """
+    slots = dict(item.get('tls_index_slots', ()))
+    if not slots:
+        return None
+    if any(s.name.startswith('__teapot_tls_') for s in module.symbols):
+        reject('RESERVED_TLS_SYMBOL', item['path'], 'input uses the reconstruction namespace')
+    A = gtirb.SymbolicExpression.Attribute
+    x64 = item['machine'] == 'EM_X86_64'
+    info = module.aux_data['elfSymbolInfo'].data
+    sizes = module.aux_data['symbolicExpressionSizes'].data
+    forwarding = module.aux_data.get('symbolForwarding')
+    forwarding = forwarding.data if forwarding is not None else {}
+    properties = module.aux_data.get('sectionProperties', module.aux_data.get('elfSectionProperties')).data
+    tls = sorted((b for section in module.sections if properties.get(section, (0, 0))[1] & 0x400
+                  for b in section.data_blocks), key=lambda b: (b.address, b.size))
+    if not tls:
+        reject('TLS_SECTION', item['path'], 'frontend recovered no TLS block')
+    block = gtirb.Symbol(library_tls_namespace(item) + '_block', payload=tls[0], module=module)
+    info[block] = (0, 'TLS', 'GLOBAL', 'HIDDEN', 0)
+    helpers, sites = {}, []
+
+    def fail(address, detail):
+        reject('UNSUPPORTED_TLS_MODEL', item['path'], '{}: {}'.format(hex(address), detail))
+
+    def word(interval, offset):
+        return int.from_bytes(interval.contents[offset:offset + 4], 'little')
+
+    def call_target(interval, offset):
+        expression = interval.symbolic_expressions.get(offset)
+        symbol = getattr(expression, 'symbol', None)
+        symbol = forwarding.get(symbol, symbol)
+        return symbol is not None and symbol.name.split('@')[0] == '__tls_get_addr'
+
+    def rewrite(interval, call, size, offset, setup):
+        # call/size: the call instruction; setup: (offset, nop bytes) of the argument instructions.
+        owner = [b for b in interval.code_blocks_on_offset(call) if b.offset + b.size == call + size]
+        if len(owner) != 1:
+            fail(interval.address + call, 'call does not end its block')
+        name = library_tls_helper(item, offset)
+        if name not in helpers:
+            proxy = gtirb.ProxyBlock(module=module)
+            helpers[name] = gtirb.Symbol(name, payload=proxy, module=module)
+            info[helpers[name]] = (0, 'FUNC', 'GLOBAL', 'DEFAULT', 0)
+        # In place: later rewriting edits the same (bytearray) contents.
+        for start, nop in setup:
+            interval.contents[start:start + len(nop)] = nop
+            for key in range(start, start + len(nop)):
+                if interval.symbolic_expressions.pop(key, None) is not None:
+                    sizes.pop(gtirb.Offset(interval, key), None)
+        key = call + (1 if x64 else 0)
+        old = interval.symbolic_expressions[key]
+        interval.symbolic_expressions[key] = gtirb.SymAddrConst(0, helpers[name], old.attributes)
+        cfg = module.ir.cfg
+        for edge in [e for e in owner[0].outgoing_edges if e.label.type == gtirb.EdgeType.Call]:
+            cfg.discard(edge)
+        cfg.add(gtirb.Edge(owner[0], helpers[name].referent, gtirb.Edge.Label(gtirb.EdgeType.Call)))
+        sites.append([interval.address + call, offset])
+
+    for interval in list(module.byte_intervals):
+        if not any(isinstance(b, gtirb.CodeBlock) for b in interval.blocks):
+            continue
+        for at, expression in sorted(interval.symbolic_expressions.items()):
+            if at not in interval.symbolic_expressions:
+                continue
+            address = interval.address + at
+            if x64 and A.TLSLD in expression.attributes:
+                # 48 8d 3d disp32: lea pair(%rip),%rdi; e8 rel32: call __tls_get_addr
+                lea = at - 3
+                pair = address + 4 + int.from_bytes(interval.contents[at:at + 4], 'little', signed=True)
+                if (bytes(interval.contents[lea:at]) != b'\x48\x8d\x3d' or interval.contents[at + 4] != 0xe8
+                        or pair not in slots or not call_target(interval, at + 5)):
+                    fail(address, 'unrecognised Local-Dynamic sequence')
+                rewrite(interval, at + 4, 5, slots[pair], [(lea, b'\x0f\x1f\x80\x00\x00\x00\x00')])
+            elif (not x64 and {A.HI, A.PCREL} <= expression.attributes
+                    and isinstance(expression.symbol.referent, gtirb.DataBlock)
+                    and expression.symbol.referent.address in slots):
+                # auipc a0,%pcrel_hi(pair); addi a0,a0,%pcrel_lo; ...; jal ra,__tls_get_addr (block end)
+                pair = expression.symbol.referent.address
+                lo = interval.symbolic_expressions.get(at + 4)
+                owner = [b for b in interval.code_blocks_on_offset(at + 4) if b.offset <= at]
+                end = owner[0].offset + owner[0].size if len(owner) == 1 else None
+                if (word(interval, at) & 0xfff != 0x517 or word(interval, at + 4) & 0xfffff != 0x50513
+                        or not lo or not {A.LO, A.PCREL} <= lo.attributes or end is None
+                        or word(interval, end - 4) & 0xfff != 0x0ef or not call_target(interval, end - 4)):
+                    fail(address, 'unrecognised General-Dynamic sequence')
+                nop = (0x13).to_bytes(4, 'little')
+                rewrite(interval, end - 4, 4, slots[pair], [(at, nop), (at + 4, nop)])
+    dtpoff = 0
+    for interval in module.byte_intervals:
+        for at, expression in list(interval.symbolic_expressions.items()):
+            if any(True for _ in interval.code_blocks_on_offset(at)):
+                if A.DTPOFF in expression.attributes:
+                    del interval.symbolic_expressions[at]
+                    sizes.pop(gtirb.Offset(interval, at), None)
+                    dtpoff += 1
+                elif (expression.attributes & {A.TLSGD, A.TLSLD, A.TLSLDM, A.TLSDESC, A.TLSCALL, A.DTPMOD, A.DTPREL}
+                      or any(isinstance(s.referent, gtirb.DataBlock) and s.referent.address in slots
+                             for s in expression.symbols)):
+                    fail(interval.address + at, 'TLS access left unrewritten')
+    return {'block': block.name, 'helpers': {name: int(name.rsplit('_', 1)[1]) for name in sorted(helpers)},
+            'sites': sorted(sites), 'dtpoff_operands': dtpoff}
+
+
 def bind_executable_interpositions(module, item):
     """Keep the DSO body local, but bind its loader-owned GOT/PLT uses to main."""
     names = item.get('executable_interpositions', ())
@@ -1760,6 +2441,32 @@ def build_lifecycle_dispatcher(args, main_object, objects, initialization_order)
                                       '-fno-stack-protector', source, '-o', obj])
     dump(args.out / 'lifecycle.json', {'initialization_order': initialization_order,
                                      'finalization': ordered, 'adapter_sha256': sha(obj)})
+    return obj
+
+
+def build_library_tls_adapter(args, selected):
+    """The helpers that replace merged libraries' __tls_get_addr calls.
+
+    Each returns, with __tls_get_addr's calling convention, the Local-Exec
+    address of its library block plus one tls_index offset.
+    """
+    lines = []
+    for item in selected:
+        block = library_tls_namespace(item) + '_block'
+        for offset in sorted({offset for _, offset in item.get('tls_index_slots', ())}):
+            name = library_tls_helper(item, offset)
+            body = ({'EM_X86_64': ['movq %fs:0, %rax', f'leaq {block}@tpoff+{offset}(%rax), %rax', 'ret'],
+                     'EM_RISCV': ['.option push', '.option norvc', f'lui a0, %tprel_hi({block}+{offset})',
+                                  f'add a0, a0, tp, %tprel_add({block}+{offset})',
+                                  f'addi a0, a0, %tprel_lo({block}+{offset})', 'ret', '.option pop']})[item['machine']]
+            lines += ['.text', '.p2align 2', f'.globl {name}', f'.hidden {name}', f'.type {name}, %function',
+                      f'{name}:', *('\t' + line for line in body), f'.size {name}, .-{name}']
+    if not lines:
+        return None
+    source = args.out / 'library-tls.S'
+    source.write_text('\n'.join(lines + ['.section .note.GNU-stack,"",%progbits', '']))
+    obj = args.out / 'library-tls.o'
+    run(args.out, 'compile-library-tls', [args.cc, '-c', source, '-o', obj])
     return obj
 
 
@@ -1922,6 +2629,9 @@ def reconstruct(item, args, out, index=0, priority=None):
     if item['role'] == 'selected':
         localize_private_library_definitions(module, item)
         bind_executable_interpositions(module, item)
+        library_tls = rewrite_library_tls(module, item)
+        if library_tls:
+            dump(directory / 'library-tls.json', library_tls)
     preinit_aligned = align_executable_preinit_array(module, item)
     data_metadata = preserve_executable_data_blocks(module)
     dump(directory / 'recovered-data-metadata.json', data_metadata)
@@ -1972,6 +2682,7 @@ def reconstruct(item, args, out, index=0, priority=None):
         for symbol in item['symbols']:
             if (symbol['section'] == 'SHN_UNDEF' or symbol['binding'] == 'STB_LOCAL' or
                     version_node_symbol(item, symbol) or
+                    any(symbol == copy['symbol'] for copy in item.get('copy_relocations', ())) or
                     symbol['name'] in item.get('executable_interpositions', ())):
                 continue
             expected = reconstructed_symbol_name(symbol, item)
@@ -2022,6 +2733,8 @@ def main():
                         help='explicitly retain executable-defined weak function callbacks after full binding-closure validation')
     parser.add_argument('--allow-runtime-symbol-lookup', action='store_true', default=False,
                         help='allow executable/selected-DSO loader imports; dynamically loaded code stays uninstrumented')
+    parser.add_argument('--relocation-complete-data', action='store_true', default=False,
+                        help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
     parser.add_argument('--source-provenance', default='{}',
@@ -2078,6 +2791,7 @@ def main():
             'allow_executable_weak_callbacks': args.allow_executable_weak_callbacks,
             'allow_runtime_symbol_lookup': args.allow_runtime_symbol_lookup,
             'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers,
+            "relocation_complete_data": getattr(args, "relocation_complete_data", False),
             'executable': executable['sha256'],
             'selected_order': [(i['soname'], i['sha256']) for i in selected],
             'external_order': [(i['soname'], i['sha256']) for i in external],
@@ -2091,6 +2805,7 @@ def main():
         manifest = {'contract': CONTRACT, 'script_sha256': sha(__file__),
                     'allow_runtime_symbol_lookup': args.allow_runtime_symbol_lookup,
                     'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers,
+                    "relocation_complete_data": getattr(args, "relocation_complete_data", False),
                     'executable': executable, 'selected': selected, 'external': external,
                     'selected_dependency_order': [item['soname'] for item in selected],
                     'selected_initialization_order': initialization_order,
@@ -2110,6 +2825,7 @@ def main():
                    for index, item in enumerate(selected)]
         lifecycle_objects = ([build_lifecycle_dispatcher(args, main_object, objects, initialization_order)]
                              if args.preserve_selected_lifecycle else [])
+        lifecycle_objects += [obj for obj in [build_library_tls_adapter(args, selected)] if obj]
         archive = args.out / 'selected.a'
         # Distinct member filenames avoid ar silently replacing same-basename
         # members. This archive contains only newly reconstructed ET_REL bytes.
@@ -2125,6 +2841,7 @@ def main():
         # bytes. Without this, the linker may turn load_gp's AUIPC/ADDI pair
         # into mv gp,gp, assuming the very GP value this code must initialize.
         link_policy = ['--no-relax'] if executable['machine'] == 'EM_RISCV' else []
+        link_policy += executable_export_link_flags(executable)
         if args.riscv_profile == 'lp64-pure':
             link_policy += ['-z', 'separate-code']
         run(args.out, 'link', shlex.split(args.linker) + link_policy + [
@@ -2138,7 +2855,11 @@ def main():
             elf = ELFFile(stream)
             if elf['e_type'] != 'ET_EXEC' or elf['e_machine'] != executable['machine']:
                 raise RuntimeError('output is not the expected architecture/non-PIE ET_EXEC')
-            validate_linked_copies(elf, executable)
+            validate_linked_copies(elf, executable, external, selected)
+            from tools.sharedlib.validate_linked import validate_linked_merged_copies, validate_linked_version_namesakes
+            validate_linked_merged_copies(elf, executable, selected)
+            validate_linked_version_namesakes(elf, executable, selected)
+            validate_linked_executable_exports(elf, executable)
             if executable['machine'] == 'EM_RISCV':
                 validate_linked_riscv_startup(elf, output)
         if args.riscv_profile == 'lp64-pure':
@@ -2162,6 +2883,7 @@ def main():
             dump(args.out / 'result.json', {'status': 'ordinary_link_ready_not_yet_behavior_verified',
                 'allow_runtime_symbol_lookup': args.allow_runtime_symbol_lookup,
                 'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers,
+                "relocation_complete_data": getattr(args, "relocation_complete_data", False),
                 'elf_type': elf['e_type'], 'needed': needed,
                 'monolith_sha256': sha(output), 'archive_sha256': sha(archive),
                 'archive_members': [{'name': p.name, 'sha256': sha(p), 'type': 'ET_REL'} for p in members]})

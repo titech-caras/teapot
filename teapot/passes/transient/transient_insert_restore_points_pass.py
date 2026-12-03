@@ -24,19 +24,23 @@ class TransientInsertRestorePointsPass(VisitorPassMixin, RegInstAwarePassMixin):
     def __init__(self, reg_manager: LiveRegisterManager,
                  text_section: gtirb.Section, transient_section: gtirb.Section,
                  decoder: GtirbInstructionDecoder, arch: Architecture, *,
-                 linked_function_symbols=()):
+                 linked_function_symbols=(), target_marker_check=True):
         RegInstAwarePassMixin.__init__(self, reg_manager, decoder)
         self.text_section = text_section
         self.transient_section = transient_section
         self.arch = arch
         self.linked_function_symbols = frozenset(linked_function_symbols)
+        # Whether TransientIndirectBranchCheckDestPass runs: it decides
+        # unresolved indirect targets at run time (see unresolved_indirect_target).
+        self.target_marker_check = target_marker_check
 
     def _targets_linked_component(self, block, instructions, edge):
         """Recognize only a named transfer to a validated, instrumented provider.
 
         Do not treat arbitrary addresses/data operands/unnamed indirect targets
-        as selected-library calls. Unknown and true external transfers retain
-        the existing rollback; barriers/syscalls are handled before this test.
+        as selected-library calls. True external transfers retain the static
+        rollback, unresolved indirect ones the runtime marker check
+        (unresolved_indirect_target); barriers/syscalls are handled before this test.
         """
         if not self.linked_function_symbols or not instructions:
             return False
@@ -68,6 +72,38 @@ class TransientInsertRestorePointsPass(VisitorPassMixin, RegInstAwarePassMixin):
             return names <= self.linked_function_symbols
         names.update(forwarding.get(symbol, symbol).name for symbol in edge.target.references)
         return bool(names) and names <= self.linked_function_symbols
+
+    def unresolved_indirect_target(self, block, instructions, edge):
+        """An indirect call or jump whose target the lift could not name.
+
+        It needs no static rollback: TransientIndirectBranchCheckDestPass
+        checks the target's marker at run time, so instrumented code continues
+        speculation and anything else rolls back (MALFORMED_INDIRECT_BR). This
+        is exactly where that pass emits its check. Named external targets keep
+        the static EXT_LIB rollback: a named ProxyBlock (indirect_targets.py
+        treats it as resolved too), and a GOT-slot operand naming an external
+        symbol, such as x64 call [rip+__libc_start_main@GOTPCREL]. An AArch64 or
+        RISC-V GOT call loads the slot in an earlier instruction, so its BLR/JALR
+        carries no symbol and is unresolved here.
+        """
+        if (not self.target_marker_check or edge.label.direct or
+                not isinstance(edge.target, gtirb.ProxyBlock) or any(True for _ in edge.target.references) or
+                self.arch.direct_transfer_expression(block, instructions) is not None):
+            return False
+        last = instructions[-1]
+        offset = block.offset + last.address - block.address
+        forwarding_aux = block.module.aux_data.get("symbolForwarding")
+        forwarding = forwarding_aux.data if forwarding_aux is not None else {}
+        for position in range(offset, offset + last.size):
+            expression = block.byte_interval.symbolic_expressions.get(position)
+            if (isinstance(expression, gtirb.SymAddrConst) and
+                    gtirb.SymbolicExpression.Attribute.GOT in expression.attributes):
+                referent = forwarding.get(expression.symbol, expression.symbol).referent
+                if isinstance(referent, gtirb.ProxyBlock) or (
+                        isinstance(referent, gtirb.CodeBlock) and
+                        referent.section.name not in (self.text_section.name, self.transient_section.name)):
+                    return False
+        return True
 
     def begin_module(self, module: gtirb.Module, functions, rewriting_ctx: RewritingContext):
         VisitorPassMixin.begin_module(self, module, functions, rewriting_ctx)
@@ -171,7 +207,8 @@ class TransientInsertRestorePointsPass(VisitorPassMixin, RegInstAwarePassMixin):
             if (non_fallthrough_edges[0].label.type in (gtirb.EdgeType.Call, gtirb.EdgeType.Branch) and
                 (isinstance(non_fallthrough_edges[0].target, gtirb.ProxyBlock) or
                  non_fallthrough_edges[0].target.section.name not in (self.text_section.name, self.transient_section.name)) and
-                not self._targets_linked_component(block, instructions, non_fallthrough_edges[0])):
+                not self._targets_linked_component(block, instructions, non_fallthrough_edges[0]) and
+                not self.unresolved_indirect_target(block, instructions, non_fallthrough_edges[0])):
                 # is a call to external library function, rollback
                 unconditional_rollback_idx = len(instructions) - 1
 

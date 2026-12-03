@@ -1,4 +1,5 @@
 import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, List, Optional, Set
 
@@ -20,6 +21,7 @@ from teapot.configs.runtime import (
 )
 from teapot.configs.slots import ScratchpadSlots
 from teapot.passes.common.dift.base import DiftPassBase
+from teapot.passes.text.dift.llvm_compile_worker import compile_assembly
 
 
 TEXT_DIFT_CAPTURE_SCRATCH_SAVE_OFFSET = ScratchpadSlots.TEXT_DIFT_CAPTURE_SCRATCH_SAVE
@@ -39,6 +41,12 @@ class TextDiftInstructionEffects:
     mem_write: Any = None
     mem_write_size: int = 0
     conditional: Optional[str] = None
+
+
+# Per-process immutable assembly strings, bounded so large inputs cannot retain
+# an unbounded collection of IR/modules. Eviction changes cost, never output.
+_LLVM_ASSEMBLY_CACHE = OrderedDict()
+_LLVM_ASSEMBLY_CACHE_LIMIT = 8192
 
 
 class TextDiftLLVMBase(DiftPassBase):
@@ -68,19 +76,45 @@ class TextDiftLLVMBase(DiftPassBase):
         llvm.initialize_native_target()
         llvm.initialize_native_asmprinter()
         self.target_triple = None
-        self.target_machine = llvm.Target.from_default_triple().create_target_machine(
-            "", self.TARGET_FEATURES, 3, "static"
-        )
+        self.target_machine = self._create_llvm_target_machine(
+            llvm.Target.from_default_triple(), features=self.TARGET_FEATURES,
+            opt=3, reloc="static")
         self._init_llvm_pass_manager()
 
     def _init_llvm_target(self, target_triple: str):
         llvm.initialize_all_targets()
         llvm.initialize_all_asmprinters()
         self.target_triple = target_triple
-        self.target_machine = llvm.Target.from_triple(target_triple).create_target_machine(
-            features=self.TARGET_FEATURES, opt=3, codemodel="small"
-        )
+        self.target_machine = self._create_llvm_target_machine(
+            llvm.Target.from_triple(target_triple), features=self.TARGET_FEATURES,
+            opt=3, codemodel="small")
         self._init_llvm_pass_manager()
+
+    def _create_llvm_target_machine(self, target, *, cpu="", features="", opt=2,
+                                    reloc="default", codemodel="jitdefault",
+                                    printmc=False, jit=False, abiname=""):
+        machine = target.create_target_machine(
+            cpu, features, opt, reloc, codemodel, printmc, jit, abiname)
+        self._llvm_target_key = (target.triple, str(machine.target_data), cpu,
+                                 features, opt, reloc, codemodel, printmc, jit, abiname)
+        return machine
+
+    def _compile_llvm_assembly(self, ir: str) -> str:
+        # Include every exposed pipeline setting, including values changed after
+        # initialization. The LLVM library and pass-builder recipe are fixed
+        # within this process. Exact strings are keys, not digest approximations.
+        pipeline = tuple((name, getattr(self.pipeline_options, name))
+                         for name, prop in vars(type(self.pipeline_options)).items()
+                         if isinstance(prop, property))
+        key = (ir, self._llvm_target_key, pipeline)
+        if key in _LLVM_ASSEMBLY_CACHE:
+            _LLVM_ASSEMBLY_CACHE.move_to_end(key)
+            return _LLVM_ASSEMBLY_CACHE[key]
+        assembly = compile_assembly(ir, self._llvm_target_key, pipeline)
+        _LLVM_ASSEMBLY_CACHE[key] = assembly
+        if len(_LLVM_ASSEMBLY_CACHE) > _LLVM_ASSEMBLY_CACHE_LIMIT:
+            _LLVM_ASSEMBLY_CACHE.popitem(last=False)
+        return assembly
 
     def _init_llvm_pass_manager(self):
         self.pipeline_options = llvm.create_pipeline_tuning_options(speed_level=3)
@@ -211,7 +245,10 @@ attributes #0 = {{ "no-builtins" }}
             lines.pop()
         lines.append(".Lfunc_end0:")
         self._validate_function_asm(lines)
-        return "\n".join(lines)
+        # RV64 --emit-relocs retains Clang's .LBB labels in the input module.
+        # The patch assembler checks unsuffixed names before adding its local
+        # suffix, so use Teapot's reserved namespace for generated LLVM labels.
+        return re.sub(r"\.L(\w+)", r".L__teapot_dift_\1", "\n".join(lines))
 
     def _validate_function_asm(self, lines):
         """Replay patches are self-contained, except for explicit runtime globals.
@@ -297,10 +334,8 @@ attributes #0 = {{ "no-builtins" }}
         if len(self.llvm_ir) == 0:
             return
 
-        ir_parsed = self._parse_and_optimize_llvm(
-            self._format_llvm_ir("\n".join(self.llvm_ir), target_triple=self.target_triple))
-
-        asm = self._extract_function_asm(self.target_machine.emit_assembly(ir_parsed))
+        asm = self._extract_function_asm(self._compile_llvm_assembly(
+            self._format_llvm_ir("\n".join(self.llvm_ir), target_triple=self.target_triple)))
         regs_usage = self._get_register_usage(asm)
 
         scratch_plan = self._scratch_plan(function, block, inst_idx)

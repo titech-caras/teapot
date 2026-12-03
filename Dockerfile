@@ -31,10 +31,10 @@ FROM scratch AS pprinter-src
 ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-pprinter.git#f90fc0baee88a35148e874a2245e73aa54c9b988 /
 
 FROM scratch AS ddisasm-src
-ADD --keep-git-dir=true https://github.com/lin-toto/ddisasm.git#0f1490bbc2c1ff8d1794ff5452285f7fb20b4fb1 /
+ADD --keep-git-dir=true https://github.com/lin-toto/ddisasm.git#ec9215ac4bb37a2c27463dca76c4ecef65d7b8bb /
 
 FROM scratch AS rewriting-src
-ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-rewriting.git#6ca9a937f5807094faaa833953ef524f821227fb /
+ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-rewriting.git#ad3cf2a9e4f519508120b03a68319f6442aa7693 /
 
 FROM --platform=linux/amd64 ubuntu:24.04 AS frontend-build-base
 ENV DEBIAN_FRONTEND=noninteractive
@@ -133,7 +133,7 @@ RUN cmake -S /src/ddisasm -B /build/ddisasm -G Ninja \
     -DCMAKE_INSTALL_RPATH=/opt/teapot-frontend/lib \
     -DCAPSTONE=/opt/teapot-frontend/lib/libcapstone.so \
     -DCSTOOL=/opt/teapot-frontend/bin/cstool \
-    -DDDISASM_BUILD_REVISION=0f1490bbc2c1ff8d1794ff5452285f7fb20b4fb1 \
+    -DDDISASM_BUILD_REVISION=ec9215ac4bb37a2c27463dca76c4ecef65d7b8bb \
     -DDDISASM_ENABLE_TESTS=OFF -DDDISASM_GENERATE_MANY=ON \
     -DDDISASM_X86_64=ON -DDDISASM_ARM_64=ON \
     -DDDISASM_RISCV_32=ON -DDDISASM_RISCV_64=ON \
@@ -206,7 +206,7 @@ COPY --from=rewriting-src / /tmp/gtirb-rewriting/
 # setuptools-scm cannot derive gtirb-rewriting's version. The fallback uses the
 # inspected public version and a checked prefix of the pinned Git revision;
 # tagged builds may emit a different abbreviation length for that same revision.
-ARG GTIRB_REWRITING_VERSION=0.4.2.dev18+g6ca9a93
+ARG GTIRB_REWRITING_VERSION=0.4.2.dev21+gad3cf2a9
 # The fork stages, the requirements.txt pins and the version above must agree, or
 # the image installs other forks than `pip install -r requirements.txt` would.
 # Only a stage's Git HEAD is compared, not its working tree. A stage without

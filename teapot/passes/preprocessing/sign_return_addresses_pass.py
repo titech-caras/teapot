@@ -15,7 +15,7 @@ import gtirb
 from gtirb_capstone.instructions import GtirbInstructionDecoder
 from gtirb_rewriting import Patch, RewritingContext, patch_constraints
 
-from teapot.configs.blacklist import is_blacklisted_function
+from teapot.configs.blacklist import is_blacklisted_function, ifunc_resolver_index
 from teapot.passes.common.return_slot_analysis import ReturnSlotAnalysis, UnsupportedReturnSlot
 
 PACIA_X30_SP = 0xdac103fe
@@ -37,6 +37,7 @@ class AArch64SignReturnAddressesPass:
 
     def begin_module(self, module, functions, rewriting_ctx: RewritingContext = None):
         self.module = module
+        self.ifunc_resolver_index = ifunc_resolver_index(module)
         self.rewriting_ctx = rewriting_ctx
         self.text_section = next(section for section in module.sections if section.name == ".text")
         eligible, total = [], 0
@@ -44,7 +45,7 @@ class AArch64SignReturnAddressesPass:
             if any(block.section is not self.text_section for block in function.get_all_blocks()):
                 self.skipped["outside text"] += 1
                 continue
-            if is_blacklisted_function(function):
+            if is_blacklisted_function(function, getattr(self, "ifunc_resolver_index", None)):
                 self.skipped["blacklisted"] += 1
                 continue
             total += 1

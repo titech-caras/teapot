@@ -1,4 +1,4 @@
-"""A program that uses the names of the Teapot runtime is refused before anything is rewritten."""
+"""Local runtime-name collisions are renamed; nonlocal collisions stay refused."""
 import os
 from pathlib import Path
 import re
@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from contextlib import redirect_stdout
 import importlib.util
@@ -23,8 +24,9 @@ from teapot.configs.runtime import COVERAGE_HOOK_SYMBOLS, is_generated_name
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.liveness import LiveRegisterManager
 from teapot.passes.preprocessing import import_symbols_pass
-from teapot.pipeline import InstrumentationOptions, TeapotPipeline
-from teapot.preprocess.runtime_names import RuntimeNameError, WEAK_ANNOTATION_FUNCTIONS, refuse_runtime_names
+from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
+from teapot.preprocess.runtime_names import (RuntimeNameError, WEAK_ANNOTATION_FUNCTIONS,
+                                           refuse_runtime_names, rename_local_runtime_symbols)
 from tools.sharedlib import convert as converter
 from test_live_register_preservation import make_module
 from test_rewrite_reproducibility import VARIANTS
@@ -89,7 +91,7 @@ def add_symbol(module, name, kind="static", version=None):
         interval = section(module, ".tbss", 0x406000, 8, (gtirb.Section.Flag.ThreadLocal,))
         payload, entry = gtirb.DataBlock(size=8, byte_interval=interval), (8, "TLS", "GLOBAL", "DEFAULT", 0)
     elif kind == "value":
-        value, entry = 0x1234, (0, "NOTYPE", "LOCAL", "DEFAULT", 0)
+        value, entry = 0x1234, (0, "NOTYPE", "LOCAL", "DEFAULT", 0xfff1)
     elif kind == "common":
         payload, entry = gtirb.ProxyBlock(module=module), (8, "OBJECT", "GLOBAL", "DEFAULT", 0xfff2)
     elif kind == "undefined":
@@ -160,6 +162,84 @@ PATCH_LOCAL = re.compile(r"^\.L(tmp|func_end|BB|gtirb_riscv_|_gtirb_pcrel_)")
 
 
 class RuntimeNameTests(unittest.TestCase):
+    def test_rename_preserves_code_data_and_auxdata_references(self):
+        ir, module = program("x64")
+        local = add_symbol(module, "signal_handler", "function")
+        alias = add_symbol(module, "ordinary_alias", "function")
+        text = local.referent.byte_interval
+        text.symbolic_expressions[0] = gtirb.SymAddrConst(0, local)
+        data = section(module, ".data", 0x405000, 16)
+        data.symbolic_expressions[0] = gtirb.SymAddrConst(3, local)
+        data.symbolic_expressions[8] = gtirb.SymAddrAddr(1, 5, local, alias)
+        function_uuid = uuid4()
+        module.aux_data["functionNames"].data[function_uuid] = local
+        module.aux_data["symbolForwarding"] = gtirb.AuxData({alias: local}, "mapping<UUID,UUID>")
+        uuid, referent, entry = local.uuid, local.referent, module.aux_data["elfSymbolInfo"].data[local]
+        rename_local_runtime_symbols(module, ["signal_handler"])
+        self.assertEqual(local.name, "__teapot_local_0")
+        self.assertEqual(local.uuid, uuid)
+        self.assertIs(local.referent, referent)
+        self.assertEqual(module.aux_data["elfSymbolInfo"].data[local], entry)
+        self.assertIs(text.symbolic_expressions[0].symbol, local)
+        self.assertIs(data.symbolic_expressions[0].symbol, local)
+        self.assertIs(data.symbolic_expressions[8].symbol1, local)
+        self.assertIs(module.aux_data["functionNames"].data[function_uuid], local)
+        self.assertIs(module.aux_data["symbolForwarding"].data[alias], local)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "renamed.gtirb"
+            ir.save_protobuf(path)
+            restored = gtirb.IR.load_protobuf(path).modules[0]
+            renamed, = restored.symbols_named("__teapot_local_0")
+            self.assertEqual(renamed.uuid, uuid)
+            self.assertIs(restored.aux_data["functionNames"].data[function_uuid], renamed)
+            expressions = [expr for interval in restored.byte_intervals
+                           for expr in interval.symbolic_expressions.values()]
+            self.assertEqual(sum(renamed in expr.symbols for expr in expressions), 3)
+
+    def test_rename_is_deterministic_collision_free_and_idempotent(self):
+        ir, module = program("x64")
+        add_symbol(module, "__teapot_local_0", "global")
+        first = add_symbol(module, "signal_handler", "function")
+        second = add_symbol(module, "signal_handler", "function")
+        second.referent.offset = 1
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.gtirb"
+            ir.save_protobuf(path)
+            restored = gtirb.IR.load_protobuf(path).modules[0]
+        for candidate in (module, restored):
+            rename_local_runtime_symbols(candidate, ["signal_handler", "__teapot_local_1"])
+        self.assertEqual(first.name, "__teapot_local_2")
+        self.assertEqual(second.name, "__teapot_local_3")
+        before = {symbol.uuid: symbol.name for symbol in module.symbols}
+        self.assertEqual(before, {symbol.uuid: symbol.name for symbol in restored.symbols})
+        rename_local_runtime_symbols(module, ["signal_handler"])
+        self.assertEqual(before, {symbol.uuid: symbol.name for symbol in module.symbols})
+
+    def test_both_preflights_rename_local_runtime_and_annotation_definitions(self):
+        names = ["signal_handler", "teapot_fault_low_bound", *sorted(WEAK_ANNOTATION_FUNCTIONS),
+                 *COVERAGE_HOOK_SYMBOLS, fixture_contract("x64").anchor]
+        for component_mode in (False, True):
+            for name in names:
+                with self.subTest(component=component_mode, name=name):
+                    ir, module = program("x64", name, "function")
+                    local, = module.symbols_named(name)
+                    refuse_reserved_names(ir, InstrumentationOptions(), fixture_contract("x64"),
+                                          component=component_mode)
+                    self.assertEqual(local.name, "__teapot_local_0")
+                    self.assertFalse(is_generated_name(local.name))
+        ir, module = program("x64", "signal_handler", "function")
+        local, = module.symbols_named("signal_handler")
+        self.assertIs(build_component(ir, "executable"), ir)
+        self.assertEqual(local.name, "__teapot_local_0")
+
+    def test_a_local_definition_does_not_hide_a_nonlocal_collision(self):
+        for kind in ("global", "weak_function", "undefined"):
+            with self.subTest(kind=kind):
+                ir, module = program("x64", "signal_handler", "function")
+                add_symbol(module, "signal_handler", kind)
+                with self.assertRaisesRegex(RuntimeNameError, "signal_handler"):
+                    rewrite(ir, "x64").run()
+
     def test_only_the_four_public_weak_annotation_functions_are_accepted(self):
         self.assertEqual(WEAK_ANNOTATION_FUNCTIONS, {
             "dift_set_mem_tags", "dift_copy_mem_tags", "dift_move_mem_tags", "dift_taint_args"})
@@ -176,7 +256,7 @@ class RuntimeNameTests(unittest.TestCase):
     def test_nonweak_annotation_definitions_and_other_weak_runtime_names_are_refused(self):
         for isa in ARCHITECTURES:
             for name in sorted(WEAK_ANNOTATION_FUNCTIONS):
-                for kind in ("global", "function"):
+                for kind in ("global",):
                     with self.subTest(isa=isa, name=name, kind=kind):
                         ir, _ = program(isa, name, kind)
                         with self.assertRaisesRegex(RuntimeNameError, name):
@@ -216,20 +296,20 @@ class RuntimeNameTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeNameError, name):
                 rewrite(ir, "x64").run()
 
-    def test_a_static_scratchpad_is_refused_before_rewriting(self):
+    def test_local_definitions_are_renamed_before_runtime_imports(self):
         for isa in ARCHITECTURES:
-            with self.subTest(isa=isa):
-                ir, module = program(isa, "scratchpad")
-                sections = [section.name for section in module.sections]
-                symbols = len(list(module.symbols))
-                text = text_bytes(module)
-                with self.assertRaisesRegex(RuntimeNameError,
-                                            r"scratchpad: a LOCAL OBJECT symbol in \.bss at 0x404040"):
+            for kind in ("static", "function", "value"):
+                with self.subTest(isa=isa, kind=kind):
+                    ir, module = program(isa, "scratchpad", kind)
+                    original, = module.symbols_named("scratchpad")
+                    payload, entry = original.referent or original.value, module.aux_data["elfSymbolInfo"].data[original]
                     rewrite(ir, isa).run()
-                # Nothing was added or rewritten.
-                self.assertEqual([section.name for section in module.sections], sections)
-                self.assertEqual(len(list(module.symbols)), symbols)
-                self.assertEqual(text_bytes(module), text)
+                    self.assertEqual(original.name, "__teapot_local_0")
+                    self.assertEqual(original.referent or original.value, payload)
+                    self.assertEqual(module.aux_data["elfSymbolInfo"].data[original], entry)
+                    runtime, = module.symbols_named("scratchpad")
+                    self.assertIsNot(runtime, original)
+                    self.assertIsInstance(runtime.referent, gtirb.ProxyBlock)
 
     def test_an_unrelated_name_and_an_ordinary_import_are_accepted(self):
         for isa in ARCHITECTURES:
@@ -239,14 +319,11 @@ class RuntimeNameTests(unittest.TestCase):
                 rewrite(ir, isa).run()
                 self.assertTrue(any(section.name == ".teapot_transient" for section in module.sections))
 
-    def test_every_kind_of_symbol_is_refused(self):
+    def test_nonlocal_and_unknown_bindings_are_refused(self):
         expected = {
-            "static": r"a LOCAL OBJECT symbol in \.bss at 0x404040",
-            "function": r"a LOCAL FUNC symbol in \.text at 0x1000",
             "global": r"a GLOBAL FUNC symbol in \.text at 0x1000",
             "weak": r"a WEAK OBJECT symbol in \.data at 0x405000",
             "tls": r"a GLOBAL TLS symbol in \.tbss at 0x406000",
-            "value": r"an absolute LOCAL NOTYPE symbol with value 0x1234",
             "bare": r"a symbol in \.bss at 0x404040",
             "common": r"a COMMON definition, a GLOBAL OBJECT symbol of size 8",
         }
@@ -280,13 +357,13 @@ class RuntimeNameTests(unittest.TestCase):
             self.assertEqual(pipeline.runtime_names()[:len(imported)], imported)
             for name in imported:
                 with self.subTest(isa=isa, name=name):
-                    ir, _ = program(isa, name, "function")
-                    with self.assertRaisesRegex(RuntimeNameError, re.escape(f"{name}: a LOCAL FUNC symbol in .text")):
+                    ir, _ = program(isa, name, "global")
+                    with self.assertRaisesRegex(RuntimeNameError, re.escape(f"{name}: a GLOBAL FUNC symbol in .text")):
                         rewrite(ir, isa).run()
 
     def test_a_mode_refuses_its_own_runtime_names(self):
         name = "libcheckpoint_enable_aarch64_bti_pac"
-        ir, _ = program("aarch64", name, "function")
+        ir, _ = program("aarch64", name, "global")
         with self.assertRaisesRegex(RuntimeNameError, name):
             rewrite(ir, "aarch64", target_identification="aarch64-bti-pac").run()
 
@@ -329,8 +406,8 @@ class RuntimeNameTests(unittest.TestCase):
                                                 f"{name}: an undefined reference of version FUZZER_1"):
                         rewrite(ir, isa).run()
                     # Defining them, with a fuzzer runtime of its own, is refused.
-                    ir, _ = program(isa, name, "function")
-                    with self.assertRaisesRegex(RuntimeNameError, f"{name}: a LOCAL FUNC symbol"):
+                    ir, _ = program(isa, name, "global")
+                    with self.assertRaisesRegex(RuntimeNameError, f"{name}: a GLOBAL FUNC symbol"):
                         rewrite(ir, isa).run()
 
     def test_only_plain_imports_of_the_coverage_hooks_are_accepted(self):
@@ -381,7 +458,7 @@ class RuntimeNameTests(unittest.TestCase):
 
     def test_a_defined_and_an_undefined_symbol_of_one_name(self):
         for name in ("scratchpad", COVERAGE_HOOK_SYMBOLS[0]):
-            for kinds in (("static", "undefined"), ("undefined", "static")):
+            for kinds in (("global", "undefined"), ("undefined", "global")):
                 with self.subTest(name=name, kinds=kinds):
                     ir, module = program("x64")
                     for kind in kinds:
@@ -389,7 +466,7 @@ class RuntimeNameTests(unittest.TestCase):
                     with self.assertRaises(RuntimeNameError) as refusal:
                         rewrite(ir, "x64").run()
                     message = str(refusal.exception)
-                    self.assertIn(f"{name}: a LOCAL OBJECT symbol in .bss at 0x404040", message)
+                    self.assertIn(f"{name}: a GLOBAL FUNC symbol in .text at 0x1000", message)
                     # The hook's import alone would be accepted; the runtime name's is not.
                     self.assertEqual(f"{name}: an undefined reference" in message, name == "scratchpad")
 
@@ -397,7 +474,7 @@ class RuntimeNameTests(unittest.TestCase):
         # Teapot finds and refers to the symbols it generates by name.
         for name in GENERATED_EXAMPLES:
             self.assertTrue(is_generated_name(name), name)
-            for kind, description in (("static", "a LOCAL OBJECT symbol in .bss at 0x404040"),
+            for kind, description in (("global", "a GLOBAL FUNC symbol in .text at 0x1000"),
                                       ("undefined", "an undefined reference")):
                 with self.subTest(name=name, kind=kind):
                     ir, _ = program("x64", name, kind)
@@ -456,7 +533,7 @@ class RuntimeNameTests(unittest.TestCase):
             rewrite(ir, "x64").run()
 
     def test_the_command_line_names_the_symbol(self):
-        ir, _ = program("x64", "checkpoint_cnt")
+        ir, _ = program("x64", "checkpoint_cnt", "global")
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "input.gtirb"
             ir.save_protobuf(source)
@@ -469,7 +546,7 @@ class RuntimeNameTests(unittest.TestCase):
                                                                               os.environ.get("PYTHONPATH"))))})
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("teapot: module", result.stderr)
-            self.assertIn("checkpoint_cnt: a LOCAL OBJECT symbol in .bss at 0x404040", result.stderr)
+            self.assertIn("checkpoint_cnt: a GLOBAL FUNC symbol in .text at 0x1000", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse((Path(directory) / "out.gtirb").exists())
 
@@ -549,7 +626,7 @@ class ComponentPreflightTests(unittest.TestCase):
                                  ("FUNC", "WEAK", "DEFAULT"))
 
     def test_nonweak_annotations_and_other_weak_runtime_names_fail_before_conversion(self):
-        cases = [(name, kind) for name in sorted(WEAK_ANNOTATION_FUNCTIONS) for kind in ("global", "function")]
+        cases = [(name, "global") for name in sorted(WEAK_ANNOTATION_FUNCTIONS)]
         cases += [(name, "weak_function") for name in ("scratchpad", "teapot_fault_low_bound")]
         for name, kind in cases:
             with self.subTest(name=name, kind=kind):

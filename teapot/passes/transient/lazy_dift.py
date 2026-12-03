@@ -179,9 +179,8 @@ class TransientDiftReplayMixin:
                 continue
             if count not in compiled:
                 body = '\n'.join(line for e in self.effects[:count] for line in e.ir)
-                module = self._parse_and_optimize_llvm(self._format_llvm_ir(
-                    body, target_triple=self.target_triple))
-                assembly = self._extract_function_asm(self.target_machine.emit_assembly(module))
+                assembly = self._extract_function_asm(self._compile_llvm_assembly(
+                    self._format_llvm_ir(body, target_triple=self.target_triple)))
                 compiled[count] = assembly, self._get_register_usage(assembly)
             assembly, registers = compiled[count]
             plan = self._scratch_plan(function, block, index)
@@ -231,9 +230,8 @@ class TransientDiftReplayMixin:
             block, function, inst_idx, required)
         if self.shadow_mapping_enforcement:
             body = self._rebuild_replay_body(self.effects[:count])
-            module = self._parse_and_optimize_llvm(self._format_llvm_ir(
-                body, target_triple=self.target_triple))
-            assembly = self._extract_function_asm(self.target_machine.emit_assembly(module))
+            assembly = self._extract_function_asm(self._compile_llvm_assembly(
+                self._format_llvm_ir(body, target_triple=self.target_triple)))
             # Never use the cheaper pricing body's clobber/scratch set to emit
             # the actual body. Only its prefix, boundary and live set survive.
             assembly, registers, _ = self._allocate_replay_scratch(
@@ -265,7 +263,7 @@ class TransientDiftReplayMixin:
 
     def visit_function(self, function):
         # Blacklisting suppresses propagation, not the existing gadget checks.
-        self.propagate = not is_blacklisted_function(function)
+        self.propagate = not is_blacklisted_function(function, getattr(self, "ifunc_resolver_index", None))
         InstVisitorPassMixin.visit_function(self, function)
 
     def visit_code_block(self, block, function=None):

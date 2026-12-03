@@ -43,7 +43,7 @@ from teapot.preprocess.copy_section import (
 from teapot.preprocess.contract_record import add_contract_record
 from teapot.preprocess.create_guards import create_guards
 from teapot.preprocess.integral_code_targets import normalize_integral_code_targets
-from teapot.preprocess.runtime_names import refuse_runtime_names
+from teapot.preprocess.runtime_names import refuse_runtime_names, rename_local_runtime_symbols
 from teapot.preprocess.printable_names import rename_unprintable_symbols
 from teapot.runtime_exports import runtime_owned_names
 from teapot.liveness import LivenessMetadataError, LiveRegisterManager
@@ -175,8 +175,8 @@ def runtime_names(arch, runtime_contract, options):
 
 def refuse_reserved_names(ir: gtirb.IR, options: "InstrumentationOptions", runtime_contract,
                           component: bool = False) -> None:
-    """Refuse an IR whose modules use the names by which the rewrite refers to the runtime, or those of the symbols
-    Teapot generates (teapot/preprocess/runtime_names.py): the runtime names of the mode the options select, the
+    """Rename LOCAL runtime definitions, then refuse remaining uses of runtime or generated names
+    (teapot/preprocess/runtime_names.py): the runtime names of the mode the options select, the
     coverage hooks' import rule, the four public weak annotation fallbacks and the generated-name rule.
     TeapotPipeline.run does this before anything else.
     The component driver also does it on its untouched input, since its converter renames and localizes symbols
@@ -188,9 +188,11 @@ def refuse_reserved_names(ir: gtirb.IR, options: "InstrumentationOptions", runti
     # The import list is not the runtime's full namespace: internal/hidden and
     # optional-mode globals are owned too. Preserve the established diagnostics
     # for generated names, which the same refusal call already checks below.
+    owned = runtime_owned_names()
     names = [*runtime_names(arch, runtime_contract, options),
-             *(name for name in runtime_owned_names() if not is_generated_name(name))]
+             *(name for name in owned if not is_generated_name(name))]
     for module in ir.modules:
+        rename_local_runtime_symbols(module, [*names, *owned])
         refuse_runtime_names(module, names, interfaces=COVERAGE_HOOK_SYMBOLS, generated=is_generated_name)
 
 
@@ -717,10 +719,12 @@ class TeapotPipeline:
 
     def _run_pad_passes(self):
         """Arch pad passes for the freshly made speculative copy (design step 5)."""
-        pass_manager = PassManager()
+        # Commit entry replacements before inserting markers and recording
+        # their owners; a replacement may split or retarget an input block.
         for arch_pass in self.arch.transient_pad_passes(self.transient_section, self.decoder, self.state):
+            pass_manager = PassManager()
             pass_manager.add(arch_pass)
-        self._run_pass_manager(pass_manager, "transient-pads")
+            self._run_pass_manager(pass_manager, "transient-pads")
 
     def _run_anchor_passes(self):
         """Move pads that later copy-writing passes displaced off block starts."""
@@ -897,7 +901,8 @@ class TeapotPipeline:
             pass_manager.add(TransientInsertRestorePointsPass(
                 self.reg_manager, self.text_section, self.transient_section, self.decoder, self.arch,
                 linked_function_symbols=(self.linked_component.linked_function_symbols
-                                         if self.linked_component else ())))
+                                         if self.linked_component else ()),
+                target_marker_check=self.options.enable_indirect_check))
         if self.options.enable_indirect_check:
             pass_manager.add(TransientIndirectBranchCheckDestPass(
                 self.reg_manager,

@@ -27,7 +27,7 @@ class TextSkippedTransformRestorePass(VisitorPassMixin):
         self.visit_functions(functions, self.text_section)
 
     def visit_function(self, function: Function):
-        if not is_blacklisted_function(function):
+        if not is_blacklisted_function(function, getattr(self, "ifunc_resolver_index", None)):
             return
         super().visit_function(function)
 

@@ -56,10 +56,10 @@ before instrumentation. There is no PIC instrumentation and no loadable instrume
   array-based startup contract. Interleaving with sibling or external libraries' lifecycles is not established.
 - `--preserve-nonlocal-jumps` allows the original libc context-restoration calls instead of redirecting them to Teapot
   rollback. This covers `longjmp`, `_longjmp`, `siglongjmp`, `setcontext`, `swapcontext`, and their glibc internal
-  and fortified aliases. Without the opt-in these entries are refused; C++ exception unwinding remains unsupported.
+  and fortified aliases. Without the opt-in these entries are refused.
 - `--preserve-weak-imports` keeps undefined weak bindings and the original breadth-first external dependency scope.
-  Supplied but unneeded providers are not linked; replaceable weak definitions and ambiguous selected exports are still
-  refused.
+  This includes C++ imports such as `__cxa_pure_virtual`. Supplied but unneeded providers are not linked;
+  selected-library weak definitions and ambiguous selected exports are still refused.
 
 AArch64's exhaustive candidate decoder may warn while reading literal tables. Only operand diagnostics covered
 completely by recovered data blocks and, independently, by an input `OBJECT` or `$d` mapping range are accepted; any
@@ -84,19 +84,34 @@ other warning rejects the conversion.
   enforcement contract and are currently refused, not stripped.
 - Complete supplied dependency closure, unique selected SONAMEs and unambiguous
   strong global binding are required. Selected dependency cycles, unreachable
-  selections, selected/external conflicting definitions, GNU-unique bindings,
-  replaceable weak definitions, and (without the explicit opt-in above)
+  selections, selected/external conflicting definitions, selected GNU-unique bindings,
+  selected-library weak definitions, and (without the explicit opt-in above)
   non-CRT weak imports are refused.
-  The executable's standard `data_start` alias is recognized explicitly.
+  Executable weak definitions of functions, objects and untyped symbols with
+  default or hidden visibility are accepted with their original binding. This
+  includes inline/template COMDAT definitions and compiler EH artifacts. The
+  executable comes first in glibc's normal lookup scope; `LD_DYNAMIC_WEAK` is
+  outside this contract. Existing duplicate-provider checks still apply.
+  Defined GNU_UNIQUE objects are also accepted in the executable, retaining
+  binding and visibility. Its existing `.dynsym` exports are preserved with
+  `--export-dynamic-symbol` at final link; component manifests record these as
+  `required_linker_flags`. The executable is first in lookup scope and is never
+  unloaded, so external references retain the loader's unique-object identity.
+  When the executable is the only non-external provider of a dynamic definition,
+  duplicate definitions in external DSOs retain the original executable lookup
+  precedence. Their original executable exports are also retained explicitly;
+  the final ELF is checked for the same binding, visibility, type and version.
   One ordinary selected DSO may share an unversioned strong default-visibility
   function/data definition with the executable's dynamic symbol table. Its
   GOT/PLT references bind to the executable, first in the loader lookup scope;
   the DSO's own body/data becomes local. Other duplicate shapes, including
-  `DT_SYMBOLIC` self-binding and retained external conflicts, remain refused.
+  `DT_SYMBOLIC` self-binding and selected/external conflicts, remain refused.
 - Default/local/hidden definitions, ordinary GOT/PLT calls and data relocations
   are reconstructed symbolically. Executable COPY imports require a validated
   destination, exact external provider, recovered forwarding and final loader
-  relocation. Other COPY shapes and protected/internal visibility are refused. Dynamic symbol interposition via `LD_PRELOAD`, audit
+  relocation. Providers may be GLOBAL, WEAK or GNU_UNIQUE objects of exactly
+  the requested version and size; GNU_UNIQUE lookup retains the executable copy.
+  Other COPY shapes and protected/internal visibility are refused. Dynamic symbol interposition via `LD_PRELOAD`, audit
   modules or hot-swapped providers is outside the contract.
 - External version requirements are retained with `.symver`; selected version
   definitions/references require the explicit resolver above. There is no
@@ -108,11 +123,39 @@ other warning rejects the conversion.
   `NOW`, `SYMBOLIC` under the unique-definition contract, and selected
   process-lifetime `NODELETE` are accepted; runtime unload remains unsupported.
 - CFI is regenerated, not discarded as raw stale `.eh_frame` bytes. Original
-  non-PLT FDE starts must have recovered `.cfi_startproc`; emitted objects must
+  nonempty, non-PLT FDE starts must have recovered `.cfi_startproc`; emitted objects must
   contain the corresponding FDEs. The fixture checks actual cross-library
-  stack unwinding. C++ exceptions/LSDA and unsupported frontend diagnostics are
-  refused; nonlocal jumps require the opt-in above. This is not universal
-  unwind support.
+  stack unwinding. The executable may use C++ exceptions and `__cxa_atexit`
+  without an opt-in. Its `.gcc_except_table` is recovered symbolically by
+  DDisasm: call-site starts, lengths, landing pads and type-table references
+  follow the original code/data blocks through rewriting, and `.cfi_lsda` /
+  `.cfi_personality` regenerate the FDE associations. This is the existing
+  whole-program Teapot mechanism. The transient copy gets no CFI or LSDA
+  entries; speculative external calls roll back before entering the unwinder.
+  Executable zero-length FDEs cover no instruction and produce no CFI directives;
+  admission records their `zero_length_fde_count` when nonzero. The linker
+  regenerates `.eh_frame_hdr`. Other invalid ranges and selected-library
+  zero-length FDEs remain refused.
+  The Dockerfile's DDisasm pin supplies exception-aware liveness: landing-pad
+  successors retain their nonvolatile inputs, and calls retain registers the
+  active CFI needs when unwinding to a caller, including an external caller.
+  Registers saved in slots remain free unless a landing pad or another unwind
+  rule needs their current value. AArch64 branch
+  relaxation migrates CFI boundaries with the expanded instructions; the object
+  validator reads Clang's PREL64 personality and LSDA references.
+  GCC/Clang's hidden `DW.ref.__gxx_personality_v0`, `DW.ref._ZTI*` objects and
+  `__clang_call_terminate` helper are accepted in the executable only.
+  Weak typeinfo, vtable and other data COPY imports from external `libstdc++.so.6`
+  are also accepted in the executable. They must be actual loader COPY destinations
+  with one exact external provider; the existing symbol forwarding and final COPY
+  relocation preserve the executable's copy and the DSO's binding to it.
+  Undefined or non-object GNU-unique symbols remain refused. Selected libraries still refuse weak definitions
+  and C++ exceptions/LSDA. Unsupported frontend
+  diagnostics, `.ctors` and `.dtors` remain refused; nonlocal jumps require the opt-in above.
+- The executable retains its original CRT, `__dso_handle`, init/fini arrays,
+  static destructors and function-local static registration. It does not need
+  `--preserve-selected-lifecycle`; that option extends selected-library lifecycle
+  handling as described above.
 - Selected library CRT callbacks, their arrays, local state and per-DSO
   `__dso_handle` are retained. Accepted callbacks must match narrow per-ISA glibc/GCC
   CRT instruction templates **and actual branch/GOT/data targets**. Names alone
@@ -155,3 +198,7 @@ The explicit ambiguity boolean enters both stage keys. Strict and opt-in lifts
 use separate cache entries. The original `lift/stderr` and lift command remain
 cached artifacts; unexplained frontend warnings are refused on fresh lifts and
 cache hits. The instrumented-component cache uses the same policy separation.
+
+Executable EH acceptance is covered by the converter source hash in both the
+ordinary-object and instrumented-component recipes. Older objects cannot be
+reused under this contract; recovered IR keeps its existing frontend identity.

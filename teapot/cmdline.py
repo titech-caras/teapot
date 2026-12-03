@@ -237,6 +237,15 @@ def main():
     print("[teapot] begin serialization", flush=True)
     save_protobuf_ordered(ir, args.output)
     print("[teapot] end serialization", flush=True)
+    if any(module.isa == gtirb.Module.ISA.X64 for module in ir.modules):
+        print("[teapot] x64 final links require "
+              "-Wl,-T,/path/to/teapot/scripts/X64EarlyRuntime.ld so Teapot's shadow "
+              "is ready before ASan calls exported program functions "
+              "(included in component layout.ld and checked by validate_linked).", flush=True)
+    if any(module.isa == gtirb.Module.ISA.ARM64 for module in ir.modules):
+        print("[teapot] AArch64 final links require -Wl,--emit-relocs and validation with "
+              "python -m teapot.arch.aarch64.transfer_audit --strip-relocs FINAL-ELF "
+              "before execution (also included in validate_linked).", flush=True)
     if any(module.isa == gtirb.Module.ISA.RISCV64 for module in ir.modules):
         print("[teapot] Own RV final executable links require -Wl,--no-relax "
               "(lp64-pure also -Wl,-z,separate-code). "

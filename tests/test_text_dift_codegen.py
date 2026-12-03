@@ -63,6 +63,24 @@ class TextDiftCodegenTests(unittest.TestCase):
         self.assertRegex(assembly, r"\bmul\b")
         self.assertNotIn("__muldi3", assembly)
 
+    def test_generated_labels_can_coexist_with_input_clang_labels(self):
+        for arch, kind, isa, branch in (
+                (X64Architecture(), X64TextDiftPropagationLLVMPass, gtirb.Module.ISA.X64, "jmp"),
+                (AArch64Architecture(), AArch64TextDiftPropagationLLVMPass, gtirb.Module.ISA.ARM64, "b"),
+                (RISCV64Architecture(), RISCV64TextDiftPropagationLLVMPass,
+                 gtirb.Module.ISA.ValidButUnsupported, "j")):
+            with self.subTest(arch=arch.name):
+                _, module, _, _, _ = make_module(arch, isa, b"\0" * 4)
+                block = next(iter(module.code_blocks))
+                for name in (".LBB0_2", ".Lfunc_end0"):
+                    gtirb.Symbol(name=name, payload=block, module=module)
+                dift = self._pass(arch, kind)
+                snippet = dift._extract_function_asm(
+                    f"func:\n{branch} .LBB0_2\n.LBB0_2:\nnop\nret\n.Lfunc_end0:\n")
+                assembler = Assembler(module, temp_symbol_suffix="_58")
+                assembler.assemble(snippet)
+                self.assertTrue(assembler.finalize().text_section.data)
+
     def test_riscv64_patch_assembler_accepts_codegen_and_call_saves(self):
         arch = RISCV64Architecture()
         _, module, _, _, _ = make_module(arch, gtirb.Module.ISA.ValidButUnsupported, b"\x13\0\0\0")

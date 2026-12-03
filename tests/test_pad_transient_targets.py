@@ -54,16 +54,16 @@ class PadTransientTargetsTests(unittest.TestCase):
 
     def test_wiring_uses_the_mode_marker(self):
         _, section, _ = copy_module()
-        bti = AArch64BTIArchitecture().transient_pad_passes(section, None, RewriteState())[0]
+        bti = AArch64BTIArchitecture().transient_pad_passes(section, None, RewriteState())[-1]
         self.assertEqual(bti.marker_words, (0xd50324df, 0xd280a29f))
-        software = AArch64Architecture().transient_pad_passes(section, None, RewriteState())[0]
+        software = AArch64Architecture().transient_pad_passes(section, None, RewriteState())[-1]
         self.assertEqual(software.marker_words, AArch64Architecture.MAGIC_WORDS)
 
     def test_every_isa_pads_the_copy_for_the_window_predicate(self):
         _, section, _ = copy_module()
         for arch in (AArch64Architecture(), X64Architecture(), RISCV64Architecture()):
             with self.subTest(isa=arch.name):
-                pad = arch.transient_pad_passes(section, None, RewriteState())[0]
+                pad = arch.transient_pad_passes(section, None, RewriteState())[-1]
                 self.assertEqual(pad.marker_words, tuple(arch.MAGIC_WORDS))
                 directive = ".long" if arch.name == "x64" else ".word"
                 self.assertEqual(pad.marker_text(), "".join(
@@ -356,7 +356,7 @@ class PadTransientTargetsTests(unittest.TestCase):
         module.ir.cfg.add(gtirb.Edge(first, target,
                                      gtirb.Edge.Label(gtirb.Edge.Type.Branch, direct=False)))
         arch, state = AArch64BTIArchitecture(), RewriteState()
-        pad = arch.transient_pad_passes(first.section, None, state)[0]
+        pad = arch.transient_pad_passes(first.section, None, state)[-1]
         context = RewritingContext(module, [])
         with redirect_stdout(io.StringIO()):
             pad.begin_module(module, [], context)
@@ -440,7 +440,7 @@ class PadTransientTargetsTests(unittest.TestCase):
                 state = RewriteState()
                 with self.assertRaisesRegex(ProductNotReady, "the transient pad pass, which has not run"):
                     arch.transient_anchor_passes(section, state)
-                pad = arch.transient_pad_passes(section, None, state)[0]
+                pad = arch.transient_pad_passes(section, None, state)[-1]
                 expected = {block.uuid for block in pad.reachable_entries()}
                 self.assertTrue(expected)
                 with redirect_stdout(io.StringIO()):
@@ -458,7 +458,7 @@ class PadTransientTargetsTests(unittest.TestCase):
         # cover it, since later entry code can displace its marker too.
         module, section, blocks = copy_module()
         arch, state = AArch64BTIArchitecture(), RewriteState()
-        pad = arch.transient_pad_passes(section, None, state)[0]
+        pad = arch.transient_pad_passes(section, None, state)[-1]
         inserted = []
         with redirect_stdout(io.StringIO()):
             pad.begin_module(module, [], types.SimpleNamespace(
@@ -591,7 +591,8 @@ class PadTransientTargetsTests(unittest.TestCase):
         for arch in (AArch64Architecture(), AArch64BTIArchitecture(), AArch64BTIPACArchitecture(),
                      X64Architecture(), RISCV64Architecture()):
             with self.subTest(arch=type(arch).__name__):
-                pad, = arch.transient_pad_passes(section, None, RewriteState())
+                pad, = (p for p in arch.transient_pad_passes(section, None, RewriteState())
+                        if isinstance(p, PadTransientTargetsPass))
                 self.assertTrue(pad.pad_return_sites)
                 self.assertEqual(pad.marker_words, tuple(arch.transient_pad_words()))
         self.assertEqual(AArch64BTIPACArchitecture().transient_pad_words(), (0xd50324df, 0xd280a29f))

@@ -120,7 +120,8 @@ def coalesce(case, directory=None):
         ir.save_protobuf(str(directory / "before.gtirb"))
     CachedGtirbInstructionDecoder.cache.clear()
     manager.refresh(preserve_liveness=True)
-    coalescing = X64WrapperCoalescingPass(manager, section, CachedGtirbInstructionDecoder(module.isa))
+    coalescing, = arch.transient_coalescing_passes(
+        manager, section, CachedGtirbInstructionDecoder(module.isa))
     passes = PassManager()
     passes.add(coalescing)
     passes.run(ir)
@@ -331,6 +332,12 @@ class CoalescingListingTests(unittest.TestCase):
         before, after, statistics, _ = coalesce(Case(case.patches, [], marked=False))
         self.assertEqual(removed(before, after), [])
         self.assertIn("not marked", statistics.disabled)
+
+    def test_expanded_patch_instructions_are_not_retained(self):
+        before, after, statistics, _ = coalesce(CASES["adjacent, flags dead"])
+        self.assertGreater(statistics.reloads_removed, 0)
+        self.assertNotEqual(before, after)
+        self.assertFalse(CachedGtirbInstructionDecoder.cache)
 
     def test_accesses_are_recognized_by_the_symbol_not_its_name(self):
         _, _, _, module = coalesce(Case([patch(f"mov rax, qword ptr scratchpad+{S}\n")], []))

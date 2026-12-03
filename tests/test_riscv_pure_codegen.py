@@ -227,7 +227,7 @@ def marker_producer_snippets(arch, identity):
     section = gtirb.Section(name=".teapot_transient")
     state = RewriteState()
     state.pads.set(TransientPads(padded_blocks=frozenset(), copy_blocks=frozenset()))
-    snippets["transient-pad"] = arch.transient_pad_passes(section, None, state)[0].marker_text()
+    snippets["transient-pad"] = arch.transient_pad_passes(section, None, state)[-1].marker_text()
     snippets["transient-anchor"] = arch.transient_anchor_passes(section, state)[0].marker_text()
     return snippets
 
