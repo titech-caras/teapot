@@ -15,7 +15,6 @@ from tools.sharedlib.convert import (ARCHITECTURES, dynamic_symbol_records, fuzz
                                      validate_linked_copies, validate_linked_executable_exports, validate_linked_tls)
 from teapot.configs.runtime import GENERATED_NAME_SUFFIXES
 from teapot.arch.aarch64.transfer_audit import audit_binary
-from teapot.arch.aarch64.narrow_table_audit import audit_narrow_tables
 
 
 def validate_x64_preinit(elf):
@@ -324,10 +323,9 @@ def main():
         components = args.inputs.parent / 'components.json'  # rewrite_components writes it beside inputs.json
         if components.exists():
             validate_linked_riscv_anchors(elf, json.loads(components.read_text())['components'])
-        narrow_fields = audit_narrow_tables(elf)
-        if narrow_fields:
-            print(f'AArch64 signed narrow table fields verified: {narrow_fields}')
     report = audit_binary(args.binary, strip_relocs=not args.keep_audit_relocs)
+    if report['narrow_table_fields']:
+        print(f'AArch64 signed narrow table fields verified: {report["narrow_table_fields"]}')
     if 'instrumented_ranges' in report:
         print(json.dumps(report, indent=2))
 

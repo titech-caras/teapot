@@ -1,6 +1,7 @@
 """Keep byte-relative switch tables representable after code growth."""
 from functools import lru_cache
-from capstone import CS_OP_MEM
+from capstone import (CS_GRP_BRANCH_RELATIVE, CS_GRP_CALL, CS_GRP_INT, CS_GRP_IRET,
+                      CS_GRP_JUMP, CS_GRP_RET, CS_OP_MEM)
 
 import gtirb
 from gtirb_capstone.instructions import GtirbInstructionDecoder
@@ -9,7 +10,8 @@ from gtirb_rewriting import Pass
 from gtirb_rewriting._modify import join_blocks, make_modify_cache, split_block
 from gtirb_rewriting._modify.edit import edit_byte_interval
 
-from teapot.arch.aarch64.control_flow import AARCH64_CALL_MNEMONICS
+from teapot.arch.aarch64.architecture import AArch64Architecture
+from teapot.arch.aarch64.control_flow import AARCH64_CALL_MNEMONICS, AARCH64_PAC_BRANCHES
 from teapot.arch.aarch64.operands import aarch64_register_number
 from teapot.utils.misc import symbol_address
 from teapot.utils.return_abi import POINTER_RETURNS, has_pointer_return_contract
@@ -18,6 +20,8 @@ from teapot.utils.return_abi import POINTER_RETURNS, has_pointer_return_contract
 
 # AAPCS64 callee-saved general registers: preserved across every conforming call.
 CALLEE_SAVED = frozenset(range(19, 29))
+CONTROL_TRANSFERS = frozenset((CS_GRP_BRANCH_RELATIVE, CS_GRP_CALL, CS_GRP_INT,
+                               CS_GRP_IRET, CS_GRP_JUMP, CS_GRP_RET))
 
 class _LeaveNarrow(Exception):
     """Retry planning without these consumers; no IR has been changed yet."""
@@ -622,7 +626,11 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             raise ValueError('bounded byte jump table lacks initialized data')
         interval = intervals[0]
         start = address - interval.address
-        widths = module.aux_data['symbolicExpressionSizes'].data
+        sizes = module.aux_data.get('symbolicExpressionSizes')
+        if sizes is None:
+            raise RuntimeError(f'AArch64 narrow table refused at {address:#x}: '
+                               'cannot recover fields without symbolicExpressionSizes')
+        widths = sizes.data
         for position in interval.symbolic_expressions:
             if position >= start + count * width:
                 continue
@@ -721,24 +729,52 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             symbol = pending_symbols[target]
         return gtirb.SymAddrAddr(4, 0, symbol, expression.symbol2)
 
-    def _repair_narrow_tables(self, module):
-        from teapot.arch.aarch64.narrow_table_audit import add_narrow_table_audit
-        widths = module.aux_data.get('symbolicExpressionSizes')
-        if widths is None:
-            return
-        pending, edits, edges, records = {}, [], set(), []
-        # Data resizing moves expression offsets, but retains expression objects.
-        positions = {id(e): (bi, pos) for bi in module.byte_intervals
-                     for pos, e in bi.symbolic_expressions.items()}
-        for table in self._narrow_tables.values():
-            for _, expression in table['entries']:
-                where = positions.get(id(expression))
-                if where is None:
-                    continue  # Replaced by a proven widened expression.
-                interval, position = where
-                width = widths.data.get(gtirb.Offset(interval, position))
-                if width not in (1, 2):
+    @staticmethod
+    def _narrow_fields(interval, widths):
+        fields = []
+        for pos, expr in interval.symbolic_expressions.items():
+            if isinstance(expr, gtirb.SymAddrAddr) and expr.scale == 4:
+                width = widths.get(gtirb.Offset(interval, pos))
+                if width is None:
+                    # The printer falls back to the largest scalar data block
+                    # starting at the field when there is no explicit width.
+                    width = max((b.size for b in interval.data_blocks_at_offset(pos)
+                                 if b.size in (1, 2, 4, 8)), default=None)
+                if width in (1, 2):
+                    fields.append((pos, expr, width))
+        return sorted(fields)
+
+    def _plan_narrow_audits(self, module, selected):
+        """Require a widening or a known lookup extension at every scaled narrow field."""
+        sizes = module.aux_data.get('symbolicExpressionSizes')
+        widths = sizes.data if sizes is not None else {}
+        widened = {(table['interval'], pos) for table in selected for pos, _ in table['entries']}
+        registered = {(table['interval'], pos): table for table in self._narrow_tables.values()
+                      for pos, _ in table['entries']}
+        retained = {}
+        for interval in module.byte_intervals:
+            for pos, expr, _ in self._narrow_fields(interval, widths):
+                key = (interval, pos)
+                if key in widened:
                     continue
+                if key not in registered:
+                    where = (f'{interval.address + pos:#x}' if interval.address is not None
+                             else f'{interval.uuid}+{pos:#x}')
+                    raise ValueError(f'AArch64 narrow table refused at {where}: '
+                                     'field is neither widened nor covered by a final-link audit')
+                retained.setdefault(interval, []).append((expr, registered[key]))
+        return retained
+
+    def _repair_narrow_tables(self, module, retained):
+        from teapot.arch.aarch64.narrow_table_audit import add_narrow_table_audit
+        pending, edits, edges, records = {}, [], set(), []
+        # Widening moves offsets but preserves the order and identity of retained
+        # expressions. The same expression object can occur in multiple fields.
+        for interval, plan in retained.items():
+            fields = self._narrow_fields(interval, module.aux_data['symbolicExpressionSizes'].data)
+            for (expected, table), (position, expression, width) in zip(plan, fields, strict=True):
+                if expression is not expected:
+                    raise ValueError(f'AArch64 narrow table changed during widening at {interval.address + position:#x}')
                 raw = int.from_bytes(interval.contents[position:position + width], 'little', signed=table['signed'] == {True})
                 difference = symbol_address(expression.symbol1) - symbol_address(expression.symbol2)
                 if difference != raw * 4:
@@ -771,6 +807,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                 len(edits), len(records)), flush=True)
 
     def end_module(self, module, functions):
+        if module.isa != gtirb.Module.ISA.ARM64:
+            return
         # Failed proofs only exclude widening. Retry the read-only planning
         # phase so no edits/symbols from an excluded table can leak through.
         # Shared or unknown consumers are still checked before any resize.
@@ -779,7 +817,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         self._narrow_tables = {}
         while True:
             try:
-                self._widen(module, functions, excluded, snapshots)
+                retained = self._widen(module, functions, excluded, snapshots)
                 break
             except _LeaveNarrow as proof:
                 assert proof.consumers - excluded
@@ -787,7 +825,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                 print('[teapot] leaving narrow jump table unchanged: ' + proof.reason, flush=True)
 
         if self.islands is None:
-            self._repair_narrow_tables(module)
+            self._repair_narrow_tables(module, retained)
         else:
             self.islands.prepare(module, snapshots, self)
 
@@ -823,10 +861,9 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                          f'in table {table["original_address"]:#x}')
 
     def _widen(self, module, functions, excluded, snapshots=()):
-        if module.isa != gtirb.Module.ISA.ARM64:
-            return
         tables = self._tables(module)
         decoder = GtirbInstructionDecoder(module.isa)
+        arch = AArch64Architecture()
 
         @lru_cache(maxsize=1024)
         def decoded(block):
@@ -868,19 +905,17 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                        i.mnemonic not in ('nop', 'mov', 'movk', 'movn', 'movz', 'adrp', 'add')
                        for i in instructions[min(load_index, base_index):index]):
                     continue
-                # Clang schedules independent NEG/MOV instructions between
-                # the target ADD and BR, sometimes more than four. Stop at
-                # an unsupported instruction or a target-register write.
-                target_register = int.from_bytes(add.bytes, 'little') & 31
+                # Clang may schedule independent instructions before BR.
+                # The same target definition must reach it on straight-line code.
+                target_register = f'x{add_word & 31}'
                 branch = None
                 for candidate in instructions[index + 1:]:
                     if candidate.mnemonic == 'br':
                         branch = candidate
                         break
-                    writes = {aarch64_register_number(candidate.reg_name(r))
-                              for r in candidate.regs_access()[1]}
-                    if (candidate.mnemonic not in ('nop', 'mov', 'movk', 'movn', 'movz', 'adr', 'adrp', 'add', 'sxtw', 'neg') or
-                            target_register in writes):
+                    if (CONTROL_TRANSFERS.intersection(candidate.groups) or
+                            candidate.mnemonic in AARCH64_PAC_BRANCHES or
+                            any(r.name == target_register for r in arch.access_registers(arch.abi, candidate, 1))):
                         break
                 if branch is None:
                     continue
@@ -965,9 +1000,10 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                         raise
                     raise _LeaveNarrow([load.address], error) from error
         selected = [table for table in tables.values() if table['consumers']]
+        retained = self._plan_narrow_audits(module, selected) if self.islands is None else None
         if not selected:
             module.aux_data.pop(POINTER_RETURNS, None)
-            return
+            return retained
         for table in selected:
             address = table['interval'].address + table['start']
             try:
@@ -1102,3 +1138,4 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         # These contracts describe the pre-normalization body. Do not emit
         # stale evidence after code/data mutation or normal/transient copying.
         module.aux_data.pop(POINTER_RETURNS, None)
+        return retained

@@ -8,10 +8,43 @@ import unittest
 from elftools.elf.elffile import ELFFile
 import gtirb
 from teapot.arch.aarch64.narrow_table_audit import audit_narrow_tables
+from teapot.arch.aarch64.transfer_audit import audit_binary
 
 
 @unittest.skipUnless(shutil.which('aarch64-linux-gnu-as'), 'requires AArch64 binutils')
 class NarrowTableAuditTests(unittest.TestCase):
+    def test_static_link_checks_narrow_fields_before_stripping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for value in (0, 1):
+                with self.subTest(value=value):
+                    source, obj, binary = (root / name for name in ('switch.S', 'switch.o', 'switch'))
+                    source.write_text(f'''
+.text
+.global _start, case0, case1
+_start: b case0
+.section .teapot_switch,"ax",@progbits
+case0: nop
+case1: ret
+.section .rodata
+field: .byte {value}
+.section .teapot_narrow_table_audit,"",@progbits
+.quad field, case1, case0, 0x101
+''')
+                    subprocess.run(['aarch64-linux-gnu-as', source, '-o', obj], check=True)
+                    subprocess.run(['aarch64-linux-gnu-ld', '--emit-relocs', obj, '-o', binary], check=True)
+                    if value == 0:
+                        original = binary.read_bytes()
+                        with self.assertRaisesRegex(ValueError, 'unsigned narrow table mismatch'):
+                            audit_binary(binary, strip_relocs=True)
+                        self.assertEqual(binary.read_bytes(), original)
+                    else:
+                        report = audit_binary(binary, strip_relocs=True)
+                        self.assertEqual(report['narrow_table_fields'], 1)
+                        self.assertIn('.rela.text', report['removed_static_relocation_sections'])
+                        with binary.open('rb') as stream:
+                            self.assertIsNone(ELFFile(stream).get_section_by_name('.rela.text'))
+
     def test_gtirb_audit_survives_print_assemble_link(self):
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parent))
