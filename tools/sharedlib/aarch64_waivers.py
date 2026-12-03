@@ -188,7 +188,7 @@ def replay(spec_path):
             state['prepare'] = str(error)
         state['waivers'] = sorted(self.waivers.values(), key=lambda w: int(w['load'], 16))
         state['left_unclaimed'] = self.left_unclaimed
-        state['residual_fields'] = [[hex(o), hex(n), w] for o, n, w in getattr(self, 'residual_fields', ())]
+        state['residual_fields'] = [[hex(o), hex(n), w, t, b] for o, n, w, t, b in getattr(self, 'residual_fields', ())]
         raise Done()
 
     rc.cached_component, rc.run = narrowed, run
@@ -216,13 +216,27 @@ def replay(spec_path):
                     continue
                 new['split'] = hex(state['splits'][load])
             lookups[seen['original_load']] = new
-        mapping = {now: original for original, now, _ in state['residual_fields']}
-        fields = []
-        for field in v1.get('leave_unclaimed_fields') or ():
-            if field not in mapping:
-                problems.append(f'leave_unclaimed field {field}: no residual field there after widening')
+        mapping = {now: original for original, now, *_ in state['residual_fields']}
+        listed = list(v1.get('leave_unclaimed_fields') or ())
+        fields = [mapping[field] for field in listed if field in mapping]
+        if listed and len(fields) != len(listed):
+            # This tree may widen other tables than the original run's (another widening rule), which moves the
+            # residual fields elsewhere. Then match the original run's left-unclaimed records (component.json:
+            # field after widening, width, target, base) to the replay's residual fields by (width, target, base)
+            # in address order; the whole list must correspond one to one.
+            records = json.loads(Path(spec['drill_component']).read_text()).get(
+                'aarch64_narrow_table_left_unclaimed', []) if spec.get('drill_component') else []
+            records = sorted(records, key=lambda r: int(r['field'], 16))
+            residual = sorted(state['residual_fields'], key=lambda r: int(r[0], 16))
+            if (sorted(r['field'] for r in records) == sorted(listed) and len(records) == len(residual) and
+                    all((r['width'], r['target'], r['base']) == (w, t, b)
+                        for r, (_, _, w, t, b) in zip(records, residual))):
+                by_field = {r['field']: o for r, (o, *_) in zip(records, residual)}
+                fields = [by_field[field] for field in listed]
+                state['fields_matched_by'] = 'width/target/base sequence of the original run\'s records'
             else:
-                fields.append(mapping[field])
+                problems.append(f'leave_unclaimed fields {listed}: not reproduced after widening '
+                                f'(replay residual {residual}, original records {records})')
         state['v2_entry'] = dict(lookups=lookups, **({'leave_unclaimed_fields': fields} if fields else {}))
         state['problems'] = problems
     state.pop('anchors', None)

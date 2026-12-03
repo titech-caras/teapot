@@ -367,7 +367,8 @@ class NarrowTableIslands(Pass):
                                      'no original address for this residual field')
                 residual.append((original, now, run['width'], expr))
         residual.sort(key=lambda row: row[0])
-        self.residual_fields = [(original, now, width) for original, now, width, _ in residual]
+        self.residual_fields = [(original, now, width, hex(symbol_address(expr.symbol1)), hex(symbol_address(expr.symbol2)))
+                                for original, now, width, expr in residual]
         unlisted = [address for address, _, _, _ in residual if address not in self.leave_unclaimed]
         if unlisted:
             more = (f' ({len(unlisted)} unclaimed fields: ' + ', '.join(map(hex, unlisted[:32])) +
