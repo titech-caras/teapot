@@ -347,7 +347,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     if getattr(args, 'aarch64_narrow_table_islands', False) and isa == 'ARM64':
         # Bind this component's waiver entry (original ELF addresses, already in its cache key) and every block's
         # original address to the untouched lift, before the converter or any pass moves code or data.
-        anchors = WaiverAnchors(module, key_data['context'].get('aarch64_narrow_table_waivers'))
+        anchors = WaiverAnchors(module, key_data.get('context', {}).get('aarch64_narrow_table_waivers'))
     pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
     frontend_diagnostics = validate_component_frontend(converter, module, item, lifted,
         (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
@@ -399,7 +399,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         if len(definitions) != 1 or definitions[0].referent.section.name != ".text":
             raise RuntimeError("selected export is not a uniquely recovered .text entry: " + name)
     anchor_rebinds = []
-    compared_end_pointers = key_data['context'].get('riscv64_compared_end_pointers', False)
+    compared_end_pointers = key_data.get('context', {}).get('riscv64_compared_end_pointers', False)
     if isa == 'RISCV64':
         # A base the lift bound to a section this printer skips would print as `auipc rd,0`.
         from teapot.arch.riscv64.skipped_anchors import rebind_skipped_anchors
