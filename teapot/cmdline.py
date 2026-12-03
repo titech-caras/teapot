@@ -1,11 +1,13 @@
 import argparse
 import ctypes
 import gc
+import hashlib
 import logging
 import sys
 
 import gtirb
-from teapot.arch.aarch64.narrow_islands import add_assumed_islands_option, candidates_for_lift, unclaimed_fields_for_lift
+from teapot.arch.aarch64.narrow_islands import (add_assumed_islands_option, candidates_for, merge_waivers,
+                                                unclaimed_fields_for, waiver_entry)
 
 from teapot.arch import module_isa_name
 
@@ -159,6 +161,9 @@ def main():
         ),
     )
     add_assumed_islands_option(parser)
+    parser.add_argument("--aarch64-narrow-table-islands-input-elf", metavar="ELF",
+                        help="The ELF the input GTIRB was lifted from; its sha256 selects the entry of "
+                             "--aarch64-narrow-table-islands-assume-unproved.")
     parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
@@ -178,6 +183,17 @@ def main():
             datefmt="%H:%M:%S",
         )
         logging.getLogger("gtirb_rewriting").setLevel(logging.INFO)
+
+    waivers = None
+    args.aarch64_narrow_table_islands_assume_unproved = merge_waivers(args.aarch64_narrow_table_islands_assume_unproved)
+    if args.aarch64_narrow_table_islands_assume_unproved is not None:
+        if args.aarch64_narrow_table_islands_input_elf is None:
+            parser.error("--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands-input-elf")
+        with open(args.aarch64_narrow_table_islands_input_elf, "rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        waivers = waiver_entry(args.aarch64_narrow_table_islands_assume_unproved, digest)
+        if waivers is None:
+            parser.error(f"the waiver manifest has no entry for input ELF {digest}")
 
     ir = gtirb.IR.load_protobuf(args.input)
     options = InstrumentationOptions(
@@ -214,10 +230,8 @@ def main():
     refusals = (RuntimeContractError, RuntimeNameError, RiscvProfileError)
     try:
         pipeline = TeapotPipeline(ir, args.dift_layout, options, runtime_contract=runtime_contract,
-                                  riscv_profile=args.riscv_profile, narrow_table_candidates=candidates_for_lift(
-                                      args.aarch64_narrow_table_islands_assume_unproved, args.input),
-                                  narrow_table_leave_unclaimed=unclaimed_fields_for_lift(
-                                      args.aarch64_narrow_table_islands_assume_unproved))
+                                  riscv_profile=args.riscv_profile, narrow_table_candidates=candidates_for(waivers),
+                                  narrow_table_leave_unclaimed=unclaimed_fields_for(waivers))
         pipeline.run()
     except refusals as error:
         sys.exit(f"teapot: {error}")

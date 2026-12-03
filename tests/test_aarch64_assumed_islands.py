@@ -1,12 +1,16 @@
 """Exercise explicit, input-specific narrow switch assumptions."""
 import contextlib
 import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import gtirb
 
 from teapot.arch.aarch64.architecture import AArch64Architecture
-from teapot.arch.aarch64.narrow_islands import NarrowTableIslands, unclaimed_fields_for_lift
+from teapot.arch.aarch64.narrow_islands import (NarrowTableIslands, WAIVER_SCHEMA, load_waivers,
+                                                unclaimed_fields_for, waiver_entry)
 from teapot.passes.preprocessing.widen_aarch64_byte_jump_tables_pass import WidenAArch64ByteJumpTablesPass
 import test_aarch64_narrow_islands as fixtures
 
@@ -123,8 +127,63 @@ class LeaveUnclaimedFieldsTests(unittest.TestCase):
             self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {data.address + 1,
                                                                                     data.address + 2}))
 
+    def test_moved_field_is_listed_by_its_original_address(self):
+        # Widening grows replaced tables and moves the fields after them: the manifest names original addresses.
+        from unittest.mock import patch
+        from gtirb_rewriting._modify.edit import edit_byte_interval
+        module, data = self.residual_fixture()
+        original = data.address + 2
+        kept = data.symbolic_expressions[2]
+        real = WidenAArch64ByteJumpTablesPass._widen
+
+        def grow(self, module, *args, **kwargs):
+            result = real(self, module, *args, **kwargs)
+            edit_byte_interval(data.byte_interval, data.offset + 2, 0, bytes(4))    # widening ahead of the field
+            return result
+        with patch.object(WidenAArch64ByteJumpTablesPass, '_widen', grow):
+            with self.assertRaisesRegex(ValueError, f'not residual scaled fields: {original + 4:#x}$'):
+                self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {original + 4}))
+            module, data = self.residual_fixture()
+            kept = data.symbolic_expressions[2]
+            islands = NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {original})
+            self.apply(module, islands)
+        self.assertEqual(islands.left_unclaimed, [dict(field=hex(original + 4), original_field=hex(original), width=1,
+                                                       target=hex(kept.symbol1.referent.address),
+                                                       base=hex(kept.symbol2.referent.address))])
+
     def test_manifest_key(self):
-        self.assertEqual(unclaimed_fields_for_lift(None), frozenset())
-        self.assertEqual(unclaimed_fields_for_lift(dict(lookups={})), frozenset())
-        self.assertEqual(unclaimed_fields_for_lift(dict(lookups={}, leave_unclaimed_fields=['0x36ad1', '0x36AD2'])),
-                         frozenset({0x36ad1, 0x36ad2}))
+        self.assertEqual(unclaimed_fields_for(None), frozenset())
+        self.assertEqual(unclaimed_fields_for(dict(lookups={})), frozenset())
+        self.assertEqual(unclaimed_fields_for(dict(lookups={}, leave_unclaimed_fields=['0x36551', '0x36552'])),
+                         frozenset({0x36551, 0x36552}))
+
+
+class WaiverManifestTests(unittest.TestCase):
+    SHA = 'ab' * 32
+
+    def load(self, manifest):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'waivers.json'
+            path.write_text(json.dumps(manifest))
+            return load_waivers(path)
+
+    def test_entry_is_selected_by_input_sha256(self):
+        entry = dict(lookups={'0x10f00': dict(table='0x36540', count=17, width=1)},
+                     leave_unclaimed_fields=['0x36551'])
+        manifest = self.load(dict(schema=WAIVER_SCHEMA, version=2, components={self.SHA: entry}))
+        self.assertEqual(waiver_entry(manifest, self.SHA), entry)
+        self.assertIsNone(waiver_entry(manifest, 'cd' * 32))
+        self.assertIsNone(waiver_entry(None, self.SHA))
+
+    def test_lift_bound_and_malformed_manifests_are_refused(self):
+        lookups = {'0x10f00': dict(table='0x36540', count=17, width=1)}
+        for manifest, reason in ((dict(input_sha256=self.SHA, lift_sha256='cd' * 32, lookups=lookups), 'convert it'),
+                                 (dict(schema=WAIVER_SCHEMA, version=2, components={'x': dict(lookups=lookups)}),
+                                  'not an input sha256'),
+                                 (dict(schema=WAIVER_SCHEMA, version=2,
+                                       components={self.SHA: dict(lookups={'0x10f00': dict(lookups['0x10f00'], width=4)})}),
+                                  'malformed'),
+                                 (dict(schema=WAIVER_SCHEMA, version=2, components={self.SHA: dict(lookups=lookups, lift_sha256='x')}),
+                                  'unknown keys')):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                self.load(manifest)

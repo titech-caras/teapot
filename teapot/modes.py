@@ -62,7 +62,6 @@ COMPONENT_FIXED = {
     "enable_gadgets": "drop --disable-gadgets",
     "enable_memlog": "drop --disable-memlog",
     "enable_checkpoints": "drop --disable-checkpoints",
-    "nested_density": "drop --nested-density",
     "enable_indirect_transform": "drop --disable-indirect-transform",
     "enable_indirect_check": "drop --disable-indirect-check",
     "enable_conditional_branch_relax": "drop --disable-aarch64-relax",
@@ -78,7 +77,7 @@ COMPONENT_FIXED = {
 COMPONENT_FREE = frozenset({"aarch64_tag_storage", "target_identification", "enable_fault_training",
                             "enable_fault_continue", "enable_fault_continue_secret_indirect",
                             "enable_transient_store_guard", "enable_transient_store_guard_gated",
-                            "enable_nested_speculation"})
+                            "enable_nested_speculation", "nested_density"})
 
 
 def validate_options(options, isa: str, *, component: bool = False) -> ModeSpec:

@@ -130,6 +130,22 @@ For each component the driver:
 `OUT` then holds `component-000.o` (the executable), one object per selected library, any lifecycle support objects,
 the linker script `layout.ld`, and the `components.json` and `inputs.json` manifests.
 
+### Single-layout opt-ins (default off)
+
+Each of these turns one refusal into a recorded assumption for one input ELF, named by its sha256. Use one only
+for an ELF whose run needs it; the record says which assumption was made.
+
+| Option | Input binding | Record in component.json |
+|---|---|---|
+| `--riscv64-compared-end-pointers SHA256` (repeatable) | that RV64 ELF | `riscv64_compared_end_pointers`, `riscv_anchor_rebinds` rows with no uses |
+| `--aarch64-narrow-table-islands-assume-unproved WAIVERS.json` (repeatable; needs `--aarch64-narrow-table-islands`) | the entries' ELF sha256 keys; original ELF addresses | `aarch64_narrow_table_waivers` |
+| `leave_unclaimed_fields` key of a waiver entry | same entry | `aarch64_narrow_table_left_unclaimed` |
+
+Version-1 waiver manifests were bound to one DDisasm lift and named some fields after widening;
+`tools/sharedlib/aarch64_waivers.py convert` turns them into version-2 manifests (one per ELF) and
+`aarch64_waivers.py check` validates any manifest against its ELF. Each option enters only the cache key of the
+component it names.
+
 ## Linking and validation
 
 Link `component-000.o`, the library objects (or an archive of them) and the support objects as a non-PIE executable
@@ -195,8 +211,9 @@ Fresh lifts refuse unexplained frontend warnings.
 - Restore points are placed from each component's standalone liveness. Near the ROB limit, instruction counters,
   and so which reports appear, can therefore differ from a whole-program rewrite of the same program.
 - Nested speculation only with `--enable-nested-speculation` and the hashed nested runtime
-  (`libcheckpoint_nested_hashed`) for every component. Each component numbers its hashed
-  checkpoint sites from zero, so equal site indices in different components share hash inputs.
+  (`libcheckpoint_nested_hashed`) for every component; `--nested-density J` (default 0) applies to
+  every component of the closure. Each component numbers its hashed checkpoint sites from zero, so
+  equal site indices in different components share hash inputs.
 - No parallel execution and no constructor ordering beyond the converter's contract.
 
 

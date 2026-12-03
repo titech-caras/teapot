@@ -37,7 +37,8 @@ from teapot.configs.blacklist import is_blacklisted_function_name
 from teapot.configs.runtime import ROB_LEN, SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.arch import get_arch, module_isa_name
-from teapot.arch.aarch64.narrow_islands import add_assumed_islands_option, candidates_for_lift, unclaimed_fields_for_lift
+from teapot.arch.aarch64.narrow_islands import (add_assumed_islands_option, candidates_for, merge_waivers,
+                                                unclaimed_fields_for, waiver_entry)
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
 from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
@@ -404,17 +405,17 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         except ValueError as error:
             converter.reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
     context = LinkedComponent(component_id, selected_symbols, own_exports)
-    manifest = getattr(args, 'aarch64_narrow_table_islands_assume_unproved', None)
-    candidates = candidates_for_lift(manifest, lifted) if manifest and manifest['input_sha256'] == item['sha256'] else None
+    # This component's own waiver entry (original ELF addresses), already in its cache key.
+    waivers = key_data['context'].get('aarch64_narrow_table_waivers')
+    candidates = candidates_for(waivers)
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
                               narrow_table_candidates=candidates,
-                              narrow_table_leave_unclaimed=unclaimed_fields_for_lift(
-                                  manifest if candidates is not None else None),
+                              narrow_table_leave_unclaimed=unclaimed_fields_for(waivers),
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
     started = time.monotonic()
     pipeline.run()
-    waivers = list(pipeline.narrow_table_islands.waivers.values()) if candidates else []
+    waived = list(pipeline.narrow_table_islands.waivers.values()) if candidates else []
     left_unclaimed = list(pipeline.narrow_table_islands.left_unclaimed) if candidates is not None else []
     rewrite_seconds = time.monotonic() - started
     if pipeline.reg_manager.analysis_source != "ddisasm":
@@ -528,8 +529,8 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "files": {name: sha(directory / name) for name in recorded}}
     if compared_end_pointers:
         result['riscv64_compared_end_pointers'] = True
-    if waivers:
-        result['aarch64_narrow_table_waivers'] = sorted(waivers, key=lambda w: int(w['load'], 16))
+    if waived:
+        result['aarch64_narrow_table_waivers'] = sorted(waived, key=lambda w: int(w['load'], 16))
     if left_unclaimed:
         result['aarch64_narrow_table_left_unclaimed'] = left_unclaimed
     dump(directory / "component.json", result)
@@ -548,6 +549,9 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
     require(type(context.get('allow_ambiguous_data_pointers')) is bool and
             context['allow_ambiguous_data_pointers'] is args.allow_ambiguous_data_pointers,
             'request/component cache policy mismatch or missing policy')
+    waivers = waiver_entry(args.aarch64_narrow_table_islands_assume_unproved, item['sha256'])
+    if waivers is not None:
+        context = dict(context, aarch64_narrow_table_waivers=waivers)    # only this component's key
     if item['sha256'] in args.riscv64_compared_end_pointers:
         context = dict(context, riscv64_compared_end_pointers=True)    # only this component's key
     policy = getattr(converter, 'component_frontend_policy', None)
@@ -642,6 +646,9 @@ def main():
                         help="with --transient-store-guard, check only tagged store addresses")
     parser.add_argument("--enable-nested-speculation", action="store_true",
                         help="hashed nested speculation; link checkpoint_nested_hashed in every component")
+    parser.add_argument("--nested-density", type=int, choices=range(4), metavar="J",
+                        help="nested schedule density 0..3 (default 0) for every component; requires "
+                             "--enable-nested-speculation and a runtime that supports the value")
     parser.add_argument("--allow-executable-weak-callbacks", action="store_true", default=False,
                         help="explicitly retain executable weak callbacks after full binding-closure validation")
     parser.add_argument('--allow-runtime-symbol-lookup', action='store_true', default=False,
@@ -660,6 +667,7 @@ def main():
                              "printer-skipped section when it is only compared (a loop end pointer) to the one "
                              "referenced data block ending at it. Repeat per ELF.")
     args = parser.parse_args()
+    args.aarch64_narrow_table_islands_assume_unproved = merge_waivers(args.aarch64_narrow_table_islands_assume_unproved)
     if args.aarch64_narrow_table_islands_assume_unproved is not None and not args.aarch64_narrow_table_islands:
         parser.error('--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands')
     if not 1 <= args.jobs <= 8:
@@ -721,7 +729,7 @@ def main():
         enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect,
         enable_transient_store_guard=args.transient_store_guard,
         enable_transient_store_guard_gated=args.transient_store_guard_gated,
-        enable_nested_speculation=args.enable_nested_speculation)
+        enable_nested_speculation=args.enable_nested_speculation, nested_density=args.nested_density)
     # Once, before any cache lookup: a cached component skips the pipeline and
     # with it the rewrite-time check against this runtime.
     from gtirb_rewriting.abi import _ABIS
@@ -760,10 +768,10 @@ def main():
                'component_targets_sha256': sha(args.teapot / 'experiments/reusable_libraries/targets.py'),
                'pointer_contract_producer_sha256': sha(args.teapot / 'tools/sharedlib/aarch64_return_abi.py')}
     if args.aarch64_narrow_table_islands_assume_unproved is not None:
-        assumed = args.aarch64_narrow_table_islands_assume_unproved
-        require(any(item['sha256'] == assumed['input_sha256'] for item in [executable, *selected]),
-                'AArch64 narrow-table candidates belong to another component')
-        context['aarch64_narrow_table_islands_assume_unproved'] = assumed
+        unknown = set(args.aarch64_narrow_table_islands_assume_unproved['components']) - {
+            item['sha256'] for item in [executable, *selected] if item['machine'] == 'EM_AARCH64'}
+        require(not unknown, 'AArch64 narrow-table waivers name no AArch64 component of this closure: '
+                + ', '.join(sorted(unknown)))
     if args.riscv_profile == 'lp64-pure':
         context.update(converter.pure_cache_identity())
     unknown = set(args.riscv64_compared_end_pointers) - {item['sha256'] for item in [executable, *selected]

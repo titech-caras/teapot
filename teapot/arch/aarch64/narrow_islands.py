@@ -1,7 +1,6 @@
 """Keep the original load width and dispatch through compact, marked branch islands."""
 from collections import defaultdict
 from dataclasses import dataclass, replace
-import hashlib
 import json
 from pathlib import Path
 
@@ -16,31 +15,75 @@ from teapot.arch.aarch64.narrow_table_audit import add_narrow_table_audit
 from teapot.utils.misc import symbol_address
 
 
+WAIVER_SCHEMA = 'teapot-aarch64-narrow-table-waivers'
+WAIVER_VERSION = 2
+
+
 def add_assumed_islands_option(parser):
-    parser.add_argument('--aarch64-narrow-table-islands-assume-unproved', metavar='CANDIDATES.json',
-                        type=lambda path: json.loads(Path(path).read_text()),
-                        help='Test the listed unproved extents on their exact original lift. Requires islands. '
-                             'An optional "leave_unclaimed_fields" list names residual scaled fields that keep '
-                             "DDisasm's expression instead of being refused.")
+    parser.add_argument('--aarch64-narrow-table-islands-assume-unproved', metavar='WAIVERS.json', type=load_waivers,
+                        action='append', help='Single-layout opt-in (default off; repeatable, one manifest per ELF is '
+                             'usual): assume the listed unproved narrow-table extents of the input ELFs a manifest '
+                             'names by sha256. Every address is an original ELF address. An optional '
+                             '"leave_unclaimed_fields" list names residual scaled fields that keep DDisasm\'s '
+                             'expression instead of being refused. Requires islands.')
 
 
-def candidates_for_lift(manifest, path):
-    if manifest is None:
+def merge_waivers(manifests):
+    """One manifest from the repeated option (None without any); an ELF listed twice must have one entry."""
+    if not manifests:
         return None
-    with Path(path).open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != manifest['lift_sha256']:
-            raise ValueError('AArch64 narrow-table candidate manifest belongs to another lift')
-    return manifest['lookups']
+    components = {}
+    for manifest in manifests:
+        for digest, entry in manifest['components'].items():
+            if components.setdefault(digest, entry) != entry:
+                raise ValueError(f'two waiver entries for input {digest}')
+    return dict(schema=WAIVER_SCHEMA, version=WAIVER_VERSION, components=components)
 
 
-def unclaimed_fields_for_lift(manifest):
-    """Opt-in "leave_unclaimed_fields" of a manifest already bound to its lift by candidates_for_lift.
+def load_waivers(path):
+    """A version-2 waiver manifest: {"schema", "version", "components": {input ELF sha256: entry}}.
 
-    Addresses are those the islands pass reports in its refusal, i.e. after widening. Each listed field must be an
-    unclaimed scaled field of the module; it keeps the expression DDisasm emitted. Unlisted fields still refuse."""
-    if manifest is None:
-        return frozenset()
-    return frozenset(int(address, 16) for address in manifest.get('leave_unclaimed_fields') or ())
+    An entry has "lookups" ({load: {"table", "count", "width"[, "split"]}}) and optionally
+    "leave_unclaimed_fields" ([field]); every address is a hex original ELF address (before any widening), so a
+    fresh lift of the same ELF can use it. Version-1 manifests bound to one lift are refused: convert them with
+    tools/sharedlib/aarch64_waivers.py."""
+    manifest = json.loads(Path(path).read_text())
+    if manifest.get('schema') != WAIVER_SCHEMA or manifest.get('version') != WAIVER_VERSION:
+        raise ValueError(f'{path}: not a version-{WAIVER_VERSION} {WAIVER_SCHEMA} manifest'
+                         + (' (a lift-bound version-1 manifest: convert it with tools/sharedlib/aarch64_waivers.py)'
+                            if 'lift_sha256' in manifest or 'components' in manifest else ''))
+    components = manifest.get('components')
+    if not isinstance(components, dict) or not components:
+        raise ValueError(f'{path}: no components')
+    for sha, entry in components.items():
+        if len(sha) != 64 or set(sha) - set('0123456789abcdef'):
+            raise ValueError(f'{path}: component key {sha!r} is not an input sha256')
+        if set(entry) - {'lookups', 'leave_unclaimed_fields', 'provenance'} or not isinstance(entry.get('lookups'), dict):
+            raise ValueError(f'{path}: entry {sha} has unknown keys or no lookups')
+        for load, row in entry['lookups'].items():
+            int(load, 16), int(row['table'], 16), int(row.get('split', '0'), 16)
+            if set(row) - {'table', 'count', 'width', 'split'} or row['width'] not in (1, 2) or \
+                    type(row['count']) is not int or row['count'] <= 0:
+                raise ValueError(f'{path}: entry {sha} lookup {load} is malformed')
+        for field in entry.get('leave_unclaimed_fields') or ():
+            int(field, 16)
+    return manifest
+
+
+def waiver_entry(manifest, input_sha256):
+    """The manifest's entry for one input ELF, or None (no manifest, or the ELF is not listed)."""
+    return None if manifest is None else manifest['components'].get(input_sha256)
+
+
+def candidates_for(entry):
+    """The assumed extents ({load: row}) of an entry, or None without one."""
+    return None if entry is None else entry['lookups']
+
+
+def unclaimed_fields_for(entry):
+    """Opt-in "leave_unclaimed_fields" of an entry: original addresses of residual scaled fields that keep the
+    expression DDisasm emitted. Each must be an unclaimed scaled field of the module; unlisted fields still refuse."""
+    return frozenset(int(address, 16) for address in (entry or {}).get('leave_unclaimed_fields') or ())
 
 
 @dataclass
@@ -58,14 +101,19 @@ class NarrowTableIslands(Pass):
     def __init__(self, markers, candidates=None, leave_unclaimed=()):
         self.markers = tuple(markers)
         self.candidates = candidates or {}
-        self.leave_unclaimed = frozenset(leave_unclaimed)
+        self.leave_unclaimed = frozenset(leave_unclaimed)   # original addresses
         self.left_unclaimed = []
+        self.original_fields = {}
         self.waivers = {}
         self.insertions = []
         self.groups = []
         self.raw_count = 0
 
     def snapshot(self, module, widening):
+        # Widening grows the tables it replaces, which moves the fields after them in their interval. Remember every
+        # scaled field's original address (the expression objects move with their bytes) for prepare().
+        self.original_fields = {id(expr): (expr, run['interval'].address + pos)
+                                for run in widening._tables(module).values() for pos, expr in run['entries']}
         snapshots = []
         lookups = original_lookups(module, widening)
         # A reviewed interior target may split a block in the module iterator.
@@ -234,22 +282,34 @@ class NarrowTableIslands(Pass):
 
         # Account for every residual scaled field, including those that had no
         # recognized consumer. A symbolic run alone does not prove an extent.
-        residual = [(run['interval'].address+pos, run['width'], expr) for run in widening._tables(module).values()
-                    for pos, expr in run['entries'] if (run['interval'],pos) not in claimed]
-        unlisted = [address for address, _, _ in residual if address not in self.leave_unclaimed]
+        # Fields are reported and listed by their original address; `now` is after widening.
+        residual = []
+        for run in widening._tables(module).values():
+            for pos, expr in run['entries']:
+                if (run['interval'], pos) in claimed:
+                    continue
+                now = run['interval'].address + pos
+                kept, original = self.original_fields.get(id(expr), (None, None))
+                if kept is not expr:
+                    raise ValueError(f'AArch64 narrow table refused at {now:#x} (after widening): '
+                                     'no original address for this residual field')
+                residual.append((original, now, run['width'], expr))
+        residual.sort(key=lambda row: row[0])
+        self.residual_fields = [(original, now, width) for original, now, width, _ in residual]
+        unlisted = [address for address, _, _, _ in residual if address not in self.leave_unclaimed]
         if unlisted:
             more = (f' ({len(unlisted)} unclaimed fields: ' + ', '.join(map(hex, unlisted[:32])) +
                     (', ...' if len(unlisted) > 32 else '') + ')') if len(unlisted) > 1 else ''
             raise ValueError(f'AArch64 narrow table refused at {unlisted[0]:#x}: '
                              'no proved bounded lookup covers this field' + more)
-        stale = sorted(self.leave_unclaimed - {address for address, _, _ in residual})
+        stale = sorted(self.leave_unclaimed - {address for address, _, _, _ in residual})
         if stale:
             raise ValueError('AArch64 narrow table: listed unclaimed fields are not residual scaled fields: ' +
                              ', '.join(map(hex, stale)))
-        for address, width, expr in residual:
+        for original, address, width, expr in residual:
             # Explicit opt-in (manifest leave_unclaimed_fields): keep DDisasm's expression.
-            record = dict(field=hex(address), width=width, target=hex(symbol_address(expr.symbol1)),
-                          base=hex(symbol_address(expr.symbol2)))
+            record = dict(field=hex(address), original_field=hex(original), width=width,
+                          target=hex(symbol_address(expr.symbol1)), base=hex(symbol_address(expr.symbol2)))
             self.left_unclaimed.append(record)
             print('[teapot] WARNING left unclaimed AArch64 narrow field as lifted ' +
                   json.dumps(record, sort_keys=True), flush=True)
