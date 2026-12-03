@@ -219,6 +219,7 @@ class TeapotPipeline:
         self.checkpoint_df_blocks = set()
         self.checkpoint_vector_cases = None
         self.checkpoint_site_indices = {}
+        self.rv_retry_loops = ()
         self.vector_state = None
         self.transient_section = None
         self.text_section_start_symbol = self.text_section_end_symbol = None
@@ -336,8 +337,24 @@ class TeapotPipeline:
                                        self.arch.name, self.decoder)
 
         self._run_normalize_passes()
+        self.rv_retry_loops = ()
+        if self.arch.name == "riscv64":
+            from teapot.arch.riscv64.lrsc import retry_loops
+            self.rv_retry_loops = retry_loops(self.text_section, self.decoder)
+            self.rv_retry_code = [b"".join(block.contents for block in loop.blocks)
+                                  for loop in self.rv_retry_loops]
+            object.__setattr__(self.arch, "lrsc_heads",
+                               {loop.blocks[0].uuid for loop in self.rv_retry_loops})
+            object.__setattr__(self.arch, "lrsc_blocks",
+                               {block.uuid for loop in self.rv_retry_loops for block in loop.blocks})
+            print(f"[teapot] preserved RV64 LR/SC loops: {len(self.rv_retry_loops)}", flush=True)
         self._create_instrumentation_sections()
         self._run_pad_passes()
+        if self.rv_retry_loops:
+            object.__setattr__(self.arch, "lrsc_copy_blocks", {
+                self.text_transient_mapping.code_blocks_map[uuid].uuid
+                for uuid in self.arch.lrsc_blocks
+            })
         self.checkpoint_df_blocks |= {
             self.text_transient_mapping.code_blocks_map[uuid].uuid
             for uuid in tuple(self.checkpoint_df_blocks)
@@ -418,6 +435,13 @@ class TeapotPipeline:
                       flush=True)
         self._pin_section_bounds()
         self._verify_target_markers()
+        if self.rv_retry_loops:
+            from collections import Counter
+            from teapot.arch.riscv64.lrsc import retry_loops
+            preserved = Counter(b"".join(block.contents for block in loop.blocks)
+                                for loop in retry_loops(self.text_section, self.decoder))
+            if Counter(self.rv_retry_code) - preserved:
+                raise ValueError("rewriting changed an RV64 LR/SC retry loop")
         if source_lines is not None:
             source_lines.finish(GtirbInstructionDecoder(self.module.isa))
         # Last: a new section without addresses, after every rewrite.
@@ -841,6 +865,9 @@ class TeapotPipeline:
 
     def _run_transient_passes(self):
         pass_manager = PassManager()
+        if self.rv_retry_loops:
+            from teapot.arch.riscv64.lrsc import RollbackBeforeLRSC
+            pass_manager.add(RollbackBeforeLRSC(self.arch, self.text_transient_mapping))
         memory_policy = port_policy = None
         extra_policies = []
         if self.options.enable_asan:

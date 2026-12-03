@@ -127,6 +127,39 @@ class RISCV64GPNormalizationTests(unittest.TestCase):
         self.run_pass(ir, normalization)
         self.assertEqual(normalization.normalized, 0)
 
+    def make_absolute_gp_reference(self, module, block):
+        # As lifted from ELF: __global_pointer$ is SHN_ABS, which rewriting
+        # keeps as an unmoved value (gtirb_rewriting prepare.py).
+        gp = next(module.symbols_named("__global_pointer$"))
+        module.aux_data["elfSymbolInfo"] = gtirb.AuxData(
+            {gp: (0, "NOTYPE", "GLOBAL", "DEFAULT", 0xFFF1)},
+            "mapping<UUID,tuple<uint64_t,string,string,string,uint64_t>>")
+        block.byte_interval.symbolic_expressions[0] = gtirb.SymAddrAddr(
+            1, 0, gp, gp, {gtirb.SymbolicExpression.Attribute.LO})
+        return gp
+
+    def test_integral_gp_target_is_reanchored_on_its_data_block(self):
+        # 483.xalancbmk GCC RV: the object at gp+0 had no symbol in the lift,
+        # so Sym1 was __global_pointer$ itself, which keeps its original value.
+        ir, module, block, normalization = self.make_reference("ld a0,0(gp)")
+        target = next(module.symbols_named("target")).referent
+        gp = self.make_absolute_gp_reference(module, block)
+        gp.value = target.address
+        self.run_pass(ir, normalization)
+        self.assertEqual(gp.value, target.address)
+        highs = [expr for interval in module.byte_intervals for expr in interval.symbolic_expressions.values()
+                 if gtirb.SymbolicExpression.Attribute.HI in expr.attributes]
+        self.assertEqual(len(highs), 1)
+        self.assertIs(highs[0].symbol.referent, target)
+        self.assertEqual(highs[0].offset, 0)
+        self.assertEqual((normalization.normalized, normalization.reanchored), (1, 1))
+
+    def test_integral_gp_target_without_data_block_rejects(self):
+        ir, module, block, normalization = self.make_reference("ld a0,0(gp)")
+        self.make_absolute_gp_reference(module, block)
+        with self.assertRaisesRegex(ValueError, "names integral symbol '__global_pointer\\$' and 0 data blocks"):
+            self.run_pass(ir, normalization)
+
     def test_gp_metadata_on_other_register_rejects(self):
         ir, _, _, normalization = self.make_reference("ld a0,-128(a1)")
         with self.assertRaisesRegex(ValueError, "does not match the operand"):

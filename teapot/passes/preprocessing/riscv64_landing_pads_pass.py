@@ -7,6 +7,7 @@ from teapot.passes.mixins import ArchSpecificPassMixin, VisitorPassMixin
 
 class RISCV64LandingPadsPass(ArchSpecificPassMixin, VisitorPassMixin):
     EXPECTED_ARCH = "riscv64"
+    _handles_lrsc_entries = True
 
     def __init__(self, text_section: gtirb.Section, transient_section: gtirb.Section,
                  text_transient_mapping: CopiedSectionMapping,

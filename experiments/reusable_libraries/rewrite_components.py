@@ -321,7 +321,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     isa, target = for_machine(item['machine'])
     require(module_isa_name(module) == isa, 'check failed: module_isa_name(module) == isa')
     pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
-    converter.validate_frontend_diagnostics(module, item,
+    frontend_diagnostics = converter.validate_frontend_diagnostics(module, item,
         (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
     require("liveRegisterSets" in module.aux_data and "liveRegisterNames" in module.aux_data,
             'check failed: "liveRegisterSets" in module.aux_data and "liveRegisterNames" in module.aux_data')
@@ -356,7 +356,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         converter.bind_executable_interpositions(module, item)
         library_tls = converter.rewrite_library_tls(module, item)
     converter.validate_copy_forwarding(module, item)
-    converter.align_executable_preinit_array(module, item)
+    converter.align_executable_preinit_array(module, item, separate_crt=True)
     version_bindings = (converter.resolve_selected_symbol_versions(module, item, args.selected_sonames)
                         if args.resolve_selected_versions else [])
     dump(directory / "selected-version-bindings.json", version_bindings)
@@ -369,6 +369,14 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
                        if isinstance(symbol.referent, gtirb.CodeBlock)]
         if len(definitions) != 1 or definitions[0].referent.section.name != ".text":
             raise RuntimeError("selected export is not a uniquely recovered .text entry: " + name)
+    anchor_rebinds = []
+    if isa == 'RISCV64':
+        # A base the lift bound to a section this printer skips would print as `auipc rd,0`.
+        from teapot.arch.riscv64.skipped_anchors import rebind_skipped_anchors
+        try:
+            anchor_rebinds = rebind_skipped_anchors(module, f"__teapot_rv_anchor_{component_id}_")
+        except ValueError as error:
+            converter.reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
     context = LinkedComponent(component_id, selected_symbols, own_exports)
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
@@ -378,6 +386,17 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     rewrite_seconds = time.monotonic() - started
     if pipeline.reg_manager.analysis_source != "ddisasm":
         raise RuntimeError("component liveness unexpectedly fell back to Python")
+    if isa == 'RISCV64':
+        from teapot.arch.riscv64.skipped_anchors import PRINTER_SKIPPED_SECTIONS, remaining_skipped_highs
+        skipped = PRINTER_SKIPPED_SECTIONS | ({".init", ".fini"} if item["role"] == "selected" and
+                                              not args.preserve_selected_lifecycle else frozenset())
+        remaining = remaining_skipped_highs(module, skipped)
+        if remaining:
+            converter.reject('RV64_SKIPPED_PCREL_TARGET', item['path'],
+                             f'{len(remaining)} PC-relative HI would print as 0, first {remaining[0]}')
+        names = {symbol.name for symbol in module.symbols}
+        for row in anchor_rebinds:  # the printed copies of each site label (normal and transient)
+            row['labels'] = [name for name in (row['label'], row['label'] + SYMBOL_SUFFIX) if name in names]
     # Section names are changed only after all passes have run. Final linker
     # bounds include these application sections, never the runtime's .text.
     pipeline.text_section.name = target_for(isa, args.target_identification)['text_section']
@@ -466,7 +485,9 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               **mode_metadata(isa, args.mode, args.target_identification),
               "exports": sorted(own_exports), "linked_exports": sorted(exports(item, converter, False)),
               "private_export_namesakes": private_namesakes, "library_tls": library_tls,
+              "frontend_diagnostics": frontend_diagnostics,
               "version_namesakes": item.get("version_namesakes", []),
+              "riscv_anchor_rebinds": anchor_rebinds,
               "guard_count": guard_count, "coverage": coverage,
               "shadow_mapping_enforcement": args.contract.shadow_mapping_enforcement,
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",
@@ -831,6 +852,8 @@ def component_layout(components, target_identification='software', tls=None):
                "  teapot_contract : ALIGN(8) { KEEP(*(teapot_contract)) }", "} INSERT AFTER .data;"]
     if any(component.get('isa') == 'X64' for component in components):
         layout.append((Path(_ROOT) / 'scripts/X64EarlyRuntime.ld').read_text())
+    elif any(component.get('isa') == 'RISCV64' for component in components):
+        layout.append((Path(_ROOT) / 'scripts/RISCV64EarlyRuntime.ld').read_text())
     if tls:
         layout.append(component_tls_sections(components[0]['isa'], tls))
     return "\n".join(layout) + "\n"
