@@ -108,7 +108,7 @@ class LeaveUnclaimedFieldsTests(unittest.TestCase):
         islands = NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {field})
         log = self.apply(module, islands)
         self.assertIs(data.symbolic_expressions[2], kept)
-        self.assertEqual(islands.left_unclaimed, [dict(field=hex(field), width=1,
+        self.assertEqual(islands.left_unclaimed, [dict(field=hex(field), original_field=hex(field), width=1,
                                                        target=hex(kept.symbol1.referent.address),
                                                        base=hex(kept.symbol2.referent.address))])
         self.assertIn('WARNING left unclaimed AArch64 narrow field as lifted', log)
@@ -138,10 +138,12 @@ class LeaveUnclaimedFieldsTests(unittest.TestCase):
 
         def grow(self, module, *args, **kwargs):
             result = real(self, module, *args, **kwargs)
-            edit_byte_interval(data.byte_interval, data.offset + 2, 0, bytes(4))    # widening ahead of the field
+            edit_byte_interval(data, 2, 0, bytes(4))    # widening ahead of the field (data is the interval)
             return result
         with patch.object(WidenAArch64ByteJumpTablesPass, '_widen', grow):
-            with self.assertRaisesRegex(ValueError, f'not residual scaled fields: {original + 4:#x}$'):
+            # Listing the address after widening (the version-1 meaning) leaves the field unlisted; the refusal
+            # names its original address.
+            with self.assertRaisesRegex(ValueError, f'refused at {original:#x}: no proved bounded lookup'):
                 self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {original + 4}))
             module, data = self.residual_fixture()
             kept = data.symbolic_expressions[2]

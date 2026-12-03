@@ -77,7 +77,8 @@ COMPONENT_FIXED = {
 COMPONENT_FREE = frozenset({"aarch64_tag_storage", "target_identification", "enable_fault_training",
                             "enable_fault_continue", "enable_fault_continue_secret_indirect",
                             "enable_transient_store_guard", "enable_transient_store_guard_gated",
-                            "enable_nested_speculation", "nested_density"})
+                            "enable_nested_speculation", "nested_density",
+                            "aarch64_narrow_table_islands", "assume_private_jump_tables"})
 
 
 def validate_options(options, isa: str, *, component: bool = False) -> ModeSpec:

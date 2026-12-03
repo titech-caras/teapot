@@ -344,7 +344,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     isa, target = for_machine(item['machine'])
     require(module_isa_name(module) == isa, 'check failed: module_isa_name(module) == isa')
     anchors = None
-    if args.aarch64_narrow_table_islands and isa == 'ARM64':
+    if getattr(args, 'aarch64_narrow_table_islands', False) and isa == 'ARM64':
         # Bind this component's waiver entry (original ELF addresses, already in its cache key) and every block's
         # original address to the untouched lift, before the converter or any pass moves code or data.
         anchors = WaiverAnchors(module, key_data['context'].get('aarch64_narrow_table_waivers'))
@@ -549,10 +549,10 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
     require(type(context.get('allow_ambiguous_data_pointers')) is bool and
             context['allow_ambiguous_data_pointers'] is args.allow_ambiguous_data_pointers,
             'request/component cache policy mismatch or missing policy')
-    waivers = waiver_entry(args.aarch64_narrow_table_islands_assume_unproved, item['sha256'])
+    waivers = waiver_entry(getattr(args, 'aarch64_narrow_table_islands_assume_unproved', None), item['sha256'])
     if waivers is not None:
         context = dict(context, aarch64_narrow_table_waivers=waivers)    # only this component's key
-    if item['sha256'] in args.riscv64_compared_end_pointers:
+    if item['sha256'] in getattr(args, 'riscv64_compared_end_pointers', ()):
         context = dict(context, riscv64_compared_end_pointers=True)    # only this component's key
     policy = getattr(converter, 'component_frontend_policy', None)
     if policy is not None:
