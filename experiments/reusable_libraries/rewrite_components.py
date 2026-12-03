@@ -37,8 +37,7 @@ from teapot.configs.blacklist import is_blacklisted_function_name
 from teapot.configs.runtime import ROB_LEN, SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.arch import get_arch, module_isa_name
-from teapot.arch.aarch64.narrow_islands import (add_assumed_islands_option, candidates_for, merge_waivers,
-                                                unclaimed_fields_for, waiver_entry)
+from teapot.arch.aarch64.narrow_islands import WaiverAnchors, add_assumed_islands_option, merge_waivers, waiver_entry
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
 from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
@@ -344,6 +343,11 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     module = ir.modules[0]
     isa, target = for_machine(item['machine'])
     require(module_isa_name(module) == isa, 'check failed: module_isa_name(module) == isa')
+    anchors = None
+    if args.aarch64_narrow_table_islands and isa == 'ARM64':
+        # Bind this component's waiver entry (original ELF addresses, already in its cache key) and every block's
+        # original address to the untouched lift, before the converter or any pass moves code or data.
+        anchors = WaiverAnchors(module, key_data['context'].get('aarch64_narrow_table_waivers'))
     pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
     frontend_diagnostics = validate_component_frontend(converter, module, item, lifted,
         (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
@@ -405,18 +409,14 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         except ValueError as error:
             converter.reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
     context = LinkedComponent(component_id, selected_symbols, own_exports)
-    # This component's own waiver entry (original ELF addresses), already in its cache key.
-    waivers = key_data['context'].get('aarch64_narrow_table_waivers')
-    candidates = candidates_for(waivers)
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
-                              narrow_table_candidates=candidates,
-                              narrow_table_leave_unclaimed=unclaimed_fields_for(waivers),
+                              narrow_table_candidates=anchors,
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
     started = time.monotonic()
     pipeline.run()
-    waived = list(pipeline.narrow_table_islands.waivers.values()) if candidates else []
-    left_unclaimed = list(pipeline.narrow_table_islands.left_unclaimed) if candidates is not None else []
+    waived = list(pipeline.narrow_table_islands.waivers.values()) if anchors else []
+    left_unclaimed = list(pipeline.narrow_table_islands.left_unclaimed) if anchors else []
     rewrite_seconds = time.monotonic() - started
     if pipeline.reg_manager.analysis_source != "ddisasm":
         raise RuntimeError("component liveness unexpectedly fell back to Python")

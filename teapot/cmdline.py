@@ -6,8 +6,7 @@ import logging
 import sys
 
 import gtirb
-from teapot.arch.aarch64.narrow_islands import (add_assumed_islands_option, candidates_for, merge_waivers,
-                                                unclaimed_fields_for, waiver_entry)
+from teapot.arch.aarch64.narrow_islands import WaiverAnchors, add_assumed_islands_option, merge_waivers, waiver_entry
 
 from teapot.arch import module_isa_name
 
@@ -196,6 +195,10 @@ def main():
             parser.error(f"the waiver manifest has no entry for input ELF {digest}")
 
     ir = gtirb.IR.load_protobuf(args.input)
+    anchors = None
+    if args.aarch64_narrow_table_islands and any(m.isa == gtirb.Module.ISA.ARM64 for m in ir.modules):
+        # Original ELF addresses bound to the untouched input, before any pass moves code or data.
+        anchors = WaiverAnchors(ir.modules[0], waivers)
     options = InstrumentationOptions(
         assume_private_jump_tables=args.assume_private_jump_tables,
         aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
@@ -230,8 +233,7 @@ def main():
     refusals = (RuntimeContractError, RuntimeNameError, RiscvProfileError)
     try:
         pipeline = TeapotPipeline(ir, args.dift_layout, options, runtime_contract=runtime_contract,
-                                  riscv_profile=args.riscv_profile, narrow_table_candidates=candidates_for(waivers),
-                                  narrow_table_leave_unclaimed=unclaimed_fields_for(waivers))
+                                  riscv_profile=args.riscv_profile, narrow_table_candidates=anchors)
         pipeline.run()
     except refusals as error:
         sys.exit(f"teapot: {error}")

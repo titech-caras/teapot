@@ -7,22 +7,28 @@ lift of that ELF can use it (teapot/arch/aarch64/narrow_islands.py load_waivers)
   check WAIVERS.json --elf ELF...      Validate every entry against its ELF: each lookup address holds an
                                        LDRB/LDRH register-offset load of the stated width, each table lies in one
                                        allocated non-executable section, each split is an aligned code address.
-  convert V1.json... --out-dir DIR [--lifts LIFTS.json...] --elf ELF...
-                                       Convert version-1 manifests (bound to one lift by lift_sha256; a bundle
-                                       keeps one entry per input under "components") into one version-2 manifest
-                                       per input ELF, DIR/<sha256>.json, plus DIR/index.json (which ELFs each
-                                       version-1 manifest named).
-                                       Lookup, table and split addresses were already original addresses and are
-                                       checked as above. leave_unclaimed_fields were addresses after widening: the
-                                       converter replays GOT normalization and widening with islands on the pinned
-                                       lift and maps each one to the original address of the same residual field;
-                                       a field the replay does not reproduce at that address refuses conversion.
+  replay SPEC.json                     Run one component of a closure through rewrite_components (this tree)
+                                       on a pinned lift up to the islands planning and stop there (see replay()).
+                                       mode "map" converts one version-1 entry; mode "verify" applies a version-2
+                                       manifest through the real option and records the waiver records.
+  assemble MAP.json... --out-dir DIR --elf ELF...
+                                       One version-2 manifest per input ELF (DIR/<sha256>.json, checked) from map
+                                       results, plus DIR/index.json; two maps of one ELF must agree.
+
+Version-1 manifests named one DDisasm lift (lift_sha256) and gave lookup, table and split addresses as the module
+had them at the islands snapshot, after preprocessing (which can move code: the drill's GCC libarchive narrow loads
+sat 0x1d0 below their ELF addresses), and leave_unclaimed_fields after widening. Only a replay of the same
+preprocessing on the same lift can translate them, so conversion is a replay, not arithmetic.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 
 from elftools.elf.elffile import ELFFile
 
@@ -71,41 +77,194 @@ def check_entry(elf_path, entry):
     return problems
 
 
-def replay_residual_fields(elf_path, lift_path, lookups):
-    """{address after widening: original address} of every residual scaled field when GOT normalization and
-    widening with islands (the listed extents assumed, nothing left unclaimed) run on the pinned lift, as the
-    component builder runs them (experiments/reusable_libraries/rewrite_components.py build_component)."""
-    import gtirb
-    from gtirb_rewriting import PassManager
-    from teapot.arch.aarch64.architecture import AArch64Architecture
-    from teapot.arch.aarch64.narrow_islands import NarrowTableIslands
-    from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import (
-        NormalizeAArch64GotAnchorsPass, record_got_relocations)
-    from teapot.passes.preprocessing.widen_aarch64_byte_jump_tables_pass import WidenAArch64ByteJumpTablesPass
-    from teapot.utils.decoder import CachedGtirbInstructionDecoder
-    from teapot.utils.return_abi import POINTER_RETURNS, SCHEMA, function_fingerprint
-    from tools.sharedlib import convert
-    from tools.sharedlib.aarch64_return_abi import produce
-    from uuid import UUID
+class Done(Exception):
+    pass
 
-    item = convert.inspect(Path(elf_path), 'selected')
-    ir = gtirb.IR.load_protobuf(str(lift_path))
-    module, = ir.modules
-    record_got_relocations(module, item)
-    evidence = produce(str(elf_path), str(lift_path))
-    module.aux_data[POINTER_RETURNS] = gtirb.AuxData({
-        UUID(row['function_uuid']): (function_fingerprint(module, UUID(row['function_uuid'])), row['id'])
-        for row in evidence['records']}, SCHEMA)
-    islands = NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, lookups, ())
-    manager = PassManager()
-    manager.add(NormalizeAArch64GotAnchorsPass(CachedGtirbInstructionDecoder(module.isa)))
-    manager.add(WidenAArch64ByteJumpTablesPass(islands=islands))
+
+def replay(spec_path):
+    """Replay one closure component through this tree's rewrite_components up to the islands planning.
+
+    SPEC: {"mode": "map"|"verify", "tree", "contract", "drill_argv" (a rewrite_components argv JSON for the closure,
+    e.g. a drill rw job's rc-argv.json; its --out/--cache/--converter/--teapot/--runtime-contract and waiver options
+    are replaced), "target" (the component's input path), "lift_dir" (pinned lift: lift.gtirb and
+    lift/{stdout,stderr,result.json}), "lift_sha256", "v1" (map: the version-1 entry), "v2" (verify: the version-2
+    manifest), "out"}.
+    map: the v1 lookups are applied at their snapshot-time addresses, as the version-1 loader did; WaiverAnchors
+    (bound to the untouched lift) translate the lookups, tables and splits to original ELF addresses and the residual
+    fields after widening to their original addresses, giving the version-2 entry.
+    verify: the version-2 manifest goes through the real option and loader. Both record the waiver and
+    left-unclaimed records for comparison with the original run's component.json."""
+    spec = json.loads(Path(spec_path).read_text())
+    tree = Path(spec['tree'])
+    sys.path[:0] = [str(tree)]
+    work = Path(tempfile.mkdtemp(prefix='waiver-replay-'))
+    argv, skip = [], False
+    for arg in json.loads(Path(spec['drill_argv']).read_text())[1:]:
+        if skip:
+            skip = False
+            continue
+        if arg in ('--aarch64-narrow-table-islands-assume-unproved', '--out', '--cache', '--converter', '--teapot',
+                   '--runtime-contract'):
+            skip = True
+            continue
+        argv.append(arg)
+    argv += ['--out', str(work / 'out'), '--cache', str(work / 'cache'), '--converter',
+             str(tree / 'tools/sharedlib/convert.py'), '--teapot', str(tree), '--runtime-contract', spec['contract']]
+    if spec['mode'] == 'verify':
+        argv += ['--aarch64-narrow-table-islands-assume-unproved', spec['v2']]
+    (work / 'cache').mkdir()
+    rc_path = tree / 'experiments/reusable_libraries/rewrite_components.py'
+    sys.argv = [str(rc_path)] + argv
+    module_spec = importlib.util.spec_from_file_location('rewrite_components', rc_path)
+    rc = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(rc)
+    import teapot.arch.aarch64.narrow_islands as ni
+
+    target = os.path.realpath(spec['target'])
+    real_cached, real_run = rc.cached_component, rc.run
+    state = {}
+
+    def narrowed(args, converter, item, context, selected_symbols, priority):
+        if os.path.realpath(item['path']) != target:
+            return {'skipped': True}
+        state['input_sha256'] = item['sha256']
+        return real_cached(args, converter, item, context, selected_symbols, priority)
+
+    def run(root, name, command):
+        if name != 'lift':
+            return real_run(root, name, command)
+        src, directory = Path(spec['lift_dir']), Path(root) / name
+        directory.mkdir()
+        argv = [str(a) for a in command]
+        ir = Path(argv[argv.index('--ir') + 1])
+        shutil.copyfile(src / 'lift.gtirb', ir)
+        if rc.sha(ir) != spec['lift_sha256']:
+            raise ValueError('pinned lift digest mismatch')
+        for stream in ('stdout', 'stderr', 'result.json'):
+            shutil.copyfile(src / 'lift' / stream, directory / stream)
+        (directory / 'command.json').write_text(json.dumps(argv))
+        return directory
+
+    real_snapshot, real_prepare, real_candidates = (ni.NarrowTableIslands.snapshot, ni.NarrowTableIslands.prepare,
+                                                    ni.WaiverAnchors.candidates)
+    v1 = spec.get('v1') or {}
+
+    def candidates(self):
+        if spec['mode'] == 'map':
+            state['anchors'] = self
+            return dict(v1['lookups']), {}
+        return real_candidates(self)
+
+    def snapshot(self, module, widening):
+        if spec['mode'] == 'map':
+            # Original split addresses before the snapshot splits their blocks.
+            anchors = self.anchors
+            state['splits'] = {}
+            for load, row in v1['lookups'].items():
+                if 'split' in row:
+                    dest = int(row['split'], 16)
+                    owner, = [b for b in module.code_blocks_on(dest) if b.address <= dest < b.address + b.size]
+                    state['splits'][load] = anchors.original(owner, dest)
+        snapshots = real_snapshot(self, module, widening)
+        state['snapshots'] = []
+        for lookup, table in snapshots:
+            original = self.anchors.original(lookup.dispatch, lookup.load) if self.anchors else None
+            row = dict(load=hex(lookup.load), original_load=None if original is None else hex(original),
+                       width=lookup.width, count=lookup.count, refused=table if isinstance(table, str) else None)
+            if lookup.table is not None:
+                owners = [b for b in module.data_blocks_on(lookup.table)
+                          if b.address <= lookup.table < b.address + b.size]
+                original_table = self.anchors.original(owners[0], lookup.table) if len(owners) == 1 else None
+                row.update(table=hex(lookup.table),
+                           original_table=None if original_table is None else hex(original_table))
+            state['snapshots'].append(row)
+        return snapshots
+
+    def prepare(self, module, snapshots, widening):
+        try:
+            real_prepare(self, module, snapshots, widening)
+            state['prepare'] = 'ok'
+        except ValueError as error:
+            state['prepare'] = str(error)
+        state['waivers'] = sorted(self.waivers.values(), key=lambda w: int(w['load'], 16))
+        state['left_unclaimed'] = self.left_unclaimed
+        state['residual_fields'] = [[hex(o), hex(n), w] for o, n, w in getattr(self, 'residual_fields', ())]
+        raise Done()
+
+    rc.cached_component, rc.run = narrowed, run
+    ni.NarrowTableIslands.snapshot, ni.NarrowTableIslands.prepare, ni.WaiverAnchors.candidates = (
+        snapshot, prepare, candidates)
     try:
-        manager.run(ir)
-    except ValueError as error:
-        if 'no proved bounded lookup covers this field' not in str(error):
-            raise
-    return {now: original for original, now, _ in getattr(islands, 'residual_fields', ())}
+        rc.main()
+        state['error'] = 'the islands planning never ran'
+    except Done:
+        pass
+    except BaseException as error:   # a refusal before planning
+        state['error'] = f'{type(error).__name__}: {error}'
+    if spec['mode'] == 'map' and 'waivers' in state:
+        by_load = {row['load']: row for row in state['snapshots']}
+        lookups, problems = {}, []
+        for load, row in v1['lookups'].items():
+            seen = by_load.get(load)
+            if seen is None or seen['original_load'] is None or seen.get('original_table') is None:
+                problems.append(f'lookup {load}: not found or not mapped in the snapshot ({seen})')
+                continue
+            new = dict(table=seen['original_table'], count=row['count'], width=row['width'])
+            if 'split' in row:
+                if state['splits'].get(load) is None:
+                    problems.append(f'lookup {load}: split {row["split"]} not mapped')
+                    continue
+                new['split'] = hex(state['splits'][load])
+            lookups[seen['original_load']] = new
+        mapping = {now: original for original, now, _ in state['residual_fields']}
+        fields = []
+        for field in v1.get('leave_unclaimed_fields') or ():
+            if field not in mapping:
+                problems.append(f'leave_unclaimed field {field}: no residual field there after widening')
+            else:
+                fields.append(mapping[field])
+        state['v2_entry'] = dict(lookups=lookups, **({'leave_unclaimed_fields': fields} if fields else {}))
+        state['problems'] = problems
+    state.pop('anchors', None)
+    state['spec'] = spec
+    Path(spec['out']).write_text(json.dumps(state, indent=1, default=str) + '\n')
+    shutil.rmtree(work, ignore_errors=True)
+    print(json.dumps({k: state.get(k) for k in ('error', 'prepare', 'problems')}, default=str)[:2000])
+    return state
+
+
+
+
+def assemble(maps, out_dir, elves):
+    components, index = {}, {}
+    for path in maps:
+        state = json.loads(Path(path).read_text())
+        spec, entry = state['spec'], state.get('v2_entry')
+        if state.get('error') or state.get('problems') or entry is None:
+            sys.exit(f'{path}: the replay did not map this entry: {state.get("error") or state.get("problems")}')
+        digest = state['input_sha256']
+        entry = dict(entry, provenance=dict(converted_from=spec.get('manifest') or spec.get('key'),
+                                            lift_sha256=spec['lift_sha256'], replay=str(path),
+                                            v1=spec['v1']))
+        index.setdefault(str(spec.get('key')), []).append(digest)
+        if digest in components:
+            if {k: v for k, v in components[digest].items() if k != 'provenance'} != \
+                    {k: v for k, v in entry.items() if k != 'provenance'}:
+                sys.exit(f'{path}: entry {digest} conflicts with ' + components[digest]['provenance']['replay'])
+            continue
+        problems = check_entry(find_elf(elves, digest), entry)
+        if problems:
+            sys.exit(f'{path}: entry {digest}: ' + '; '.join(problems))
+        components[digest] = entry
+    from teapot.arch.aarch64.narrow_islands import load_waivers
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for digest, entry in components.items():
+        target = out_dir / f'{digest}.json'
+        target.write_text(json.dumps(dict(schema='teapot-aarch64-narrow-table-waivers', version=2,
+                                          components={digest: entry}), indent=1, sort_keys=True) + '\n')
+        load_waivers(target)
+    (out_dir / 'index.json').write_text(json.dumps(index, indent=1, sort_keys=True) + '\n')
+    return components
 
 
 def find_elf(elves, digest):
@@ -115,55 +274,22 @@ def find_elf(elves, digest):
     return path
 
 
-def convert_manifests(paths, lift_indexes, elves):
-    components, sources, index = {}, [], {}
-    for path in paths:
-        manifest = json.loads(Path(path).read_text())
-        sources.append(dict(path=str(path), sha256=sha(path)))
-        for digest, entry in (manifest.get('components') or {manifest['input_sha256']: manifest}).items():
-            if entry.get('input_sha256', digest) != digest:
-                sys.exit(f'{path}: bundle entry {digest} names input {entry["input_sha256"]}')
-            out = dict(lookups=entry['lookups'],
-                       provenance=dict(converted_from=str(path), lift_sha256=entry['lift_sha256']))
-            elf = find_elf(elves, digest)
-            fields = entry.get('leave_unclaimed_fields') or []
-            if fields:
-                lift = lift_indexes.get(entry['lift_sha256'])
-                if lift is None or sha(lift) != entry['lift_sha256']:
-                    sys.exit(f'{path}: pinned lift {entry["lift_sha256"]} not found (--lifts)')
-                mapping = replay_residual_fields(elf, lift, entry['lookups'])
-                missing = [field for field in fields if int(field, 16) not in mapping]
-                if missing:
-                    sys.exit(f'{path}: the replay has no residual field at {missing} after widening')
-                out['leave_unclaimed_fields'] = [hex(mapping[int(field, 16)]) for field in fields]
-                out['provenance']['leave_unclaimed_fields_after_widening'] = fields
-            problems = check_entry(elf, out)
-            if problems:
-                sys.exit(f'{path}: entry {digest}: ' + '; '.join(problems))
-            index.setdefault(str(path), []).append(digest)
-            if digest in components:
-                if {k: v for k, v in components[digest].items() if k != 'provenance'} != \
-                        {k: v for k, v in out.items() if k != 'provenance'}:
-                    sys.exit(f'{path}: entry {digest} conflicts with ' + components[digest]['provenance']['converted_from'])
-                components[digest]['provenance'].setdefault('also_in', []).append(str(path))
-                continue
-            components[digest] = out
-    return components, index, sources
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
     check = sub.add_parser('check')
     check.add_argument('manifest', type=Path)
     check.add_argument('--elf', type=Path, action='append', default=[])
-    conv = sub.add_parser('convert')
-    conv.add_argument('manifests', type=Path, nargs='+')
-    conv.add_argument('--out-dir', type=Path, required=True)
-    conv.add_argument('--lifts', type=Path, action='append', default=[],
-                      help='lifts.json of a drill staging directory (lift_sha256 -> {dir}); dir/lift.gtirb is used')
-    conv.add_argument('--elf', type=Path, action='append', default=[])
+    run = sub.add_parser('replay')
+    run.add_argument('spec', type=Path)
+    build = sub.add_parser('assemble')
+    build.add_argument('maps', type=Path, nargs='+')
+    build.add_argument('--out-dir', type=Path, required=True)
+    build.add_argument('--elf', type=Path, action='append', default=[])
     args = parser.parse_args()
+    if args.command == 'replay':
+        state = replay(args.spec)
+        sys.exit(1 if state.get('error') or state.get('problems') else 0)
     elves = {sha(path): path for path in args.elf}
     if args.command == 'check':
         from teapot.arch.aarch64.narrow_islands import load_waivers
@@ -172,19 +298,7 @@ def main():
         bad = {digest: problems for digest, problems in bad.items() if problems}
         print(json.dumps(dict(components=len(manifest['components']), problems=bad), indent=1))
         sys.exit(1 if bad else 0)
-    lifts = {}
-    for index in args.lifts:
-        for digest, row in json.loads(index.read_text()).items():
-            lifts[digest] = (index.parent / row['dir'] / 'lift.gtirb')
-    components, index, sources = convert_manifests(args.manifests, lifts, elves)
-    from teapot.arch.aarch64.narrow_islands import load_waivers
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    for digest, entry in components.items():
-        path = args.out_dir / f'{digest}.json'
-        path.write_text(json.dumps(dict(schema='teapot-aarch64-narrow-table-waivers', version=2,
-                                        components={digest: entry}), indent=1, sort_keys=True) + '\n')
-        load_waivers(path)
-    (args.out_dir / 'index.json').write_text(json.dumps(dict(sources=sources, manifests=index), indent=1) + '\n')
+    components = assemble(args.maps, args.out_dir, elves)
     print(json.dumps({digest: dict(lookups=len(entry['lookups']), fields=entry.get('leave_unclaimed_fields', []))
                       for digest, entry in components.items()}, indent=1))
 

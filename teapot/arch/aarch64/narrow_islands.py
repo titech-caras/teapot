@@ -75,15 +75,75 @@ def waiver_entry(manifest, input_sha256):
     return None if manifest is None else manifest['components'].get(input_sha256)
 
 
-def candidates_for(entry):
-    """The assumed extents ({load: row}) of an entry, or None without one."""
-    return None if entry is None else entry['lookups']
-
-
 def unclaimed_fields_for(entry):
     """Opt-in "leave_unclaimed_fields" of an entry: original addresses of residual scaled fields that keep the
     expression DDisasm emitted. Each must be an unclaimed scaled field of the module; unlisted fields still refuse."""
     return frozenset(int(address, 16) for address in (entry or {}).get('leave_unclaimed_fields') or ())
+
+
+class WaiverAnchors:
+    """Original ELF addresses, bound to the untouched lift before any preprocessing moves code or data.
+
+    Passes that run before the islands snapshot can delete or insert bytes (the drill's GCC libarchive lift moved
+    its narrow loads by -0x1d0), so the islands pass cannot use original addresses directly. Built on the fresh
+    lift, this records every code and data block's and every scaled narrow field's original address (objects keep
+    their identity while their bytes move) and binds a waiver entry's addresses to blocks plus offsets. At snapshot
+    time each is translated to the module's current address after checking that its bytes are unchanged."""
+
+    def __init__(self, module, entry=None):
+        from teapot.passes.preprocessing.widen_aarch64_byte_jump_tables_pass import WidenAArch64ByteJumpTablesPass
+        self.module = module
+        self.blocks = {id(b): (b, b.address) for b in module.byte_blocks if b.address is not None}
+        self.fields = {id(expr): (expr, run['interval'].address + pos)
+                       for run in WidenAArch64ByteJumpTablesPass._tables(module).values()
+                       for pos, expr in run['entries']}
+        self.lookups = {}
+        self.leave_unclaimed = unclaimed_fields_for(entry)
+        known = {address for _, address in self.fields.values()}
+        stale = sorted(self.leave_unclaimed - known)
+        if stale:
+            raise ValueError('AArch64 narrow-table waiver: leave_unclaimed_fields are not scaled narrow fields of the '
+                             'lift: ' + ', '.join(map(hex, stale)))
+        for load, row in ((entry or {}).get('lookups') or {}).items():
+            anchors = dict(load=self._bind(int(load, 16), 4, gtirb.CodeBlock),
+                           table=self._bind(int(row['table'], 16), row['count'] * row['width'], gtirb.DataBlock))
+            if 'split' in row:
+                anchors['split'] = self._bind(int(row['split'], 16), 4, gtirb.CodeBlock)
+            self.lookups[int(load, 16)] = (row, anchors)
+
+    def _bind(self, address, size, kind):
+        owners = [b for b in self.module.byte_blocks_on(range(address, address + size))
+                  if isinstance(b, kind) and b.address <= address and address + size <= b.address + b.size]
+        if len(owners) != 1:
+            raise ValueError(f'AArch64 narrow-table waiver: {address:#x} is not inside exactly one '
+                             f'{kind.__name__} of the lift ({len(owners)})')
+        block, = owners
+        delta = address - block.address
+        return block, delta, bytes(block.contents[delta:delta + size])
+
+    def _now(self, anchor, what):
+        block, delta, original = anchor
+        if block.module is not self.module or bytes(block.contents[delta:delta + len(original)]) != original:
+            raise ValueError(f'AArch64 narrow-table waiver: the {what} bytes changed before the islands snapshot')
+        return block.address + delta
+
+    def original(self, block, address):
+        """The original address of `address` inside `block`, or None if the block was made after the lift."""
+        known = self.blocks.get(id(block))
+        return None if known is None or known[0] is not block else known[1] + address - block.address
+
+    def candidates(self):
+        """({current load: row with current addresses}, {current load: original row})."""
+        now, originals = {}, {}
+        for load, (row, anchors) in self.lookups.items():
+            current = dict(row, table=hex(self._now(anchors['table'], f'table {row["table"]}')))
+            if 'split' in anchors:
+                current['split'] = hex(self._now(anchors['split'], f'split {row["split"]}'))
+            at = self._now(anchors['load'], f'lookup {load:#x}')
+            now[hex(at)] = current
+            originals[at] = dict(original_load=hex(load), original_table=row['table'],
+                                 **({'original_split': row['split']} if 'split' in row else {}))
+        return now, originals
 
 
 @dataclass
@@ -99,9 +159,13 @@ class Table:
 
 class NarrowTableIslands(Pass):
     def __init__(self, markers, candidates=None, leave_unclaimed=()):
+        # candidates: {current load: row} (tests), or WaiverAnchors bound to the untouched lift, which also supply
+        # the original addresses used in records and refusals and the leave_unclaimed_fields.
         self.markers = tuple(markers)
-        self.candidates = candidates or {}
-        self.leave_unclaimed = frozenset(leave_unclaimed)   # original addresses
+        self.anchors = candidates if isinstance(candidates, WaiverAnchors) else None
+        self.candidates = {} if self.anchors else candidates or {}
+        self.original_rows = {}
+        self.leave_unclaimed = self.anchors.leave_unclaimed if self.anchors else frozenset(leave_unclaimed)
         self.left_unclaimed = []
         self.original_fields = {}
         self.waivers = {}
@@ -112,8 +176,12 @@ class NarrowTableIslands(Pass):
     def snapshot(self, module, widening):
         # Widening grows the tables it replaces, which moves the fields after them in their interval. Remember every
         # scaled field's original address (the expression objects move with their bytes) for prepare().
-        self.original_fields = {id(expr): (expr, run['interval'].address + pos)
-                                for run in widening._tables(module).values() for pos, expr in run['entries']}
+        if self.anchors is not None:
+            self.original_fields = self.anchors.fields
+            self.candidates, self.original_rows = self.anchors.candidates()
+        else:
+            self.original_fields = {id(expr): (expr, run['interval'].address + pos)
+                                    for run in widening._tables(module).values() for pos, expr in run['entries']}
         snapshots = []
         lookups = original_lookups(module, widening)
         # A reviewed interior target may split a block in the module iterator.
@@ -157,6 +225,7 @@ class NarrowTableIslands(Pass):
                       count=count, width=lookup.width, waived=waived)
         if 'original_block_start' in waived:
             record['split'] = hex(dest)
+        record.update(self.original_rows.get(lookup.load, {}))
         self.waivers[lookup.load] = record
         print('[teapot] WARNING assumed AArch64 narrow table ' + json.dumps(record, sort_keys=True), flush=True)
         return lookup, table
@@ -222,7 +291,10 @@ class NarrowTableIslands(Pass):
             if word & 0xffe00c00 == 0xb8600800:
                 continue  # Widening has already replaced this indexed load.
             if isinstance(table, str):
-                raise ValueError(f'AArch64 narrow table refused at lookup {lookup.load:#x}: {table}')
+                original = self.anchors.original(lookup.dispatch, lookup.load) if self.anchors else None
+                raise ValueError(f'AArch64 narrow table refused at lookup {lookup.load:#x}'
+                                 + (f' (original {original:#x})' if original not in (None, lookup.load) else '')
+                                 + f': {table}')
             retained[table.start].append((lookup, table))
 
         records, redirects = [], []
