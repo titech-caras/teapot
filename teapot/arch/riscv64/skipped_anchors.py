@@ -28,7 +28,11 @@ from teapot.utils.decoder import CachedGtirbInstructionDecoder
 PRINTER_SKIPPED_SECTIONS = frozenset({
     ".eh_frame_hdr", ".eh_frame", ".got", ".got.plt", ".interp", ".rela.dyn", ".rela.plt",
     ".plt", ".plt.sec", ".plt.got"})
-_CALLER_SAVED = frozenset({"ra", *(f"t{i}" for i in range(7)), *(f"a{i}" for i in range(8))})
+_ARGUMENTS = frozenset(f"a{i}" for i in range(8))
+_CALLER_SAVED = frozenset({"ra", *(f"t{i}" for i in range(7)), *_ARGUMENTS})
+_BRANCHES = frozenset({"beq", "bne", "blt", "bge", "bltu", "bgeu", "bgt", "ble", "bgtu", "bleu",
+                       "beqz", "bnez", "blez", "bgez", "bltz", "bgtz"})
+_TRANSFERS = frozenset({"jal", "jalr", "jr", "ret", "ecall"})
 _FOLLOW = (gtirb.Edge.Type.Branch, gtirb.Edge.Type.Fallthrough)
 _VISIT_LIMIT = 20000
 
@@ -59,13 +63,28 @@ def _instruction_at(decoder, interval, offset):
     return None
 
 
-def _step(arch, inst, regs, uses):
-    """Apply one instruction to `regs` (register -> displacement from the base); record memory uses."""
+def _step(arch, inst, regs, uses, facts):
+    """Apply one instruction to `regs` (register -> displacement from the base); record memory uses, and in
+    `facts` conditional-branch comparisons and every other role the value has (an escape)."""
     ops = inst.operands
     memory = next((op for op in ops if op.type == CS_OP_MEM), None)
     if memory is not None and memory.mem.base and inst.reg_name(memory.mem.base) in regs:
         uses.add(regs[inst.reg_name(memory.mem.base)] + memory.mem.disp)
     names = [inst.reg_name(op.reg) if op.type == CS_OP_REG else None for op in ops]
+    tracked = [name for name in names if name in regs]
+    mnemonic, escape = inst.mnemonic, None
+    if mnemonic in _BRANCHES:
+        facts["compares"] += bool(tracked)
+    elif memory is not None:
+        escape = tracked and not arch.is_load_mnemonic(mnemonic)  # stored, or an atomic operand
+    elif mnemonic in _TRANSFERS:
+        escape = tracked or (riscv64_is_call(inst) or mnemonic == "ecall") and _ARGUMENTS & set(regs)
+    elif mnemonic == "add":
+        escape = len(names) == 3 and names[1] in regs and names[2] in regs
+    elif mnemonic not in ("addi", "mv"):
+        escape = any(name in regs for name in names[1:])
+    if escape:
+        facts["escapes"].append(f"{inst.address:#x} {mnemonic} {inst.op_str}")
     new = None
     if inst.mnemonic in ("addi", "mv") and len(ops) >= 2 and names[0] and names[1] in regs:
         new = regs[names[1]] + (ops[2].imm if len(ops) == 3 and ops[2].type == CS_OP_IMM else 0)
@@ -78,10 +97,12 @@ def _step(arch, inst, regs, uses):
         regs[names[0]] = new
 
 
-def anchor_uses(decoder, arch, block, index, register):
+def anchor_uses(decoder, arch, block, index, register, facts):
     """Displacements from the base of every memory access reached from instruction `index` of `block`, where
     `register` holds the base: forward over branch and fallthrough edges, through register copies and base+index
-    adds, until the value is overwritten (a call clobbers the caller-saved registers)."""
+    adds, until the value is overwritten (a call clobbers the caller-saved registers). `facts` also collects the
+    blocks visited, comparisons and escapes, including a value still live at a return (a0/a1 or callee-saved) or
+    where the walk has no successor to follow."""
     uses, seen = set(), set()
     work = [(block, index, frozenset({(register, 0)}))]
     while work:
@@ -92,26 +113,34 @@ def anchor_uses(decoder, arch, block, index, register):
         if len(seen) > _VISIT_LIMIT:
             return None
         block, index, state = key
+        facts["blocks"].add(block)
         regs = dict(state)
         instructions = list(decoder.get_instructions(block))
         for inst in instructions[index:]:
-            _step(arch, inst, regs, uses)
+            _step(arch, inst, regs, uses, facts)
             if not regs:
                 break
         else:
             edges = [edge for edge in block.outgoing_edges if edge.label is not None]
-            if instructions and (riscv64_is_call(instructions[-1]) or
-                                 any(edge.label.type == gtirb.Edge.Type.Call for edge in edges)):
+            call = instructions and (riscv64_is_call(instructions[-1]) or
+                                     any(edge.label.type == gtirb.Edge.Type.Call for edge in edges))
+            if call:
                 regs = {reg: value for reg, value in regs.items() if reg not in _CALLER_SAVED}
-            for edge in edges:
-                if regs and edge.label.type in _FOLLOW and isinstance(edge.target, gtirb.CodeBlock):
+            follow = [edge for edge in edges if edge.label.type in _FOLLOW and isinstance(edge.target, gtirb.CodeBlock)]
+            returns = instructions and arch.is_return_instruction(instructions[-1])
+            # A call without a fallthrough does not return; its arguments were checked at the call.
+            if regs and not follow and not call and (not returns or set(regs) - (_CALLER_SAVED - {"a0", "a1"})):
+                facts["escapes"].append(f"{block.address:#x}: live {sorted(regs)} at the end of the walk")
+            for edge in follow:
+                if regs:
                     work.append((edge.target, 0, frozenset(regs.items())))
     return uses
 
 
 def skipped_anchor_sites(module, decoder, arch):
-    """[(interval, offset, HI expression, AUIPC block, base, uses)] for every PC-relative HI that the printer
-    would print as 0. `uses` are displacements from the base, None when the walk did not finish."""
+    """[(interval, offset, HI expression, AUIPC block, base, uses, facts)] for every PC-relative HI that the printer
+    would print as 0. `uses` are displacements from the base, None when the walk did not finish; `facts` are
+    anchor_uses' facts over all its %pcrel_lo partners."""
     attrs = gtirb.SymbolicExpression.Attribute
     code = [interval for interval in module.byte_intervals
             if gtirb.Section.Flag.Executable in interval.section.flags
@@ -131,7 +160,7 @@ def skipped_anchor_sites(module, decoder, arch):
             key = anchor.byte_interval, anchor.offset + (anchor.size if low.symbol.at_end else 0)
             if key in highs:
                 lows.setdefault(key, []).append((interval, offset))
-    sites = []
+    sites, functions = [], module.aux_data.get("functionBlocks")
     for (interval, offset), high in sorted(highs.items(), key=lambda item: item[0][0].address + item[0][1]):
         address = interval.address + offset
         base = high.symbol.referent.address + high.offset
@@ -139,7 +168,8 @@ def skipped_anchor_sites(module, decoder, arch):
                       b.offset == offset), None)
         if block is None:
             _fail(address, "the AUIPC does not start a code block")
-        uses = set()
+        uses, facts = set(), dict(blocks=set(), compares=0, escapes=[], function={
+            other for blocks in (functions.data.values() if functions else ()) if block in blocks for other in blocks})
         for low_interval, low_offset in lows.get((interval, offset), ()):
             found = _instruction_at(decoder, low_interval, low_offset)
             if found is None:
@@ -148,21 +178,34 @@ def skipped_anchor_sites(module, decoder, arch):
             if inst.mnemonic != "addi" or inst.operands[0].type != CS_OP_REG:
                 uses.add(0)  # the LO accesses or jumps to the base itself
                 continue
-            found = anchor_uses(decoder, arch, low_block, low_index + 1, inst.reg_name(inst.operands[0].reg))
+            found = anchor_uses(decoder, arch, low_block, low_index + 1, inst.reg_name(inst.operands[0].reg), facts)
             if found is None:
                 uses = None
                 break
             uses |= found
-        sites.append((interval, offset, high, block, base, uses))
+        sites.append((interval, offset, high, block, base, uses, facts))
     return sites
 
 
-def owning_block(module, address, base, uses):
-    """The data block of the lowest access through a base whose accesses are all in one printed data section."""
+def owning_block(module, address, base, uses, facts, compared_end_pointers=False):
+    """The data block of the lowest access through a base whose accesses are all in one printed data section.
+
+    Opt-in single-layout rule (compared_end_pointers; rewrite_components --riscv64-compared-end-pointers, default
+    off): a base with no access that is only ever compared, as a loop end (GCC libarchive: one past
+    `acl_posix_perm_map`, the last .rodata object), is owned by the one printed data block ending exactly at it that
+    a PC-relative HI names in the base's function or in the code walked while the base is live."""
     if uses is None:
         _fail(address, f"base {base:#x}: the use walk exceeded {_VISIT_LIMIT} block visits")
     if not uses:
-        _fail(address, f"base {base:#x}: no memory access through it, so no data section owns it")
+        compared_only = facts["compares"] and not facts["escapes"]
+        if compared_only and compared_end_pointers:
+            owners = _end_owners(module, base, facts["blocks"] | facts["function"])
+            if len(owners) == 1:
+                return owners.pop()
+            _fail(address, f"base {base:#x}: compared only, but {len(owners)} referenced data blocks end at it")
+        _fail(address, f"base {base:#x}: no memory access through it, so no data section owns it"
+                       + (f" (it escapes: {facts['escapes'][:3]})" if facts["escapes"] else "")
+                       + (" (compared only: the opt-in compared-end-pointer rule is off)" if compared_only else ""))
     targets = sorted(base + use for use in uses)
     intervals = {interval for target in targets for interval in module.byte_intervals_on(target)}
     printed = [interval for interval in intervals
@@ -181,18 +224,30 @@ def owning_block(module, address, base, uses):
     return blocks[-1]
 
 
-def rebind_skipped_anchors(module, prefix):
+def _end_owners(module, base, blocks):
+    attrs = gtirb.SymbolicExpression.Attribute
+    return {expression.symbol.referent for block in blocks
+            for offset, expression in block.byte_interval.symbolic_expressions.items()
+            if block.offset <= offset < block.offset + block.size and isinstance(expression, gtirb.SymAddrConst)
+            and {attrs.PCREL, attrs.HI} <= expression.attributes and not printed_as_zero(module, expression.symbol)
+            and isinstance(expression.symbol.referent, gtirb.DataBlock)
+            and gtirb.Section.Flag.Executable not in expression.symbol.referent.section.flags
+            and expression.symbol.referent.address + expression.symbol.referent.size == base}
+
+
+def rebind_skipped_anchors(module, prefix, compared_end_pointers=False):
     """Name each base that the printer would print as 0 as owner + delta, where owner is a new local symbol
     `<prefix><address>` on the data block of its lowest access, and label its AUIPC `<prefix>site_<address>` so
     validate_linked can find each printed copy. A base whose accesses are not all in one printed data section is
-    refused (ValueError RV64_SKIPPED_ANCHOR). Returns one record per rebound site."""
+    refused (ValueError RV64_SKIPPED_ANCHOR), as is a compared-only end pointer unless `compared_end_pointers`
+    (owning_block). Returns one record per rebound site."""
     arch = get_arch(module)
     arch.register_abi(_ABIS)
     decoder = CachedGtirbInstructionDecoder(module.isa)
     records, anchors = [], {}
-    for interval, offset, high, block, base, uses in skipped_anchor_sites(module, decoder, arch):
+    for interval, offset, high, block, base, uses, facts in skipped_anchor_sites(module, decoder, arch):
         address = interval.address + offset
-        owner = owning_block(module, address, base, uses)
+        owner = owning_block(module, address, base, uses, facts, compared_end_pointers)
         if owner not in anchors:
             anchors[owner] = gtirb.Symbol(name=f"{prefix}{owner.address:x}", payload=owner, module=module)
         delta = base - owner.address

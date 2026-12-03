@@ -372,11 +372,13 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         if len(definitions) != 1 or definitions[0].referent.section.name != ".text":
             raise RuntimeError("selected export is not a uniquely recovered .text entry: " + name)
     anchor_rebinds = []
+    compared_end_pointers = key_data['context'].get('riscv64_compared_end_pointers', False)
     if isa == 'RISCV64':
         # A base the lift bound to a section this printer skips would print as `auipc rd,0`.
         from teapot.arch.riscv64.skipped_anchors import rebind_skipped_anchors
         try:
-            anchor_rebinds = rebind_skipped_anchors(module, f"__teapot_rv_anchor_{component_id}_")
+            anchor_rebinds = rebind_skipped_anchors(module, f"__teapot_rv_anchor_{component_id}_",
+                                                    compared_end_pointers=compared_end_pointers)
         except ValueError as error:
             converter.reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
     context = LinkedComponent(component_id, selected_symbols, own_exports)
@@ -502,6 +504,8 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",
               "liveness_contract": "standalone-ddisasm-abi-v1; missing instruction masks all-live",
               "files": {name: sha(directory / name) for name in recorded}}
+    if compared_end_pointers:
+        result['riscv64_compared_end_pointers'] = True
     if waivers:
         result['aarch64_narrow_table_waivers'] = sorted(waivers, key=lambda w: int(w['load'], 16))
     if left_unclaimed:
@@ -522,6 +526,8 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
     require(type(context.get('allow_ambiguous_data_pointers')) is bool and
             context['allow_ambiguous_data_pointers'] is args.allow_ambiguous_data_pointers,
             'request/component cache policy mismatch or missing policy')
+    if item['sha256'] in args.riscv64_compared_end_pointers:
+        context = dict(context, riscv64_compared_end_pointers=True)    # only this component's key
     policy = getattr(converter, 'component_frontend_policy', None)
     if policy is not None:
         allow = policy(item, args.allow_ambiguous_data_pointers)
@@ -627,6 +633,10 @@ def main():
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
                         help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
+    parser.add_argument("--riscv64-compared-end-pointers", metavar="INPUT_SHA256", action="append", default=[],
+                        help="Single-layout opt-in (default off), per input ELF: rebind an RV64 base the lift bound to a "
+                             "printer-skipped section when it is only compared (a loop end pointer) to the one "
+                             "referenced data block ending at it. Repeat per ELF.")
     args = parser.parse_args()
     if args.aarch64_narrow_table_islands_assume_unproved is not None and not args.aarch64_narrow_table_islands:
         parser.error('--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands')
@@ -734,6 +744,10 @@ def main():
         context['aarch64_narrow_table_islands_assume_unproved'] = assumed
     if args.riscv_profile == 'lp64-pure':
         context.update(converter.pure_cache_identity())
+    unknown = set(args.riscv64_compared_end_pointers) - {item['sha256'] for item in [executable, *selected]
+                                                          if item['machine'] == 'EM_RISCV'}
+    require(not unknown, '--riscv64-compared-end-pointers names no RV64 component of this closure: '
+            + ', '.join(sorted(unknown)))
     dump(args.out / "inputs.json", {"executable": executable, "selected": selected, "external": external})
     # Do the expensive reusable library work first. Keep final link order main,
     # then selected libraries, independently of the order of cache population.

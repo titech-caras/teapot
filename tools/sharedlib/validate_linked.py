@@ -206,8 +206,10 @@ def validate_linked_riscv_anchors(elf, components):
             if len(owner) != 1:
                 fail('{} definitions of {}'.format(len(owner), row['symbol']))
             base, section = owner[0] + row['delta'], section_at(owner[0])
+            # No recorded access: a compared-only end pointer, at most one past the owner's section.
             if section is None or section.name != row['section'] or not all(
-                    section['sh_addr'] <= base + use < section['sh_addr'] + section['sh_size'] for use in row['uses']):
+                    section['sh_addr'] <= base + use < section['sh_addr'] + section['sh_size'] for use in row['uses']
+            ) or not row['uses'] and not section['sh_addr'] < base <= section['sh_addr'] + section['sh_size']:
                 fail('accesses {} from {:#x} are not all in {}'.format(row['uses'], base, row['section']))
             if not row['labels']:
                 fail('no printed site')

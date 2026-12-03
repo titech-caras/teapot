@@ -38,14 +38,48 @@ index_tbl: .word 10,20,30,42,50,60,70,80
 .set .LANCHOR1,index_tbl+36
 """
 GOOD = "lw a0,-36(a0)"
+# GCC libarchive's shape: a loop over the last .rodata object ends at a pointer one past it, which is the start of
+# .eh_frame_hdr; the pointer is only compared.
+END_SOURCE = """
+.option norelax
+.text
+.globl _start
+.type _start,@function
+_start:
+    .cfi_startproc
+    call sum
+    li a7,93
+    ecall
+    .cfi_endproc
+.size _start,.-_start
+.type sum,@function
+sum:
+    .cfi_startproc
+    lla t1,index_tbl
+    lla t2,.LEND
+    li a0,0
+1:  lw t0,0(t1)
+    add a0,a0,t0
+    addi t1,t1,4
+    {escape}
+    bne t1,t2,1b
+    {after}
+    ret
+    .cfi_endproc
+.size sum,.-sum
+.section .rodata
+.align 3
+index_tbl: .word 1,2,3,4,5,6,7,8
+.set .LEND,index_tbl+32
+"""
 
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("ddisasm", PPRINTER, CC, "qemu-riscv64")),
                      "local frontend/printer, RISC-V toolchain and qemu-riscv64 required")
 class RISCV64SkippedAnchorTests(unittest.TestCase):
-    def lift(self, root, uses):
+    def lift(self, root, text):
         source, binary, lift = root / "anchor.S", root / "original", root / "lift.gtirb"
-        source.write_text(SOURCE.format(uses=uses))
+        source.write_text(text)
         subprocess.run([CC, *FLAGS, str(source), "-o", str(binary)], check=True, capture_output=True)
         subprocess.run(["ddisasm", str(binary), "--ir", str(lift), "-j", "1"], check=True, capture_output=True)
         ir = gtirb.IR.load_protobuf(str(lift))
@@ -62,7 +96,7 @@ class RISCV64SkippedAnchorTests(unittest.TestCase):
     def test_anchor_past_rodata_is_rebound_and_runs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            binary, ir, module = self.lift(root, GOOD)
+            binary, ir, module = self.lift(root, SOURCE.format(uses=GOOD))
             self.assertEqual(subprocess.run(["qemu-riscv64", str(binary)], timeout=10).returncode, 42)
             attrs = gtirb.SymbolicExpression.Attribute
             highs = [e for i in module.byte_intervals if i.section.name == ".text"
@@ -102,9 +136,36 @@ class RISCV64SkippedAnchorTests(unittest.TestCase):
         for uses, reason in (("mv a0,s1", "no memory access"),  # only passed on, as the exit status
                              (GOOD + "\n    lw a1,4(s1)", "not all in one printed data section")):
             with self.subTest(uses=uses), tempfile.TemporaryDirectory() as directory:
-                _, _, module = self.lift(Path(directory), uses)
+                _, _, module = self.lift(Path(directory), SOURCE.format(uses=uses))
                 with self.assertRaisesRegex(ValueError, "RV64_SKIPPED_ANCHOR: .*" + reason):
                     rebind_skipped_anchors(module, "__teapot_rv_anchor_test_")
+
+    def test_compared_only_end_pointer_is_rebound_and_runs(self):
+        from teapot.arch.riscv64.skipped_anchors import rebind_skipped_anchors
+        from tools.sharedlib.validate_linked import validate_linked_riscv_anchors
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary, ir, module = self.lift(root, END_SOURCE.format(escape="", after=""))
+            self.assertEqual(subprocess.run(["qemu-riscv64", str(binary)], timeout=10).returncode, 36)
+            # Default off: the strict rule refuses a base with no access.
+            with self.assertRaisesRegex(ValueError, "RV64_SKIPPED_ANCHOR: .*compared only: the opt-in"):
+                rebind_skipped_anchors(module, "__teapot_rv_anchor_test_")
+            records = rebind_skipped_anchors(module, "__teapot_rv_anchor_test_", compared_end_pointers=True)
+            self.assertEqual([(r["lifted_section"], r["section"], r["delta"], r["uses"]) for r in records],
+                             [(".eh_frame_hdr", ".rodata", 32, [])])
+            assembly, link, rebuilt = self.print_and_link(root, ir, "rebound")
+            self.assertNotIn("no symbol for address", assembly)
+            self.assertEqual(link.returncode, 0, link.stderr)
+            self.assertEqual(subprocess.run(["qemu-riscv64", str(rebuilt)], timeout=10).returncode, 36)
+            with rebuilt.open("rb") as stream:
+                validate_linked_riscv_anchors(ELFFile(stream), [dict(
+                    component_id="test", riscv_anchor_rebinds=[dict(records[0], labels=[records[0]["label"]])])])
+        # Stored (in the loop or after it), or added to a copy of itself, as well as compared: refused.
+        for escape, after in (("sd t2,-8(sp)", ""), ("mv t3,t2\n    add t4,t2,t3", ""), ("", "sd t2,-8(sp)")):
+            with self.subTest(escape=escape, after=after), tempfile.TemporaryDirectory() as directory:
+                _, _, module = self.lift(Path(directory), END_SOURCE.format(escape=escape, after=after))
+                with self.assertRaisesRegex(ValueError, "RV64_SKIPPED_ANCHOR: .*escapes"):
+                    rebind_skipped_anchors(module, "__teapot_rv_anchor_test_", compared_end_pointers=True)
 
 
 if __name__ == "__main__":
