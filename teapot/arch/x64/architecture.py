@@ -38,6 +38,14 @@ class X64Architecture(
     def return_address_is_stack_resident(self) -> bool:
         return True
 
+    def outside_conditional_branch_pass(self, text_section, decoder):
+        # LLVM folds tail calls into conditional branches on x86 (conditional
+        # tail calls), through the PLT for preemptible or external callees.
+        from teapot.passes.preprocessing.split_outside_conditional_branches_pass import (
+            SplitOutsideConditionalBranchesPass,
+        )
+        return SplitOutsideConditionalBranchesPass(text_section, decoder, self)
+
     def relax_conditional_branches(self, module, *, direct_pads) -> None:
         from gtirb_capstone.instructions import GtirbInstructionDecoder
         from teapot.utils.decoder import CachedGtirbInstructionDecoder

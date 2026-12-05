@@ -356,6 +356,7 @@ class TeapotPipeline:
                                        self.arch.name, self.decoder)
 
         self._run_normalize_passes()
+        self._split_outside_conditional_branches()
         self.rv_retry_loops = ()
         if self.arch.name == "riscv64":
             from teapot.arch.riscv64.lrsc import retry_loops
@@ -708,6 +709,18 @@ class TeapotPipeline:
             for arch_pass in late_passes:
                 pass_manager.add(arch_pass)
             self._run_pass_manager(pass_manager, "late normalize")
+
+    def _split_outside_conditional_branches(self):
+        """Before the copy: a conditional branch whose taken target is outside
+        .text (an x64 conditional tail call) gets a taken successor in .text,
+        so it gets a checkpoint (split_outside_conditional_branches_pass.py).
+        Without such a branch there is no round, and the output is unchanged."""
+        split = self.arch.outside_conditional_branch_pass(self.text_section, self.decoder)
+        if split is None or not split.candidates(self.module):
+            return
+        pass_manager = PassManager()
+        pass_manager.add(split)
+        self._run_pass_manager(pass_manager, "split outside conditional branches")
 
     def _create_instrumentation_sections(self):
         self.transient_section, self.transient_section_start_symbol, self.transient_section_end_symbol, \

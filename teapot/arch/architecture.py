@@ -68,6 +68,12 @@ class Architecture(
         normalize_passes have checked the input's layout."""
         return []
 
+    def outside_conditional_branch_pass(self, text_section, decoder):
+        """A pass giving conditional branches whose taken target is outside
+        .text a taken successor in .text, before the speculative copy; None
+        where compilers do not emit such branches."""
+        return None
+
     def preprocess_passes(self, *, text_section, transient_section,
                           text_transient_mapping, landing_pad_targets,
                           decoder):
