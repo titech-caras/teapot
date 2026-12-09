@@ -313,6 +313,11 @@ class TeapotPipeline:
         self.text_section = [section for section in self.module.sections if section.name == ".text"][0]
         self.decoder = CachedGtirbInstructionDecoder(self.module.isa)
         remove_unused_dynamic_anchors(self.module)
+        if self.arch.name == "aarch64":
+            # Before any CFG consumer: LLVM 32-bit jump tables the lift left as raw offsets.
+            from teapot.arch.aarch64.dest32_tables import recover_dest32_tables
+            recovered = recover_dest32_tables(self.module, self.decoder)
+            print(f"[teapot] AArch64 32-bit jump tables recovered: {recovered}", flush=True)
         rebound = normalize_integral_code_targets(self.module, self.decoder, self.arch)
         print(f"[teapot] integral direct transfers rebound: {rebound}", flush=True)
         unsupported = self.arch.unsupported_instructions(self.text_section, self.decoder)

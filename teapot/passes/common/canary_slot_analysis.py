@@ -1,7 +1,7 @@
 from collections import deque
 
 import gtirb
-from capstone import CS_OP_REG
+from capstone import CS_OP_IMM, CS_OP_REG
 from capstone.x86 import X86_REG_FS
 
 from teapot.arch.aarch64.operands import aarch64_base_register_writeback
@@ -17,6 +17,10 @@ _CALLEE_SAVED = {"x64": ("rbx", "rbp", "r12", "r13", "r14", "r15"),
 
 GUARD_ADDRESS, GUARD = "guard address", "guard"
 POISONED = "poisoned"
+# Register facts besides GUARD_ADDRESS, GUARD and ("slot", reloads): ("frame", base, c) for a register
+# holding sp/fp + c, computed from the base by constant arithmetic in this function; ("const", c).
+# A state key ("spill", base, displacement) records an 8-byte frame slot holding GUARD_ADDRESS.
+FRAME, CONST, SPILL = "frame", "const", "spill"
 
 
 class UnsupportedCanarySlot(UnsupportedReturnSlot):
@@ -40,6 +44,20 @@ class CanarySlotAnalysis:
     callee-saved registers' facts. RISC-V lifts split AUIPC pairs into blocks
     of their own, GCC merges epilogue tails and keeps the guard's address in a
     callee-saved register across calls.
+    Three compiler forms are tracked exactly as well (Lin 2026-12-10):
+    - register copies (`mov`, RISC-V `mv`) carry a register's fact, as GCC
+      copies the guard's address before the epilogue load;
+    - a frame slot beyond the load/store displacement range is reached through
+      a register computed from sp/fp by constant arithmetic (AArch64
+      `add xN, sp, #K, lsl #12`, RISC-V `lui`/`addi` + `add ..., sp`); such a
+      register's access names the slot by sp/fp and the summed displacement,
+      until that base is written. Accesses through sp/fp themselves keep their
+      own name, as before;
+    - Clang RV64 spills the guard's address to an 8-byte frame slot and reloads
+      it for the check: a reload of a slot that every path filled with the
+      guard's address (and no store has overwritten since) holds that address.
+      A call keeps these slot facts: a callee does not write its caller's
+      spill slots.
     The slot is poisoned after the store, cleared right before each check
     reload and poisoned again right after it, since code can be scheduled
     after the reload (GCC RV64). Each path from a reload is then cleared before
@@ -64,6 +82,7 @@ class CanarySlotAnalysis:
         self.frame_bases = ({self.abi.get_register(name) for name in names} if names else
                             set(arch.saved_return_registers()[:2]))
         self.callee_saved = {arch.register_from_name(self.abi, name) for name in _CALLEE_SAVED[arch.name]}
+        self.stack_pointer = self.abi.get_register("rsp" if arch.name == "x64" else "sp")
 
     def analyze(self, function):
         self.live_bases = {}
@@ -104,7 +123,8 @@ class CanarySlotAnalysis:
         count: a checkpoint trampoline re-enters with the registers of its branch."""
         if block in entries:
             return {}
-        states = [{register: fact for register, fact in out[edge.source].items() if register in self.callee_saved}
+        states = [{register: fact for register, fact in out[edge.source].items()
+                   if register in self.callee_saved or isinstance(register, tuple)}
                   if instructions[edge.source] and self.abi.is_call_instruction(instructions[edge.source][-1])
                   else out[edge.source] for edge in block.incoming_edges
                   if edge.source in out and self._intraprocedural(edge)]
@@ -116,7 +136,7 @@ class CanarySlotAnalysis:
                 other = state.get(register)
                 if other == fact:
                     continue
-                if isinstance(fact, tuple) and isinstance(other, tuple):
+                if _is_slot_fact(fact) and _is_slot_fact(other):
                     joined[register] = ("slot", fact[1] | other[1])
                 else:
                     del joined[register]
@@ -135,31 +155,142 @@ class CanarySlotAnalysis:
             mem = self.arch.memory_operand(inst)
             reads = self.arch.access_registers(self.abi, inst, 0)
             writes = self.arch.access_registers(self.abi, inst, 1)
-            slot = self._frame_slot(inst, mem)
+            slot = self._frame_slot(inst, mem, state)
             guard_operand = self._guard_operand(inst, mem, state)
             value = self._value_register(inst, mem)
             mnemonic = inst.mnemonic.lower()
             defined = None
+            derived = self._derived(inst, state) if mem is None else None
+            spilled = None
             if value is not None and mnemonic in loads and self.arch.mem_operand_is_read(inst, mem):
                 defined = (GUARD if guard_operand else
+                           GUARD_ADDRESS if slot is not None and state.get((SPILL, *slot)) == GUARD_ADDRESS else
                            ("slot", frozenset({(block, index, slot)})) if slot is not None else
                            GUARD_ADDRESS if self._guard_address_load(block, inst) else None)
             elif value is not None and mnemonic in store_mnemonics and self.arch.mem_operand_is_write(inst, mem):
                 if recording and slot is not None and state.get(value) == GUARD:
                     stores.setdefault(block, {})[index] = slot
+                if slot is not None and state.get(value) == GUARD_ADDRESS:
+                    spilled = (SPILL, *slot)
             elif mem is None or not self.arch.mem_operand_is_write(inst, mem):
                 facts = [state.get(register) for register in reads]
-                slot_reads = [site for fact in facts if isinstance(fact, tuple) for site in fact[1]]
+                slot_reads = [site for fact in facts if _is_slot_fact(fact) for site in fact[1]]
                 if slot is not None and self.arch.mem_operand_is_read(inst, mem):
                     slot_reads.append((block, index, slot))  # x64 cmp rax, [rsp+X]
                 if recording and (guard_operand or GUARD in facts) and slot_reads:
                     for site_block, site, slot_read in slot_reads:
                         checks.setdefault(site_block, {})[site] = slot_read
+            if mem is not None and self.arch.mem_operand_is_write(inst, mem):
+                self._forget_spills(inst, mem, state)
             for register in writes:
                 state.pop(register, None)
+            if writes:
+                # A fact naming a written base (sp/fp + c, or a slot of that base) no longer holds.
+                for key, fact in list(state.items()):
+                    if ((isinstance(key, tuple) and key[1] in writes) or
+                            (isinstance(fact, tuple) and fact[0] == FRAME and fact[1] in writes)):
+                        del state[key]
             if defined is not None:
                 state[value] = defined
+            elif derived is not None and derived[1] is not None:
+                state[derived[0]] = derived[1]
+            if spilled is not None:
+                state[spilled] = GUARD_ADDRESS
         return state
+
+    def _register(self, inst, operand):
+        return self.arch.register_from_name(self.abi, inst.reg_name(operand.reg))
+
+    def _source_fact(self, register, state):
+        """A source register's address fact: its own fact, or sp/fp + 0 for an untracked base."""
+        fact = state.get(register)
+        if fact is None and register in self.frame_bases:
+            return (FRAME, register, 0)
+        return fact
+
+    @staticmethod
+    def _add(fact, constant):
+        if isinstance(fact, tuple) and fact[0] in (FRAME, CONST):
+            return (*fact[:-1], fact[-1] + constant)
+        return None
+
+    @staticmethod
+    def _sum(first, second):
+        if not (isinstance(first, tuple) and isinstance(second, tuple)):
+            return None
+        if first[0] == CONST and second[0] in (FRAME, CONST):
+            return (*second[:-1], second[-1] + first[1])
+        if second[0] == CONST and first[0] == FRAME:
+            return (FRAME, first[1], first[2] + second[1])
+        return None
+
+    def _derived(self, inst, state):
+        """(destination, fact) for a register copy or constant address arithmetic, else None.
+        A copy carries any fact; arithmetic yields frame and constant facts only."""
+        operands = inst.operands
+        mnemonic = inst.mnemonic.lower()
+        if not operands or operands[0].type != CS_OP_REG:
+            return None
+        dst = self._register(inst, operands[0])
+        if dst is None or dst == self.stack_pointer:
+            return None
+        registers = [op for op in operands[1:] if op.type == CS_OP_REG]
+        immediates = [op.imm for op in operands[1:] if op.type == CS_OP_IMM]
+        if self.arch.name == "riscv64":
+            if mnemonic == "lui" and len(operands) == 2 and immediates:
+                return dst, (CONST, _sext32(immediates[0] << 12))
+            if mnemonic in ("addi", "addiw") and len(operands) == 3 and len(registers) == 1 and immediates:
+                src = self._register(inst, registers[0])
+                fact = (CONST, 0) if src is None else self._source_fact(src, state)
+                if mnemonic == "addiw":
+                    return dst, ((CONST, _sext32(fact[1] + immediates[0]))
+                                 if isinstance(fact, tuple) and fact[0] == CONST else None)
+                if immediates[0] == 0 and src is not None and fact is not None:
+                    return dst, fact  # mv
+                return dst, self._add(fact, immediates[0])
+            if mnemonic == "add" and len(operands) == 3 and len(registers) == 2:
+                first, second = (self._register(inst, op) for op in registers)
+                return dst, self._sum(self._source_fact(first, state) if first is not None else (CONST, 0),
+                                      self._source_fact(second, state) if second is not None else (CONST, 0))
+            return dst, None
+        if self.arch.name == "aarch64":
+            word = int.from_bytes(inst.bytes, "little")
+            if word & 0xff800000 in (0x91000000, 0xd1000000):  # ADD/SUB Xd|SP, Xn|SP, #imm{, lsl #12}
+                src = self._register(inst, registers[0]) if registers else None
+                if src is None:
+                    return dst, None
+                constant = ((word >> 10) & 0xfff) << (12 if word & (1 << 22) else 0)
+                return dst, self._add(self._source_fact(src, state),
+                                      -constant if word & 0x40000000 else constant)
+            if word & 0xff800000 == 0xd2800000:  # MOVZ Xd, #imm16{, lsl #hw}
+                return dst, (CONST, ((word >> 5) & 0xffff) << (16 * ((word >> 21) & 3)))
+            if word & 0xffe0fc00 == 0x8b000000 and len(registers) == 2:  # ADD Xd, Xn, Xm
+                first, second = (self._register(inst, op) for op in registers)
+                if first is None or second is None:
+                    return dst, None
+                return dst, self._sum(self._source_fact(first, state), self._source_fact(second, state))
+            if word & 0xffe0ffe0 == 0xaa0003e0 and len(registers) == 1:  # MOV Xd, Xm (ORR Xd, XZR, Xm)
+                src = self._register(inst, registers[0])
+                return dst, (state.get(src) if src is not None else None)
+            return dst, None
+        if (self.arch.name == "x64" and mnemonic == "mov" and len(operands) == 2 and len(registers) == 1 and
+                inst.reg_name(operands[0].reg).startswith("r") and inst.reg_name(registers[0].reg).startswith("r")):
+            src = self._register(inst, registers[0])
+            return dst, (state.get(src) if src is not None else None)
+        return dst, None
+
+    def _forget_spills(self, inst, mem, state):
+        """A store into the frame drops the spill facts of the slots it overlaps (of unknown size: of
+        any slot within 32 bytes). Stores through other pointers do not reach spill slots."""
+        address = self._frame_address(inst, mem, state)
+        if address is None:
+            return
+        base, displacement = address
+        size = self.arch.mem_operand_size(inst, mem) or 32
+        low = displacement - (32 if size == 32 else 0)
+        for key in [key for key in state if isinstance(key, tuple) and key[0] == SPILL and key[1] == base
+                    and key[2] < displacement + size and low < key[2] + 8]:
+            del state[key]
 
     def _value_register(self, inst, mem):
         """The one register operand of a plain two-operand load or store."""
@@ -170,20 +301,31 @@ class CanarySlotAnalysis:
             return None
         return self.arch.register_from_name(self.abi, inst.reg_name(registers[0].reg))
 
-    def _frame_slot(self, inst, mem):
-        """(base, displacement) of an 8-byte, 8-aligned sp/fp slot, else None."""
-        if mem is None or self.arch.mem_operand_size(inst, mem) != 8 or getattr(mem.mem, "index", 0):
+    def _frame_address(self, inst, mem, state):
+        """(base, displacement) of a memory operand addressed from sp/fp, directly or through a
+        register holding sp/fp + c (then named by that base and c + displacement), else None."""
+        if mem is None or getattr(mem.mem, "index", 0) or not mem.mem.base:
             return None
         if self.arch.name == "x64" and mem.mem.segment:
             return None
         if self.arch.name == "aarch64" and aarch64_base_register_writeback(inst):
             return None
-        if not mem.mem.base:
-            return None
         base = self.arch.register_from_name(self.abi, inst.reg_name(mem.mem.base))
-        if base not in self.frame_bases or mem.mem.disp % 8:
+        if base in self.frame_bases:
+            return base, mem.mem.disp
+        fact = state.get(base)
+        if isinstance(fact, tuple) and fact[0] == FRAME:
+            return fact[1], fact[2] + mem.mem.disp
+        return None
+
+    def _frame_slot(self, inst, mem, state):
+        """(base, displacement) of an 8-byte, 8-aligned sp/fp slot, else None."""
+        if mem is None or self.arch.mem_operand_size(inst, mem) != 8:
             return None
-        return base, mem.mem.disp
+        address = self._frame_address(inst, mem, state)
+        if address is None or address[1] % 8:
+            return None
+        return address
 
     def _guard_operand(self, inst, mem, state):
         """Whether the memory operand reads the guard value itself."""
@@ -289,3 +431,12 @@ class CanarySlotAnalysis:
             raise UnsupportedCanarySlot("a canary clear point is reachable with the slot not poisoned again")
         clears[block, index] = next(iter(slots))
         return frozenset({None})
+
+
+def _is_slot_fact(fact):
+    return isinstance(fact, tuple) and fact[0] == "slot"
+
+
+def _sext32(value):
+    value &= 0xffffffff
+    return value - (1 << 32) if value & 0x80000000 else value
