@@ -71,6 +71,22 @@ class CanaryCompilerFormTests(unittest.TestCase):
                          [(1, 8, "s0", 0, True), (1, 13, "sp", 0x12b8, False), (1, 14, "sp", 0x12b8, True),
                           (2, 1, "sp", 0x12b8, False)])
 
+    def test_riscv_gcc_s0_without_a_frame_pointer_is_an_ordinary_register(self):
+        # GCC bzip2-shared compressStream: no frame pointer, `lui s0, 1; addi a4, s0, 1016; add a4, a4, sp`.
+        # s0 is never set from sp alone here, so its constant is tracked; a function that does set it
+        # from sp (a frame pointer) keeps s0 as an address base of its own, and the same arithmetic
+        # then names no slot (no store is recognised).
+        arch = RISCV64Architecture()
+        body = ("lui t0, 0xfffff\nlui s0, 1\naddi a4, s0, 1016\nadd sp, sp, t0\nld a5, 0(s10)\nadd a4, a4, sp\n"
+                "sd a5, 0(a4)\nli a5, 0\nlui a5, 1\naddi a5, a5, 1016\nadd a5, a5, sp\nld a4, 0(a5)\n"
+                "ld a5, 0(s10)\nxor a5, a5, a4\nbnez a5, 1f\n1:")
+        chunks = ["auipc s10, 0\nld s10, 0(s10)", body, "lui t0, 1\nadd sp, sp, t0\nret", "jalr ra, a0, 0"]
+        self.assertEqual(self.sites(arch, chunks, RV_EDGES, [(0, 1, self.rv_guard_lo)]),
+                         [(1, 7, "sp", 0x13f8, True), (1, 11, "sp", 0x13f8, False), (1, 12, "sp", 0x13f8, True),
+                          (2, 1, "sp", 0x13f8, False)])
+        chunks[1] = "addi s0, sp, 0\n" + body
+        self.assertEqual(self.sites(arch, chunks, RV_EDGES, [(0, 1, self.rv_guard_lo)]), [])
+
     def rv_spill_chunks(self, between=""):
         # Clang RV64 BZ2_decompress: the guard's address is spilled to 136(sp) and reloaded after calls.
         return ["auipc a1, 0\nld a1, 0(a1)",

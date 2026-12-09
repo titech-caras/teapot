@@ -89,11 +89,27 @@ class CanarySlotAnalysis:
         blocks = set(function.get_all_blocks())
         entries = set(function.get_entry_blocks())
         instructions = {block: tuple(self.decoder.get_instructions(block)) for block in blocks}
+        # sp always, and fp where this function sets it from sp alone, stand for themselves in address
+        # arithmetic and never carry arithmetic facts. GCC without a frame pointer uses s0 as an
+        # ordinary register (RV64 `lui s0, 1; addi a4, s0, 1016`): there it is tracked as one. The
+        # choice is per function, so the facts at a point never depend on which paths have joined.
+        self.address_bases = {self.stack_pointer} | {
+            register for register in self.frame_bases - {self.stack_pointer}
+            if any(register in self.arch.access_registers(self.abi, inst, 1) and
+                   self.arch.access_registers(self.abi, inst, 0) == {self.stack_pointer} and
+                   inst.mnemonic.lower() in ("add", "addi", "sub", "mov")
+                   for block in blocks for inst in instructions[block])}
         successors = {block: {edge.target for edge in block.outgoing_edges
                               if edge.target in blocks and self._intraprocedural(edge)} for block in blocks}
-        # Fixed point first, then one recording scan with the final states.
+        # Fixed point first, then one recording scan with the final states. The facts only shrink
+        # as predecessors join, apart from a frame store whose address is known on some paths only
+        # (it then forgets a spill slot there): a bound on the visits refuses such a function.
         out, queue = {}, deque(entries)
+        visits = 0
         while queue:
+            visits += 1
+            if visits > 64 * len(blocks) + 1024:
+                raise UnsupportedCanarySlot("the register facts do not converge")
             block = queue.popleft()
             state = self._scan(block, instructions, self._join(block, entries, out, instructions), None, None)
             if out.get(block) != state:
@@ -202,11 +218,10 @@ class CanarySlotAnalysis:
         return self.arch.register_from_name(self.abi, inst.reg_name(operand.reg))
 
     def _source_fact(self, register, state):
-        """A source register's address fact: its own fact, or sp/fp + 0 for an untracked base."""
-        fact = state.get(register)
-        if fact is None and register in self.frame_bases:
+        """A source register's address fact: an address base stands for itself (base + 0)."""
+        if register in self.address_bases:
             return (FRAME, register, 0)
-        return fact
+        return state.get(register)
 
     @staticmethod
     def _add(fact, constant):
@@ -232,7 +247,7 @@ class CanarySlotAnalysis:
         if not operands or operands[0].type != CS_OP_REG:
             return None
         dst = self._register(inst, operands[0])
-        if dst is None or dst == self.stack_pointer:
+        if dst is None or dst in self.address_bases:
             return None
         registers = [op for op in operands[1:] if op.type == CS_OP_REG]
         immediates = [op.imm for op in operands[1:] if op.type == CS_OP_IMM]
