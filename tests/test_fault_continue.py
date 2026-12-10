@@ -30,6 +30,34 @@ def decode(arch, isa, decoder, hex_bytes):
     return module, block, abi, inst
 
 
+class InputCommentTests(unittest.TestCase):
+    def test_unmark_discards_empty_buckets_and_preserves_other_comments(self):
+        from gtirb_rewriting import _auxdata_offsetmap
+        from teapot.preprocess.fault_continue import FC_INPUT_TAG, unmark_inputs
+
+        module = gtirb.Module(name="comments")
+        comments = _auxdata_offsetmap.comments.get_or_insert(module)
+        blocks = [gtirb.CodeBlock() for _ in range(100)]
+        for index, block in enumerate(blocks):
+            comments[gtirb.Offset(block, 0)] = f"{FC_INPUT_TAG}:{index}"
+        mixed = gtirb.Offset(blocks[-1], 4)
+        comments[mixed] = f"before\n{FC_INPUT_TAG}:100\nafter"
+        other = gtirb.Offset(blocks[-1], 8)
+        comments[other] = "unrelated"
+
+        unmark_inputs(module)
+
+        self.assertEqual(dict(comments), {mixed: "before\nafter", other: "unrelated"})
+        # A truth test in every later split must not scan the removed tags'
+        # empty per-block buckets before reaching a surviving comment.
+        self.assertEqual(list(comments.node_keys()), [blocks[-1]])
+        del comments[mixed]
+        del comments[other]
+        unmark_inputs(module)
+        self.assertEqual(list(comments.node_keys()), [])
+        self.assertFalse(comments)
+
+
 class ClassificationTests(unittest.TestCase):
     def test_x64_load_and_store(self):
         module, block, abi, inst = decode(X64Architecture(), gtirb.Module.ISA.X64, x64_decoder(),

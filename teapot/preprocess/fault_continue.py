@@ -154,6 +154,12 @@ def unmark_inputs(module) -> None:
             comments[key] = "\n".join(rest)
         else:
             del comments[key]
+    # OffsetMapping retains empty per-block maps after deleting offsets.
+    # split_block tests the whole table's truth value at every anchor; an
+    # empty table with many retained blocks makes those tests quadratic.
+    for block in tuple(comments.node_keys()):
+        if not comments[block]:
+            del comments[block]
 
 
 def _reg_name(inst, reg_id):
