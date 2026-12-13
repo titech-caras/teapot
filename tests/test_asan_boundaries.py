@@ -75,7 +75,7 @@ class AsanBoundaryTests(unittest.TestCase):
         assembly.append('.section .note.GNU-stack,"",%progbits\n')
         declarations = "\n".join(f"extern int check_{width}(uintptr_t);" for width in self.WIDTHS)
         entries = ",".join(f"{{{width}, check_{width}}}" for width in self.WIDTHS)
-        source = """
+        source = "#define CHECK_WRAPPED 1\n" + """
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -107,6 +107,18 @@ int main(void) {
     unsigned failures = 0;
     for (unsigned c = 0; c < sizeof(checks) / sizeof(checks[0]); c++) {
         unsigned width = checks[c].width;
+#ifdef CHECK_WRAPPED
+        /* A wrapping access is invalid before any shadow load. In fault-continue
+           mode an invalid shadow load can return zero, so scanning toward the
+           wrapped endpoint would otherwise run for almost the entire address space. */
+        for (unsigned tail = 1; tail < width; tail++) {
+            uintptr_t address = UINTPTR_MAX - tail + 1;
+            if (checks[c].run(address) != 0) {
+                fprintf(stderr, "accepted wrapped width=%u tail=%u\\n", width, tail);
+                failures++;
+            }
+        }
+#endif
         for (unsigned offset = 0; offset < 16; offset++) {
             unsigned first = offset / 8, last = (offset + width - 1) / 8;
             for (unsigned slot = first; slot <= last; slot++) {
@@ -169,6 +181,16 @@ int main(void) {
     unsigned failures = 0;
     for (unsigned c = 0; c < sizeof(checks) / sizeof(checks[0]); c++) {
         unsigned width = checks[c].width;
+#ifdef CHECK_WRAPPED
+        /* A wrapping access is invalid before any tag load, on every ISA. */
+        for (unsigned tail = 1; tail < width; tail++) {
+            uintptr_t address = UINTPTR_MAX - tail + 1;
+            if (checks[c].run(address) != 0) {
+                fprintf(stderr, "MTE accepted wrapped width=%u tail=%u\\n", width, tail);
+                failures++;
+            }
+        }
+#endif
         for (unsigned offset = 0; offset < 32; offset++) {
             unsigned first = offset / 16, last = (offset + width - 1) / 16;
             for (unsigned t = 0; t < sizeof(logical_tags) / sizeof(logical_tags[0]); t++) {

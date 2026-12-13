@@ -51,7 +51,8 @@ class AArch64AsanPatchesMixin:
 
         return f"""
             lsr {scratch_reg}, {addr_reg}, #3
-            {self.add_sub_constant_from_base("add", end_reg, addr_reg, shadow_reg, access_size - 1)}
+            {self.add_sub_constant_from_base("adds", end_reg, addr_reg, shadow_reg, access_size - 1)}
+            b.cs .L__asan_shadow_check_fail{SYMBOL_SUFFIX}
             lsr {end_reg}, {end_reg}, #3
             {self.mov_u64(shadow_reg, shadow_offset)}
             add {scratch_reg}, {scratch_reg}, {shadow_reg}
@@ -104,7 +105,8 @@ class AArch64AsanPatchesMixin:
         if access_size <= 16:
             return f"""
                 mov {scratch_reg}, {addr_reg}
-                {self.add_sub_constant_from_base("add", end_reg, addr_reg, shadow_reg, access_size - 1)}
+                {self.add_sub_constant_from_base("adds", end_reg, addr_reg, shadow_reg, access_size - 1)}
+                b.cs {fail_label}
                 bic {scratch_reg}, {scratch_reg}, #0xf
                 bic {end_reg}, {end_reg}, #0xf
                 {self._mte_compare_tag_snippet(shadow_reg, scratch_reg, fail_label)}
@@ -117,7 +119,8 @@ class AArch64AsanPatchesMixin:
 
         return f"""
             mov {scratch_reg}, {addr_reg}
-            {self.add_sub_constant_from_base("add", end_reg, addr_reg, shadow_reg, access_size - 1)}
+            {self.add_sub_constant_from_base("adds", end_reg, addr_reg, shadow_reg, access_size - 1)}
+            b.cs {fail_label}
             bic {scratch_reg}, {scratch_reg}, #0xf
             bic {end_reg}, {end_reg}, #0xf
         .L__asan_mte_check_loop{SYMBOL_SUFFIX}:

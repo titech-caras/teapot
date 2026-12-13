@@ -40,6 +40,7 @@ class RISCV64AsanPatchesMixin:
         return f"""
             srli {scratch_reg}, {addr_reg}, 3
             {self.add_constant_from_base(end_reg, addr_reg, shadow_reg, access_size - 1)}
+            bltu {end_reg}, {addr_reg}, .L__asan_shadow_check_fail{SYMBOL_SUFFIX}
             srli {end_reg}, {end_reg}, 3
             li {shadow_reg}, {shadow_offset}
             add {scratch_reg}, {scratch_reg}, {shadow_reg}

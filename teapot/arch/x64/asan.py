@@ -51,7 +51,9 @@ class X64AsanPatchesMixin:
             mov {shadow_reg}, {addr_reg}
             shr {shadow_reg}, 3
             add {shadow_reg}, {shadow_offset}
-            lea {end_reg}, [{addr_reg}+{access_size - 1}]
+            mov {end_reg}, {addr_reg}
+            add {end_reg}, {access_size - 1}
+            jc {label}_fail
             shr {end_reg}, 3
             add {end_reg}, {shadow_offset}
         {label}_loop:
