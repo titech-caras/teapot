@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 import gtirb
 from elftools.elf.elffile import ELFFile
+from gtirb_capstone.instructions import GtirbInstructionDecoder
+from gtirb_rewriting._modify.edit import edit_byte_interval
 from teapot.arch.aarch64.architecture import AArch64Architecture
 from teapot.arch.aarch64.narrow_islands import NarrowTableIslands
 from teapot.arch.aarch64.narrow_table_audit import RECORD, SECTION, audit_narrow_tables
@@ -86,6 +88,171 @@ class NarrowIslandTests(unittest.TestCase):
                     islands = self.prepare(module)
                     self.assertEqual((len(islands.groups), islands.raw_count), (1, 1))
                     self.assertEqual([entry.size for entry in entries], [1, 1])
+
+    def test_paired_spill_uses_the_frozen_frame_prefix(self):
+        # First-lane store and reload encodings from the GCC input. Also
+        # exercise the second lane and clobbers on the loop backedge.
+        cases = [
+            ('first lane', 0xa90807e0, 0, [], True),
+            ('second lane', 0xa90783e1, 0, [], True),
+            ('other register', 0xa90807e0, 1, [], False),
+            ('write to adjacent lane', 0xa90807e0, 0, [0xf90047ff], True),
+            ('different reaching store', 0xa90807e0, 0, [0xf90043e1], False),
+            ('partial overwrite', 0xa90807e0, 0, [0xb90087ff], False),
+            ('frame escape', 0xa90807e0, 0, [0x910203e3], False),
+            ('address beyond the spill', 0xa90807e0, 0, [0x910223e3], True),
+            # ADD X3,SP,#136 followed by STUR XZR,[X3,#-8] overwrites [SP,#128].
+            ('derived overwrite', 0xa90807e0, 0, [0x910223e3, 0xf81f807f], False),
+        ]
+        for name, store, source, clobber, accepted in cases:
+            with self.subTest(name=name):
+                _, module, _, targets = self.fixture(width=2)
+                interval = targets[0].byte_interval
+                members, = module.aux_data['functionBlocks'].data.values()
+                setup, guard, dispatch = sorted(members, key=lambda b: b.offset)[:3]
+
+                self.insert_words(setup, 0, 0xa9b77bfd, 0x910003fd)
+                # ADD Xsource,X12,:lo12:table
+                interval.contents[12:16] = (0x91000180 | source).to_bytes(4, 'little')
+                self.insert_words(setup, setup.size, store)
+                if clobber:
+                    self.insert_words(targets[1], 0, *clobber)
+                # Preserve the small fixture's two-entry unsigned guard.
+                interval.contents[guard.offset:guard.offset+4] = (0x7100045f).to_bytes(4, 'little')
+                self.insert_words(dispatch, 0, 0xf94043e0)  # LDR X0,[SP,#128]
+                pos = dispatch.offset + 4
+                words = (0x78625800, 0x10000061, 0x8b20a820, 0xd61f0000)
+                interval.contents[pos:pos+16] = b''.join(word.to_bytes(4, 'little') for word in words)
+                islands = NarrowTableIslands(AArch64Architecture.MAGIC_WORDS)
+                widening = WidenAArch64ByteJumpTablesPass(islands=islands)
+                if accepted:
+                    widening.end_module(module, [])
+                    self.assertEqual(len(islands.groups), 1)
+                    self.assertEqual([s.referent for s in islands.groups[0][2]], targets)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'unproved original table address or index bound'):
+                        widening.end_module(module, [])
+
+    def test_frame_pointer_reload_preserves_independent_index_guard(self):
+        # LDUR X1,[X29,#-24]; LDRH W1,[X1,W0,UXTW #1]. A reload
+        # into X0 overwrites the checked index, even with the same slot.
+        for reload, count in ((0xf85e83a1, 2), (0xf85e83a0, None)):
+            with self.subTest(reload=hex(reload)):
+                _, module, _, guard, dispatch, *_ = fixtures.WidenByteJumpTablesTests().loop_fixture()
+                interval = dispatch.byte_interval
+                interval.contents[guard.offset:guard.offset+4] = (0x7100041f).to_bytes(4, 'little')
+                start = dispatch.offset
+                edit_byte_interval(interval, start, 0, reload.to_bytes(4, 'little'))
+                dispatch.offset = start
+                dispatch.size += 4
+                decoder = GtirbInstructionDecoder(module.isa)
+                self.assertEqual(WidenAArch64ByteJumpTablesPass._index_bound(
+                    dispatch, 1, 0x78605821, lambda b: tuple(decoder.get_instructions(b)),
+                    allow_stack_reload=True), count)
+
+    @staticmethod
+    def insert_words(block, offset, *words):
+        pos = block.offset + offset
+        data = b''.join(word.to_bytes(4, 'little') for word in words)
+        edit_byte_interval(block.byte_interval, pos, 0, data)
+        if offset == 0:
+            block.offset = pos
+        block.size += len(data)
+
+    def test_fp_relative_slot_uses_the_frozen_prefix(self):
+        # With SP = FP-32, [FP-24,FP-16) is [SP+8,SP+16).
+        for name, disp, extra, accepted in [
+                ('fixed FP-relative spill', -24, [], True),
+                ('pointer at the end', -24, [0x910043e3], True),   # ADD x3,sp,#16
+                ('pointer into the spill', -24, [0x910023e3], False),
+                ('partial overwrite through SP', -24, [0xb9000fff], False),  # STR wzr,[sp,#12]
+                ('saved frame record', 0, [], False),
+                ('below SP', -40, [], False)]:
+            with self.subTest(name=name):
+                _, module, _, cases = self.fixture(width=2)
+                members, = module.aux_data['functionBlocks'].data.values()
+                setup, _, dispatch = sorted(members, key=lambda b: b.address)[:3]
+                self.insert_words(setup, 0, 0xa9be7bfd, 0xd503201f, 0x910003fd, 0xd10083ff)
+                operand = ((disp & 511) << 12) | (29 << 5) | 10
+                self.insert_words(setup, setup.size, 0xf8000000 | operand, *extra)
+                self.insert_words(dispatch, 0, 0xf8400000 | operand)
+                if accepted:
+                    result = self.prepare(module)
+                    self.assertEqual([s.referent for s in result.groups[0][2]], cases)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'unproved original table address or index bound'):
+                        self.prepare(module)
+
+    def test_matching_restore_moves_epilogue_reads_out_of_the_spill(self):
+        for restore, accepted in ((0x910103ff, True), (0x910083ff, False)):
+            with self.subTest(restore=hex(restore)):
+                _, module, _, cases = self.fixture(width=2)
+                members, = module.aux_data['functionBlocks'].data.values()
+                setup, guard, dispatch = sorted(members, key=lambda b: b.address)[:3]
+                # The NOP separates the frame push and capture. Locals take another 64 bytes.
+                self.insert_words(setup, 0, 0xa9bc7bfd, 0xd503201f, 0x910003fd, 0xd10103ff)
+                self.insert_words(setup, setup.size, 0xf9000bea)  # STR x10,[sp,#16]
+                self.insert_words(dispatch, 0, 0xf9400bea)
+                # ADD sp,sp,#restore / LDP x19,x20,[sp,#16] / frame pop / RET
+                words = (restore, 0xa94153f3, 0xa8c47bfd, 0xd65f03c0)
+                interval = gtirb.ByteInterval(section=setup.section, address=0x1800,
+                                              contents=b''.join(w.to_bytes(4,'little') for w in words))
+                epilogue = gtirb.CodeBlock(byte_interval=interval, size=len(interval.contents))
+                members.add(epilogue)
+                edge, = [e for e in guard.outgoing_edges if e.target is cases[1]]
+                module.ir.cfg.discard(edge)
+                module.ir.cfg.add(gtirb.Edge(guard, epilogue, edge.label))
+                if accepted:
+                    self.assertEqual(len(self.prepare(module).groups), 1)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'unproved original table address or index bound'):
+                        self.prepare(module)
+
+    def test_interior_targets_split_after_all_fields_are_proved(self):
+        for change in ('two cuts', 'unproved field', 'relocation in prefix', 'shared code'):
+            with self.subTest(change=change):
+                _, module, data, cases = self.fixture()
+                members, = module.aux_data['functionBlocks'].data.values()
+                dispatch, = [b for b in members if b.size == 16]
+                words = (0xaa0003f3, 0xaa0103f4, 0xeb1c035f, 0xd65f03c0)
+                original = b''.join(w.to_bytes(4, 'little') for w in words)
+                interval = gtirb.ByteInterval(section=dispatch.section, address=cases[0].address + 0x80,
+                                              contents=original)
+                owner = gtirb.CodeBlock(size=len(original), byte_interval=interval)
+                members.add(owner)
+                data.contents[:2] = bytes([33, 34])
+                data.symbolic_expressions.clear()
+                module.aux_data['symbolicExpressionSizes'].data.pop(gtirb.Offset(data, 1))
+                masks = module.aux_data['liveRegisterSets'].data
+                masks[gtirb.Offset(owner, 4)] = 0x10
+                masks[gtirb.Offset(owner, 8)] = 0x20
+                if change == 'unproved field':
+                    data.contents[1] = 72
+                elif change == 'relocation in prefix':
+                    symbol = next(module.symbols_named('loop_case0'))
+                    interval.symbolic_expressions[0] = gtirb.SymAddrConst(0, symbol)
+                elif change == 'shared code':
+                    from uuid import uuid4
+                    module.aux_data['functionBlocks'].data[uuid4()] = {owner}
+                if change != 'two cuts':
+                    with self.assertRaisesRegex(ValueError, 'does not resolve'):
+                        self.prepare(module)
+                    self.assertEqual((set(interval.blocks), bytes(owner.contents)), ({owner}, original))
+                    continue
+                islands = self.prepare(module)
+                head, middle, tail = sorted(interval.blocks, key=lambda b: b.offset)
+                self.assertIs(head, owner)
+                self.assertEqual([head.size, middle.size, tail.size], [4, 4, 8])
+                self.assertEqual(bytes(interval.contents), original)
+                self.assertEqual([s.referent for s in islands.groups[0][2]], [middle, tail])
+                masks = module.aux_data['liveRegisterSets'].data
+                self.assertEqual([masks[gtirb.Offset(b, 0)] for b in (middle, tail)], [0x10, 0x20])
+                self.assertTrue({middle, tail} <= members)
+                fallthrough = gtirb.Edge.Label(gtirb.Edge.Type.Fallthrough)
+                indirect = gtirb.Edge.Label(gtirb.Edge.Type.Branch, direct=False)
+                for source, target, label in [(head, middle, fallthrough), (middle, tail, fallthrough),
+                                               (dispatch, middle, indirect), (dispatch, tail, indirect)]:
+                    self.assertIn(gtirb.Edge(source, target, label), module.ir.cfg)
 
     def test_invalid_raw_case_is_refused(self):
         _, module, data, _ = self.fixture()

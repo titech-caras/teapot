@@ -1,6 +1,6 @@
 """Keep byte-relative switch tables representable after code growth."""
 from functools import lru_cache
-from capstone import CS_OP_MEM
+from capstone import CS_OP_MEM, CS_OP_REG
 
 import gtirb
 from gtirb_capstone.instructions import GtirbInstructionDecoder
@@ -11,6 +11,9 @@ from gtirb_rewriting._modify.edit import edit_byte_interval
 
 from teapot.arch.aarch64.control_flow import AARCH64_CALL_MNEMONICS
 from teapot.arch.aarch64.operands import aarch64_register_number
+from teapot.arch.aarch64.spill_frame import (
+    fixed_sp_offsets, frame_record, frame_reload, local_frame_accesses, sp_from_fp,
+)
 from teapot.utils.misc import symbol_address
 from teapot.utils.return_abi import POINTER_RETURNS, has_pointer_return_contract
 
@@ -107,35 +110,61 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         context = self._function(module, block)
         load = decoded(block)[index]
         word = int.from_bytes(load.bytes, 'little')
-        if context is None or word & 0xffc003e0 != 0xf94003e0:
+        base = frame_reload(word)
+        if (context is None or base is None or
+                (not allow_frame_record and word & 0xffc003e0 != 0xf94003e0)):
             return None
-        slot = ((word >> 10) & 4095) * 8
-
-        # A standard frame record establishes x29 without passing SP to
-        # application code. Allow it only if this function never consumes x29
-        # as a value after that setup. The initial push reads the caller's x29.
+        fp_load = base == 29
+        members, entries = context
+        record = None
+        sp_offsets = {}
         frame_setup = None
-        if allow_frame_record and len(context[1]) == 1:
-            entry, = context[1]
-            first = decoded(entry)
-            if len(first) >= 2 and (
-                int.from_bytes(first[0].bytes, 'little') & 0xffc07fff == 0xa9807bfd
-                and first[0].operands[-1].mem.disp < 0
-                and int.from_bytes(first[1].bytes, 'little') == 0x910003fd
-                and all(
-                    aarch64_register_number(inst.reg_name(reg)) != 29
-                    for member in context[0] for inst in decoded(member)
-                    if inst.address != first[0].address for reg in inst.regs_access()[0]
-                )
-            ):
-                frame_setup = first[1].address
+        if allow_frame_record and len(entries) == 1:
+            entry, = entries
+            record = frame_record(entry, decoded)
+            if record:
+                push, setup = record
+                if fp_load:
+                    frame_setup = setup.address
+                    sp_offsets = sp_from_fp(members, entry, record, decoded)
+                elif all(aarch64_register_number(inst.reg_name(r)) != 29
+                         for member in members for inst in decoded(member) if inst.address != push.address
+                         for r in inst.regs_access()[0]):
+                    frame_setup = setup.address
+                    sp_offsets = fixed_sp_offsets(members, entry, record, decoded)
+        slot = load.operands[-1].mem.disp
+        if fp_load and (frame_setup is None or slot + 8 > -push.operands[-1].mem.disp
+                        or (slot < 16 and 0 < slot + 8)):
+            # The saved FP/LR words and the caller's frame cannot hold this spill.
+            return None
+        if base == 31 and slot < 0:
+            return None
+
+        def sp_offset(inst):
+            return sp_offsets.get(inst.address) if fp_load else sp_offsets.get(inst.address, 0)
+
+        if not fp_load:
+            slot += sp_offset(load)
+
+        aliases = {}
 
         def memory(inst):
             operands = inst.operands
-            if not operands or operands[-1].type != CS_OP_MEM or inst.reg_name(operands[-1].mem.base) != 'sp':
+            if not operands or operands[-1].type != CS_OP_MEM:
                 return None
             mem = operands[-1].mem
             if mem.index or inst.writeback:
+                return None
+            base = inst.reg_name(mem.base)
+            if base == 'sp':
+                offset = sp_offset(inst)
+                if offset is None:
+                    return None
+            elif fp_load and aarch64_register_number(base) == 29:
+                offset = 0
+            elif inst.address in aliases:
+                offset = aliases[inst.address]
+            else:
                 return None
             name = inst.reg_name(operands[0].reg)
             size = 1 if inst.mnemonic.endswith('b') else 2 if inst.mnemonic.endswith('h') else {
@@ -143,7 +172,52 @@ class WidenAArch64ByteJumpTablesPass(Pass):
             if size is None:
                 return None
             size *= 2 if inst.mnemonic.startswith(('ldp', 'stp')) else 1
-            return mem.disp, size
+            return offset + mem.disp, size
+
+        # This is the frozen frame-prefix rule, expressed in the coordinates
+        # of the load. The first permitted address is just past the spill.
+        def prefix_preserved(inst):
+            reads, writes = inst.regs_access()
+            names = {inst.reg_name(r) for r in reads}
+            if ('sp' in names and memory(inst) is None and inst.address != frame_setup
+                    and not any(inst.reg_name(r) == 'sp' for r in writes)):
+                encoded = int.from_bytes(inst.bytes, 'little')
+                depth = sp_offset(inst)
+                if (encoded & 0xffc003e0 != 0x910003e0 or depth is None
+                        or depth + ((encoded >> 10) & 4095) < slot + 8):
+                    return False
+            if fp_load and inst.address not in (push.address, frame_setup):
+                encoded = int.from_bytes(inst.bytes, 'little')
+                if any(aarch64_register_number(inst.reg_name(r)) == 29 for r in writes):
+                    # Only restoring the caller's FP immediately before RET
+                    # can end this frame. Its writeback is checked separately
+                    # whenever it lies on a reaching-definition path.
+                    if inst.address not in frame_pops:
+                        return False
+                if any(aarch64_register_number(name) == 29 for name in names):
+                    if encoded == 0x910003bf:  # MOV sp,x29
+                        return True
+                    ops = inst.operands
+                    if (memory(inst) is None or aarch64_register_number(inst.reg_name(ops[-1].mem.base)) != 29
+                            or any(op.type == CS_OP_REG and aarch64_register_number(inst.reg_name(op.reg)) == 29
+                                   for op in ops[:-1])):
+                        return False
+            return True
+
+        if fp_load:
+            frame_pops = set()
+            for member in members:
+                body = decoded(member)
+                if (len(body) >= 2 and int.from_bytes(body[-1].bytes, 'little') == 0xd65f03c0
+                        and int.from_bytes(body[-2].bytes, 'little') ==
+                        (0xa8c07bfd | ((-push.operands[-1].mem.disp // 8) << 15))):
+                    frame_pops.add(body[-2].address)
+            for member in sorted(members, key=lambda b:b.address):
+                for inst in decoded(member):
+                    if not prefix_preserved(inst):
+                        return None
+            if sp_offset(load) is None or sp_offset(load) > slot:
+                return None
 
         def definitions(origin, stop, begin, size):
             pending, seen, stores = [(origin, stop)], set(), set()
@@ -156,6 +230,10 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                     inst = decoded(current)[pos]
                     if 'sp' in {inst.reg_name(r) for r in inst.regs_access()[1]}:
                         return None
+                    if fp_load and inst.mnemonic in AARCH64_CALL_MNEMONICS:
+                        depth = sp_offset(inst)
+                        if depth is None or depth > begin:
+                            return None
                     span = memory(inst)
                     if span and inst.mnemonic.startswith('st') and span[0] < begin + size and begin < sum(span):
                         if span[0] > begin or sum(span) < begin + size:
@@ -184,30 +262,44 @@ class WidenAArch64ByteJumpTablesPass(Pass):
         owner, position = next(iter(stores))
         store = decoded(owner)[position]
         encoded = int.from_bytes(store.bytes, 'little')
-        if encoded & 0xffc003e0 != 0xf90003e0 or ((encoded >> 10) & 4095) * 8 != slot:
+        span = memory(store)
+        rn = (encoded >> 5) & 31
+        if span is None or rn not in ((29, 31) if fp_load else (31,)):
             return None
-        source = encoded & 31
+        if encoded & 0xffc00000 == 0xf9000000 or (allow_frame_record and encoded & 0xffe00c00 == 0xf8000000):
+            if span != (slot, 8):
+                return None
+            source = encoded & 31
+        elif allow_frame_record and encoded & 0xffc00000 == 0xa9000000 and slot in (span[0], span[0]+8):
+            source = encoded & 31 if slot == span[0] else (encoded >> 10) & 31
+            # A known store through SP+constant can overwrite the selected
+            # lane just like STR [SP,#imm]. Merely forming that address is
+            # allowed by the same frame-prefix test as for a scalar spill.
+            aliases = local_frame_accesses(members, decoded, sp_offset)
+            if definitions(block, index, slot, 8) != stores:
+                return None
+        else:
+            return None
+        if fp_load and (sp_offset(store) is None or sp_offset(store) > slot):
+            return None
         result = self._reaching_address(module, owner, position, source, decoded)
         if result is None:
             return None
         address, references, roots = result
         for member in context[0]:
             for pos, inst in enumerate(decoded(member)):
-                reads = {inst.reg_name(r) for r in inst.regs_access()[0]}
                 span = memory(inst)
-                if ('sp' in reads and span is None and inst.address != frame_setup and
-                        'sp' not in {inst.reg_name(r) for r in inst.regs_access()[1]}):
-                    encoded = int.from_bytes(inst.bytes, 'little')
-                    if (encoded & 0xffc003e0 != 0x910003e0 or
-                            ((encoded >> 10) & 4095) < slot + 8):
-                        return None
+                if not fp_load and not prefix_preserved(inst):
+                    return None
                 if span and inst.mnemonic.startswith('ld') and span[0] < slot + 8 and slot < sum(span):
                     reaching = definitions(member, pos, span[0], span[1])
                     if reaching is None:
                         return None
                     if (owner, position) in reaching:
                         encoded = int.from_bytes(inst.bytes, 'little')
-                        if reaching != stores or encoded & 0xffc003e0 != 0xf94003e0 or span != (slot, 8):
+                        scalar = (frame_reload(encoded) is not None if allow_frame_record
+                                  else encoded & 0xffc003e0 == 0xf94003e0)
+                        if reaching != stores or not scalar or span != (slot, 8):
                             return None
                         roots.add((member, pos + 1, encoded & 31))
         allowed.add((owner, position, source))
@@ -254,7 +346,7 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                         return None
                 elif inst.mnemonic == 'adr' and word & 31 == register and address is not None:
                     pass
-                elif spills is not None and inst.mnemonic == 'ldr':
+                elif spills is not None and (inst.mnemonic == 'ldr' or (allow_frame_record and inst.mnemonic == 'ldur')):
                     spilled = self._spilled_address(module, current, position, register, decoded, spills,
                                                     allow_frame_record=allow_frame_record)
                     if spilled is None:
@@ -545,8 +637,8 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                     return None
                 index_register = (word >> 16) & 31
                 copied_word = True
-            elif allow_stack_reload and word & 0xffc003ff == (0xf94003e0 | table_register):
-                # LDR Xt,[SP,#imm] without writeback preserves the index.
+            elif allow_stack_reload and word & 31 == table_register and frame_reload(word) is not None:
+                # A fixed SP or FP reload without writeback preserves the index.
                 # The separate reaching-address proof must check the slot.
                 continue
             elif (inst.mnemonic not in ('nop', 'adr', 'adrp', 'add', 'mov', 'movk', 'movn', 'movz')

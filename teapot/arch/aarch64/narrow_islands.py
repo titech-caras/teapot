@@ -3,7 +3,11 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 import gtirb
+from capstone import CS_GRP_CALL, CS_GRP_JUMP, CS_GRP_RET
+from gtirb_capstone.instructions import GtirbInstructionDecoder
+from gtirb_functions import Function
 from gtirb_rewriting import Pass, Patch, patch_constraints
+from gtirb_rewriting._modify import make_modify_cache, split_block
 from gtirb_rewriting._modify.edit import edit_byte_interval
 
 from teapot.arch.aarch64.narrow_lookup import original_lookups
@@ -22,6 +26,12 @@ class Table:
     original_bytes: bytes
 
 
+@dataclass(frozen=True)
+class _Interior:
+    owner: gtirb.CodeBlock
+    address: int
+
+
 class NarrowTableIslands(Pass):
     def __init__(self, markers):
         self.markers = tuple(markers)
@@ -38,6 +48,35 @@ class NarrowTableIslands(Pass):
                 table = str(error)
             snapshots.append((lookup, table))
         return snapshots
+
+    @staticmethod
+    def _interior(module, dispatch, destination, widening):
+        owners = [b for b in module.byte_blocks_on(destination) if b.size]
+        if len(owners) != 1 or not isinstance(owners[0], gtirb.CodeBlock):
+            return None
+        owner, = owners
+        if (owner is dispatch or owner.section is not dispatch.section or
+                gtirb.Section.Flag.Executable not in owner.section.flags or
+                destination % 4 or owner.address % 4 or not owner.address < destination < owner.address + owner.size):
+            return None
+        context = widening._function(module, dispatch)
+        if context is None or owner not in context[0] or widening._function(module, owner) != context:
+            return None
+        body = tuple(GtirbInstructionDecoder(module.isa).get_instructions(owner))
+        if (len(body) * 4 != owner.size or
+                any(i.size != 4 or i.address != owner.address + 4 * n for n, i in enumerate(body)) or
+                any(i.group(CS_GRP_CALL) or i.group(CS_GRP_JUMP) or i.group(CS_GRP_RET) for i in body[:-1])):
+            return None
+        # A plain register-copy / ordinary store prefix has a self-contained
+        # fallthrough. Do not cut a relocation-bearing or coupled sequence.
+        cut_offset = destination - owner.address
+        prefix = body[:cut_offset // 4]
+        if any(i.mnemonic not in ('mov', 'str', 'strb', 'strh', 'stur', 'sturb', 'sturh', 'nop') for i in prefix):
+            return None
+        relocations = owner.byte_interval.symbolic_expressions
+        if any(pos in relocations for pos in range(owner.offset, owner.offset + cut_offset + 4)):
+            return None
+        return _Interior(owner, destination)
 
     @staticmethod
     def _original_table(module, lookup, widening):
@@ -60,7 +99,10 @@ class NarrowTableIslands(Pass):
             value = int.from_bytes(interval.contents[pos:pos+width], 'little', signed=lookup.signed)
             destination = symbol_address(lookup.base) + 4 * value
             blocks = [b for b in module.code_blocks_at(destination) if b.size]
-            if len(blocks) != 1:
+            target = blocks[0] if len(blocks) == 1 else None
+            if not blocks:
+                target = NarrowTableIslands._interior(module, lookup.dispatch, destination, widening)
+            if target is None:
                 raise ValueError(f'entry {i} does not resolve to an original block start ({destination:#x})')
             expr = interval.symbolic_expressions.get(pos)
             if expr is not None:
@@ -75,7 +117,7 @@ class NarrowTableIslands(Pass):
                         pos, expr, {})
                     if repaired is None or symbol_address(repaired.symbol1) != destination:
                         raise ValueError(f'entry {i} conflicts with its original extension')
-            targets.append(blocks[0])
+            targets.append(target)
         for pos, expr in interval.symbolic_expressions.items():
             if pos >= offset + size:
                 continue
@@ -92,9 +134,26 @@ class NarrowTableIslands(Pass):
             raise ValueError('reserved narrow table island symbol already exists: ' + name)
         return gtirb.Symbol(name, payload=block, module=module)
 
+    def _split_targets(self, module, cuts, dispatches, widening):
+        if not cuts:
+            return {}
+        for cut, dispatch in cuts.items():
+            if (cut.owner in dispatches or
+                    self._interior(module, dispatch, cut.address, widening) != cut):
+                raise ValueError(f'AArch64 narrow table refused: unstable interior target {cut.address:#x}')
+        resolved = {}
+        with make_modify_cache(module, Function.build_functions(module)) as cache:
+            # Later cuts leave the original prefix in place for earlier ones.
+            for cut in sorted(cuts, key=lambda c: c.address, reverse=True):
+                _, tail, _ = split_block(cache, cut.owner, cut.address - cut.owner.address)
+                resolved[cut] = tail
+        return resolved
+
     def prepare(self, module, snapshots, widening):
         retained = defaultdict(list)
+        dispatches = set()
         for lookup, table in snapshots:
+            dispatches.add(lookup.dispatch)
             pos = lookup.dispatch.offset + lookup.load_offset
             word = int.from_bytes(lookup.dispatch.byte_interval.contents[pos:pos+4], 'little')
             if word & 0xffe00c00 == 0xb8600800:
@@ -103,10 +162,10 @@ class NarrowTableIslands(Pass):
                 raise ValueError(f'AArch64 narrow table refused at lookup {lookup.load:#x}: {table}')
             retained[table.start].append((lookup, table))
 
-        records, redirects = [], []
-        destinations = {}
+        plans = []
+        extents = {}
         claimed = set()
-        added_edges = []
+        cuts = {}
         for start, items in sorted(retained.items()):
             lookup, table = items[0]
             if any(other.targets != table.targets or other.width != table.width or
@@ -130,20 +189,40 @@ class NarrowTableIslands(Pass):
             # The independent arithmetic origin can fall inside a stub. No
             # control-flow symbol or fallthrough ever names this virtual origin.
             origin = max(0, 3 * (len(distinct)-1) - hi)
-            private = self._label(module, 'origin', f'{start:x}', table.owner)
-            for item, _ in items:
-                redirects.append((item, private, signed_layout))
             interval = table.owner.byte_interval
             begin = table.owner.offset + table.displacement
             if bytes(interval.contents[begin:begin+len(table.original_bytes)]) != table.original_bytes:
                 raise ValueError(f'AArch64 narrow table refused at {start:#x}: entry bytes moved ambiguously')
-            fields = []
+            end = begin + len(table.original_bytes)
+            if any(begin < upper and lower < end for lower, upper in extents.get(interval, ())):
+                raise ValueError(f'AArch64 narrow table refused at {start:#x}: overlapping tables')
+            extents.setdefault(interval, []).append((begin, end))
             for i, target in enumerate(table.targets):
-                pos = begin + i * table.width
-                key = interval, pos
-                if key in claimed:
-                    raise ValueError(f'AArch64 narrow table refused at {start:#x}: overlapping tables')
+                key = interval, begin + i * table.width
                 claimed.add(key)
+                if isinstance(target, _Interior):
+                    cuts[target] = lookup.dispatch
+            plans.append((start, items, table, begin, signed_layout, origin))
+
+        # Preflight every residual run before changing the CFG or a field.
+        for run in widening._tables(module).values():
+            for pos, _ in run['entries']:
+                if (run['interval'],pos) not in claimed:
+                    raise ValueError(f'AArch64 narrow table refused at {run["interval"].address+pos:#x}: '
+                                     'no proved bounded lookup covers this field')
+        resolved = self._split_targets(module, cuts, dispatches, widening)
+        records, redirects, added_edges = [], [], []
+        destinations = {}
+        for start, items, table, begin, signed_layout, origin in plans:
+            interval = table.owner.byte_interval
+            private = self._label(module, 'origin', f'{start:x}', table.owner)
+            redirects.extend((item, private, signed_layout) for item, _ in items)
+            targets = tuple(resolved.get(t, t) for t in table.targets)
+            distinct = list(dict.fromkeys(targets))
+            fields = []
+            for i, target in enumerate(targets):
+                pos = begin+i*table.width
+                key = interval,pos
                 if target not in destinations:
                     destinations[target] = self._label(module, 'body', target.uuid.hex, target)
                 symbol = destinations[target]
@@ -158,13 +237,6 @@ class NarrowTableIslands(Pass):
                        e.label.type == gtirb.Edge.Type.Branch and not e.label.direct}
                 added_edges.extend((item.dispatch,t) for t in distinct if t not in old)
 
-        # Account for every residual scaled field, including those that had no
-        # recognized consumer. A symbolic run alone does not prove an extent.
-        for run in widening._tables(module).values():
-            for pos, _ in run['entries']:
-                if (run['interval'],pos) not in claimed:
-                    raise ValueError(f'AArch64 narrow table refused at {run["interval"].address+pos:#x}: '
-                                     'no proved bounded lookup covers this field')
         if not records:
             return
 
