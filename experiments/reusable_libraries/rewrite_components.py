@@ -37,11 +37,32 @@ from teapot.configs.blacklist import is_blacklisted_function_name
 from teapot.configs.runtime import ROB_LEN, SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.arch import get_arch, module_isa_name
+from teapot.arch.aarch64.spec_table_spills import OPTION as SPILL_OPTION, RECEIPT as SPILL_RECEIPT
+from teapot.arch.aarch64.spec_table_spills import SpecTableSpills, SpillSite, warn_used_table
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
 from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
 from experiments.reusable_libraries.targets import (
     for_machine, mode_for, mode_metadata, target_for, MODES, TARGET_IDENTIFICATIONS)
+
+
+# Each authorization is for one original ELF and named instruction addresses.
+SPEC_SPILL_SITES = {
+    '1998cc6bf416957bbf2b0a0e17803ee3304ac2bf8b8afffdd8f4d88a1ea77ad2': (
+        SpillSite(lookup=0x8e1928, store=0x8e18a4, table=0xbd18cc),),
+}
+
+
+def approved_spill_sites(item, lookups, islands):
+    if not lookups or item['role'] != 'executable':
+        return ()
+    if not islands or item['machine'] != 'EM_AARCH64':
+        raise ValueError(f'{SPILL_OPTION} requires AArch64 narrow-table islands')
+    allowed = {s.lookup: s for s in SPEC_SPILL_SITES.get(item['sha256'], ())}
+    missing = set(lookups) - allowed.keys()
+    if missing:
+        raise ValueError(f'{SPILL_OPTION}: lookup {min(missing):#x} is not authorized for ELF SHA-256 {item["sha256"]}')
+    return tuple(allowed[pc] for pc in sorted(set(lookups)))
 
 
 def require(condition, *message):
@@ -56,6 +77,33 @@ def sha(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def bind_spill_input(item, lifted, module, sites, receipt):
+    """Bind the inspected ELF to the actual lifted instruction and table bytes."""
+    if not sites:
+        return None
+    require(sha(item['path']) == item['sha256'], 'SPEC spill executable changed after inspection')
+    sections = set()
+    for site in sites:
+        for address in (site.lookup, site.store, site.table):
+            intervals = list(module.byte_intervals_on(address))
+            require(len(intervals) == 1, f'SPEC spill address {address:#x} has no unique lift interval')
+            sections.add(intervals[0].section)
+    with Path(item['path']).open('rb') as stream:
+        elf = ELFFile(stream)
+        for section in sections:
+            original = elf.get_section_by_name(section.name)
+            require(original is not None, f'SPEC spill section {section.name} is absent from the executable')
+            contents = original.data()
+            for interval in section.byte_intervals:
+                require(interval.address is not None, 'unaddressed input interval for a listed SPEC spill')
+                off = interval.address - original['sh_addr']
+                size = len(interval.contents)
+                require(0 <= off <= len(contents) - size and
+                        memoryview(contents)[off:off+size] == interval.contents,
+                        f'SPEC spill lift differs from the authorized ELF in {section.name} at {interval.address:#x}')
+    return SpecTableSpills(item['sha256'], sha(lifted), sites, receipt)
 
 
 def dump(path, value):
@@ -320,6 +368,9 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     module = ir.modules[0]
     isa, target = for_machine(item['machine'])
     require(module_isa_name(module) == isa, 'check failed: module_isa_name(module) == isa')
+    sites = approved_spill_sites(item, getattr(args, 'spec_assume_untouched_table_spill', ()),
+                                 getattr(args, 'aarch64_narrow_table_islands', False))
+    approval = bind_spill_input(item, lifted, module, sites, directory / SPILL_RECEIPT)
     pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
     converter.validate_frontend_diagnostics(module, item,
         (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
@@ -367,7 +418,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
                        if isinstance(symbol.referent, gtirb.CodeBlock)]
         if len(definitions) != 1 or definitions[0].referent.section.name != ".text":
             raise RuntimeError("selected export is not a uniquely recovered .text entry: " + name)
-    context = LinkedComponent(component_id, selected_symbols, own_exports)
+    context = LinkedComponent(component_id, selected_symbols, own_exports, spec_table_spills=approval)
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
@@ -438,6 +489,8 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     recorded = ["key.json", "lift.gtirb", instrumented.name, "raw.S", "component.o",
                 "selected-version-bindings.json", "compaction.json",
                 "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json"]
+    if approval:
+        recorded.append(SPILL_RECEIPT)
     if expression_sidecar is not None:
         recorded += [expression_sidecar.name, "printer-input.json"]
     if instrumented.with_suffix('.payload').exists():
@@ -503,6 +556,10 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
                 "executable_interpositions": sorted(item.get('executable_interpositions', ())),
                 "executable_weak_callbacks": sorted(item.get('executable_weak_callbacks', ())),
                 "role": item["role"], "priority": priority, "context": context}
+    sites = approved_spill_sites(item, getattr(args, 'spec_assume_untouched_table_spill', ()),
+                                 getattr(args, 'aarch64_narrow_table_islands', False))
+    if sites:
+        key_data['spec_untouched_table_spills'] = [asdict(s) for s in sites]
     key_data = json.loads(json.dumps(key_data, sort_keys=True))
     key = hashlib.sha256(json.dumps(key_data, sort_keys=True).encode()).hexdigest()
     entry = args.cache / key
@@ -523,6 +580,8 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
             fcntl.flock(lock, fcntl.LOCK_SH)
         require(json.loads((entry / "key.json").read_text()) == key_data, "cache key mismatch")
         result = json.loads((entry / "component.json").read_text())
+        if sites:
+            require(SPILL_RECEIPT in result['files'], 'cached SPEC spill assumption receipt is missing')
         require(result.get("allow_runtime_symbol_lookup", False) is context["allow_runtime_symbol_lookup"],
                 "component runtime-lookup policy mismatch")
         # Covered and uncovered objects are never interchangeable.
@@ -578,6 +637,8 @@ def main():
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
                         help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
+    parser.add_argument(SPILL_OPTION, metavar='LOOKUP', action='append', type=lambda addr: int(addr, 0),
+                        help='SPEC only: assume the spilled address at a listed lookup in its authorized ELF is untouched')
     args = parser.parse_args()
     if not 1 <= args.jobs <= 8:
         parser.error("--jobs must be 1..8")
@@ -619,6 +680,7 @@ def main():
         conversion_options['riscv_profile'] = args.riscv_profile
     executable = converter.inspect(args.executable, "executable", **conversion_options)
     isa, target = for_machine(executable['machine'])
+    approved_spill_sites(executable, args.spec_assume_untouched_table_spill, args.aarch64_narrow_table_islands)
     if isa == 'RISCV64':
         from teapot.riscv_profile import final_link_flags
     if args.riscv_profile == 'lp64-pure':
@@ -679,6 +741,12 @@ def main():
     libraries = [cached_component(args, converter, item, context, selected_symbols,
                                   100 + order.index(item["soname"])) for item in selected]
     components = [cached_component(args, converter, executable, context, selected_symbols, 0)] + libraries
+    if args.spec_assume_untouched_table_spill:
+        receipt = Path(components[0]['cache_path']) / SPILL_RECEIPT
+        shutil.copyfile(receipt, args.out / SPILL_RECEIPT)
+        if components[0]['cache_hit']:
+            for row in json.loads(receipt.read_text())['tables']:
+                warn_used_table(row)
     link_support = []
     if args.preserve_selected_lifecycle:
         objects = [Path(component["cache_path"]) / "component.o" for component in components]

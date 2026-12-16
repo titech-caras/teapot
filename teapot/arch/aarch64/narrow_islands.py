@@ -1,6 +1,6 @@
 """Keep the original load width and dispatch through compact, marked branch islands."""
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import gtirb
 from capstone import CS_GRP_CALL, CS_GRP_JUMP, CS_GRP_RET
@@ -12,6 +12,7 @@ from gtirb_rewriting._modify.edit import edit_byte_interval
 
 from teapot.arch.aarch64.narrow_lookup import original_lookups
 from teapot.arch.aarch64.narrow_table_audit import add_narrow_table_audit
+from teapot.arch.aarch64.spec_table_spills import verify_spill
 from teapot.utils.misc import symbol_address
 
 
@@ -24,6 +25,7 @@ class Table:
     base: gtirb.Symbol
     targets: tuple
     original_bytes: bytes
+    spill_use: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -33,20 +35,35 @@ class _Interior:
 
 
 class NarrowTableIslands(Pass):
-    def __init__(self, markers):
+    def __init__(self, markers, *, spec_spills=None):
         self.markers = tuple(markers)
+        self.spec_spills = spec_spills
         self.insertions = []
         self.groups = []
         self.raw_count = 0
 
     def snapshot(self, module, widening):
         snapshots = []
+        requested = {s.lookup: s for s in self.spec_spills.sites} if self.spec_spills else {}
         for lookup in original_lookups(module, widening):
+            site = requested.pop(lookup.load, None)
             try:
-                table = self._original_table(module, lookup, widening)
+                if site and lookup.table is None:
+                    # The listed value supplies possible successors. Accept it only if
+                    # a single checked store supplies that same address on their paths.
+                    candidate = replace(lookup, table=site.table)
+                    table = self._original_table(module, candidate, widening)
+                    table.spill_use = verify_spill(module, widening, candidate, table, site)
+                    lookup = candidate
+                else:
+                    if site and site.table != lookup.table:
+                        raise ValueError('proved table address differs from the listed SPEC table')
+                    table = self._original_table(module, lookup, widening)
             except ValueError as error:
                 table = str(error)
             snapshots.append((lookup, table))
+        if requested:
+            raise ValueError(f'listed SPEC table lookup {min(requested):#x} was not found in the lift')
         return snapshots
 
     @staticmethod
@@ -238,6 +255,8 @@ class NarrowTableIslands(Pass):
                 added_edges.extend((item.dispatch,t) for t in distinct if t not in old)
 
         if not records:
+            if self.spec_spills:
+                self.spec_spills.publish(())
             return
 
         self.anchors = add_narrow_table_audit(module, records, island_markers=self.markers)
@@ -258,6 +277,9 @@ class NarrowTableIslands(Pass):
                 # GCC may keep the original base register live in a case. Its
                 # value is independent of the private origin used by ADD.
                 self.insertions.append((block, item.add_offset+4, item.base_reg, item.base))
+        if self.spec_spills:
+            self.spec_spills.publish([t.spill_use for items in retained.values()
+                                      for _, t in items if t.spill_use is not None])
         print(f'[teapot] planned {len(self.groups)} AArch64 narrow tables, {len(claimed)} fields '
               f'({self.raw_count} recovered from original bytes)', flush=True)
 

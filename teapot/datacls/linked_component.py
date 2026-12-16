@@ -6,9 +6,12 @@ named provider, and define the bounds/coverage offsets in the final link.
 """
 from dataclasses import dataclass
 import re
-from typing import FrozenSet
+from typing import FrozenSet, Optional, TYPE_CHECKING
 
 import gtirb
+
+if TYPE_CHECKING:
+    from teapot.arch.aarch64.spec_table_spills import SpecTableSpills
 
 
 @dataclass(frozen=True)
@@ -16,6 +19,7 @@ class LinkedComponent:
     component_id: str
     linked_function_symbols: FrozenSet[str]
     exported_function_symbols: FrozenSet[str]
+    spec_table_spills: Optional["SpecTableSpills"] = None
 
     def __post_init__(self):
         if not re.fullmatch(r"[0-9a-f]{16,64}", self.component_id):

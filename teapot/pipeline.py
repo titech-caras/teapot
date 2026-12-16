@@ -260,7 +260,9 @@ class TeapotPipeline:
             if self.arch.name != 'aarch64':
                 raise ValueError('--aarch64-narrow-table-islands requires AArch64')
             from teapot.arch.aarch64.narrow_islands import NarrowTableIslands
-            self.narrow_table_islands = NarrowTableIslands(self.arch.MAGIC_WORDS)
+            self.narrow_table_islands = NarrowTableIslands(
+                self.arch.MAGIC_WORDS,
+                spec_spills=self.linked_component.spec_table_spills if self.linked_component else None)
             object.__setattr__(self.arch, "narrow_table_islands", self.narrow_table_islands)
         object.__setattr__(self.arch, "assume_private_jump_tables", self.options.assume_private_jump_tables)
         object.__setattr__(self.arch, "hashed_nested", self.options.nested_policy == "hashed")
