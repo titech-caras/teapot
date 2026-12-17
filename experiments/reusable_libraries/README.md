@@ -153,14 +153,14 @@ dynamic exports against the admission record:
 PYTHONPATH=. python3 -m tools.sharedlib.validate_linked --inputs OUT/inputs.json FINAL_ELF
 ```
 
-For a software AArch64 component link where a native libcheckpoint branch
+For a software AArch64 LLD component link where a native libcheckpoint branch
 cannot reach the far end of normal instrumented code, add
 `-Wl,-T,/path/to/teapot/scripts/AArch64RuntimeAfterNormal.ld` after
-`-Wl,-T,OUT/layout.ld`. This places the extracted runtime archive's
-`.text` and `.text.*` input sections directly after `.teapot_component_text`,
-outside the normal and transient instrumented ranges. The same component
-objects and runtime can be relinked. Run the linked validator on each
-result to check all transfers for that layout.
+`-Wl,-T,OUT/layout.ld`. It places ordinary `.text`, including the runtime
+and its native helpers, between `.teapot_component_text` and
+`.teapot_transient`. The generated boundary symbols still enclose their
+respective instrumented sections. Relink the existing objects and run
+the linked validator on each result to check that layout.
 
 Both RV profiles use `-Wl,--no-relax` at the owned instrumented final
 compiler-driver link; pure also uses `-Wl,-z,separate-code`. These are plain

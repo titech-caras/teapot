@@ -36,11 +36,11 @@ class RuntimeLinkLayoutTests(unittest.TestCase):
                 .text
                 .global _start
                 _start:
-                    bl other_native
                     bl probe
                     mov x8,#93
                     svc #0
                 .section .teapot_component_text,"ax",%progbits
+                    .space 0x8001000
                 .global callback
                 callback:
                     mrs x9,nzcv
@@ -66,6 +66,7 @@ class RuntimeLinkLayoutTests(unittest.TestCase):
                     mov x16,#117
                     mov x17,#93
                     cmp xzr,xzr
+                    bl other_native
                 call_site:
                     bl callback
                     ldp x29,x30,[sp],#16
@@ -73,29 +74,28 @@ class RuntimeLinkLayoutTests(unittest.TestCase):
             ''')
             assemble('other', '.text\n.global other_native\nother_native: ret\n')
             command(AR, 'rcs', 'libcheckpoint.a', 'runtime.o')
-            command(AR, 'rcs', 'otherlibcheckpoint.a', 'other.o')
+            command(AR, 'rcs', 'libsupport.a', 'other.o')
             (root / 'layout.ld').write_text(component_layout([]))
-            # Set a distant VMA without filling an object with 128 MiB of padding.
-            (root / 'distance.ld').write_text(
-                'SECTIONS { .gap 0x9000000 : { BYTE(0) } } INSERT BEFORE .teapot_component_text;\n')
 
-            for fixed, archive in [(False, root / 'libcheckpoint.a'), (True, root / 'libcheckpoint.a'),
-                                   (True, 'libcheckpoint.a')]:
-                with self.subTest(fixed=fixed, archive=str(archive)):
+            for fixed in (False, True):
+                with self.subTest(fixed=fixed):
                     extra = ['-T', SCRIPT] if fixed else []
                     command(LLD, '--threads=1', '--emit-relocs', '-e', '_start', '-T', 'layout.ld',
-                            '-T', 'distance.ld', *extra, 'program.o', root / 'otherlibcheckpoint.a',
-                            archive, '-o', 'test')
+                            *extra, 'program.o', 'libcheckpoint.a', 'libsupport.a', '-o', 'test')
                     with (root / 'test').open('rb') as stream:
                         elf = ELFFile(stream)
                         syms = elf.get_section_by_name('.symtab')
                         call, = syms.get_symbol_by_name('call_site')
                         target, = syms.get_symbol_by_name('callback')
                         control, = syms.get_symbol_by_name('other_native')
-                        self.assertEqual(elf.get_section(control['st_shndx']).name, '.text')
                         section = elf.get_section(call['st_shndx'])
+                        self.assertEqual(section.name, '.text')
+                        self.assertEqual(control['st_shndx'], call['st_shndx'])
                         if fixed:
-                            self.assertEqual(section.name, '.text.teapot_runtime')
+                            normal_end, = syms.get_symbol_by_name('__teapot_linked_normal_end')
+                            transient_start, = syms.get_symbol_by_name('__teapot_linked_transient_start')
+                            self.assertLessEqual(normal_end['st_value'], section['sh_addr'])
+                            self.assertLessEqual(section['sh_addr'] + section['sh_size'], transient_start['st_value'])
                             offset = call['st_value'] - section['sh_addr']
                             word = int.from_bytes(section.data()[offset:offset+4], 'little')
                             distance = target['st_value'] - call['st_value']
@@ -103,7 +103,6 @@ class RuntimeLinkLayoutTests(unittest.TestCase):
                             self.assertEqual(word, 0x94000000 | ((distance // 4) & 0x3ffffff))
                             self.assertEqual(audit_transfers(elf)['internal_branches'], 1)
                         else:
-                            self.assertEqual(section.name, '.text')
                             self.assertGreaterEqual(target['st_value'] - call['st_value'], 1 << 27)
                             with self.assertRaisesRegex(ValueError, '1 AArch64 veneer paths'):
                                 audit_transfers(elf)
