@@ -549,6 +549,8 @@ class _Recovery:
             owner = next(b for b in self.module.code_blocks_on(address) if b.size and b in members)
             if owner.address != address:
                 split_block(self.modify_cache(owner.section), owner, address - owner.address)
+                # The decoder caches by UUID, which the shortened first half keeps.
+                getattr(self.decoder, "cache", {}).pop(owner.uuid, None)
                 self._decoded.clear()
                 self.split += 1
         if self.split:
