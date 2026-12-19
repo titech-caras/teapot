@@ -310,6 +310,30 @@ class Dest32PathTests(unittest.TestCase):
         with self.assertRaisesRegex(UnrecoverableJumpTable, "unresolved indirect jump at 0x102c"):
             self.recover(module)
 
+    def page_fixture(self, offset):
+        """x25 holds the page of .L_9010 from before the loop; case 0 loads through it with a number the lift
+        left raw (it could not tie the LDR to its ADRP across the raw dispatch)."""
+        spec, edges, table = self.loop_spec()
+        spec[0] = ["adrp x24, 0\nadd x24, x24, #0\nadrp x25, 0\nmov w0, wzr"]
+        spec[3] = [f"ldr x8, [x25, #{offset}]", ("b", 1)]
+        module, blocks, tables, _ = self.build(spec, edges, table)
+        data = gtirb.ByteInterval(address=0x9000, contents=bytes(0x20), section=tables[0].byte_interval.section)
+        target = gtirb.Symbol(".L_9010", payload=gtirb.DataBlock(offset=0x10, size=8, byte_interval=data),
+                              module=module)
+        blocks[0].byte_interval.symbolic_expressions[blocks[0].offset + 8] = gtirb.SymAddrConst(0, target)
+        return module, blocks
+
+    def test_raw_lo12_operand_reached_through_a_case_is_bound(self):
+        module, blocks = self.page_fixture(0x10)
+        self.assertEqual(self.recover(module), 1)
+        expression = blocks[3].byte_interval.symbolic_expressions[blocks[3].offset]
+        self.assertEqual((expression.symbol.name, expression.offset, expression.attributes), (".L_9010", 0, {LO12}))
+
+    def test_raw_page_operand_that_is_not_the_pages_lo12_refuses(self):
+        module, _ = self.page_fixture(0x18)
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "is not bound to its ADRP and cannot be bound"):
+            self.recover(module)
+
     def index(self, copy):
         # 0 guard: cmp w28, #2; b.hi 4   1 parent: <copy>; adrp/add x13   2 dispatch on x11   3 case   4 default
         spec = [["mov w0, wzr\ncmp w28, #2", ("b.cond", HI, 4)],

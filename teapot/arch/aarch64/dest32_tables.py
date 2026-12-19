@@ -55,7 +55,7 @@ import contextlib
 from typing import Optional
 
 import gtirb
-from capstone import CS_OP_REG
+from capstone import CS_OP_MEM, CS_OP_REG
 from gtirb_functions import Function
 from gtirb_rewriting._adt import BlockOrdering
 from gtirb_rewriting._modify import split_block
@@ -215,6 +215,47 @@ class _TableAddresses:
             for number in _killed(inst):
                 state.pop(number, None)
             if value is not None and word & 31 != 31:
+                state[word & 31] = value
+        return state
+
+
+class _PageBases:
+    """Which ADRP pages (symbol, offset) each register may hold on some path, over one function. The lift binds a
+    :lo12: operand to its ADRP only along the paths it knows, so in a function whose table it left raw, an operand
+    reached through a case keeps its original number; such an operand is found here."""
+
+    def __init__(self, recovery, function, unknown):
+        self.recovery = recovery
+        members = recovery.members(function)
+        self.entry = {block: {} for block in unknown}
+        work = sorted(unknown, key=lambda b: b.address)
+        while work:
+            block = work.pop()
+            state = self.after(block)
+            for edge in block.outgoing_edges:
+                target = edge.target
+                if edge.label.type not in _INTRA or target not in members or target in unknown:
+                    continue
+                old = self.entry.get(target)
+                new = dict(state) if old is None else {
+                    r: old.get(r, frozenset()) | state.get(r, frozenset()) for r in set(old) | set(state)}
+                if old is None or new != old:
+                    self.entry[target] = new
+                    work.append(target)
+
+    def after(self, block, stop=None):
+        state = dict(self.entry.get(block) or {})
+        for inst in self.recovery.decoded(block)[:stop]:
+            word, value = _word(inst), None
+            if word & 0x9f000000 == 0x90000000:  # ADRP Xd, symbol
+                expression = self.recovery._expression(block, inst)
+                if isinstance(expression, gtirb.SymAddrConst) and not expression.attributes:
+                    value = frozenset({(expression.symbol, expression.offset)})
+            elif word & 0xffe0ffe0 == 0xaa0003e0:  # MOV Xd, Xm
+                value = state.get((word >> 16) & 31)
+            for number in _killed(inst):
+                state.pop(number, None)
+            if value and word & 31 != 31:
                 state[word & 31] = value
         return state
 
@@ -612,6 +653,48 @@ class _Recovery:
             if self.index_bound(dispatch, shape[3], strict=True) != count:
                 self.refuse(dispatch, "the bound changed once the function's tables were recovered")
 
+    def bind_page_offsets(self):
+        """Symbolize the :lo12: operands the lift left as numbers in functions with a recovered table: an LDR/STR
+        (unsigned offset) or ADD whose base holds the same ADRP page (symbol S + k) on every path and whose
+        offset is the low 12 bits of S + k becomes :lo12:S+k. Any other unsymbolized use of a register that may
+        hold a page is refused: its offset would be stale once data moves."""
+        bound = 0
+        for dispatch in {self.function_of[d]: d for d, _, _ in self.recovered}.values():
+            members = self.members(self.function_of[dispatch])
+            must = self.analysis(dispatch, True)
+            may = _PageBases(self, self.function_of[dispatch], must.unknown)
+            for block in sorted(members, key=lambda b: b.address):
+                instructions = self.decoded(block)
+                if block not in may.entry:
+                    continue
+                if 4 * len(instructions) != block.size:
+                    self.refuse(dispatch, f"the decoder cannot read all of the block at {block.address:#x}")
+                for position, inst in enumerate(instructions):
+                    if self._expression(block, inst) is not None:
+                        continue
+                    word = _word(inst)
+                    uses = [(aarch64_register_number(inst.reg_name(op.mem.base)), op.mem.disp)
+                            for op in inst.operands if op.type == CS_OP_MEM and op.mem.base]
+                    if word & 0xffc00000 == 0x91000000:  # ADD Xd, Xn, #imm12
+                        uses.append(((word >> 5) & 31, (word >> 10) & 4095))
+                    pages = [(reg, offset, may.after(block, position).get(reg)) for reg, offset in uses]
+                    pages = [(reg, offset, page) for reg, offset, page in pages if page]
+                    if not pages:
+                        continue
+                    # LDR/STR (unsigned immediate) or ADD (immediate): the forms a :lo12: operand takes.
+                    reg, offset, page = pages[0]
+                    value = must.after(block, position).get(reg)
+                    lo12 = (len(page) == 1 and value is not None and value[0] == "page" and not value[1].at_end and
+                            (symbol_address(value[1]) + value[2]) & 4095)
+                    if (len(pages) != 1 or not (word & 0x3b000000 == 0x39000000 or word & 0xffc00000 == 0x91000000)
+                            or lo12 is False or lo12 != offset):
+                        self.refuse(dispatch, f"the :lo12: operand at {inst.address:#x} ({inst.mnemonic} {inst.op_str}) "
+                                              "is not bound to its ADRP and cannot be bound")
+                    block.byte_interval.symbolic_expressions[block.offset + inst.address - block.address] = \
+                        gtirb.SymAddrConst(value[2], value[1], {_LO12})
+                    bound += 1
+        return bound
+
 
 def recover_dest32_tables(module: gtirb.Module, decoder) -> int:
     """Symbolize every LLVM 32-bit AArch64 jump table the lift left raw; refuse unprovable ones."""
@@ -640,6 +723,9 @@ def recover_dest32_tables(module: gtirb.Module, decoder) -> int:
                 if refusals:
                     raise refusals[0]
                 recovery.verify()
+                bound = recovery.bind_page_offsets()
+                if bound:
+                    print(f"[teapot] AArch64 :lo12: operands bound across recovered tables: {bound}", flush=True)
                 return recovered
     finally:
         recovery.close()
