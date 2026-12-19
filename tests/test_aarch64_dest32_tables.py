@@ -1,7 +1,11 @@
 """LLVM's uncompressed AArch64 jump tables (adr xB, . ; ldrsw ; add ; br) that the lift leaves raw are
 recovered before any pass, or the rewrite is refused (Defect A of the 12-09 build pilot: the rewritten
 BR landed at anchor + stale offset and entered the transient copy at depth 0)."""
+import shutil
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 import gtirb
 from gtirb_functions import Function
@@ -9,6 +13,7 @@ from gtirb_functions import Function
 from teapot.arch import AArch64Architecture
 from gtirb_rewriting import Assembler, X86Syntax
 
+from teapot.arch.aarch64 import dest32_tables as dest32
 from teapot.arch.aarch64.dest32_tables import UnrecoverableJumpTable, recover_dest32_tables
 from teapot.passes.common.canary_slot_analysis import CanarySlotAnalysis, UnsupportedCanarySlot
 from teapot.utils.decoder import CachedGtirbInstructionDecoder
@@ -339,6 +344,39 @@ class Dest32PathTests(unittest.TestCase):
         gtirb.Symbol(".L_8003", payload=second, module=module)
         with self.assertRaisesRegex(UnrecoverableJumpTable, "another object starts inside the table"):
             self.recover(module)
+
+
+class Dest32ClangFixtureTests(unittest.TestCase):
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("clang", "ddisasm")), "clang and ddisasm required")
+    def test_clang_interpreter_loop(self):
+        """fixtures/dest32_interp.c, compiled by Clang 18 for AArch64: a switch in a loop whose table address is
+        set up before the loop (not in the dispatch's parent) and whose index is zero-extended after its bound
+        check (`mov w8, w8`); ddb8655 refused it."""
+        with tempfile.TemporaryDirectory() as root:
+            library, lift = Path(root) / "libinterp.so", Path(root) / "libinterp.gtirb"
+            for command in (["clang", "--target=aarch64-linux-gnu", "-O3", "-fPIC", "-shared", "-nostdlib",
+                             str(Path(__file__).parent / "fixtures/dest32_interp.c"), "-o", str(library)],
+                            ["ddisasm", str(library), "--ir", str(lift), "-j", "1"]):
+                subprocess.run(command, check=True, capture_output=True)
+            module = gtirb.IR.load_protobuf(str(lift)).modules[0]
+            decoder = CachedGtirbInstructionDecoder(module.isa)
+            dispatch = next(b for b in module.code_blocks if b.size and dest32._anchor_shape(
+                tuple(decoder.get_instructions(b))))
+            # The ddb8655 rule looked for the ADRP/ADD in the parent block only: here it is not there.
+            table_reg = (dest32._word(list(decoder.get_instructions(dispatch))[1]) >> 5) & 31
+            parent = dest32._single_fallthrough_parent(dispatch)
+            self.assertFalse(parent and any(dest32._writes(i, table_reg) for i in decoder.get_instructions(parent)))
+            raw = {data: bytes(data.contents) for data in module.data_blocks}
+            self.assertEqual(recover_dest32_tables(module, decoder), 1)
+            expressions = [(interval, offset, expression) for interval in module.byte_intervals
+                           for offset, expression in interval.symbolic_expressions.items()
+                           if isinstance(expression, gtirb.SymAddrAddr) and expression.symbol2.referent is dispatch]
+            self.assertEqual(len(expressions), 17)
+            for interval, offset, expression in expressions:
+                data = next(d for d in raw if d.byte_interval is interval and d.offset <= offset < d.offset + d.size)
+                position = offset - data.offset
+                original = int.from_bytes(raw[data][position:position + 4], "little", signed=True)
+                self.assertEqual(expression.symbol1.referent.address, dispatch.address + original)
 
 
 if __name__ == "__main__":
