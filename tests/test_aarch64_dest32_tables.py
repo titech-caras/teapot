@@ -370,6 +370,75 @@ class Dest32PathTests(unittest.TestCase):
             self.recover(module)
 
 
+class Dest32GuessTests(unittest.TestCase):
+    """Opt-in extent guess (llhttp__internal__run: ``default: __builtin_unreachable()`` drops the bound check).
+    The table address is proven as above; the count comes from the lift's object at that address."""
+    build, loop_spec = Dest32PathTests.build, Dest32PathTests.loop_spec
+
+    def unbounded(self, after, name):
+        """The loop with no bound check (the index is ``opcode - 1``); the table's three entries are followed by
+        one word in a block named ``name``: the offset of block ``after`` from the anchor, or a word naming
+        nothing if ``after`` is None."""
+        spec, edges, table = self.loop_spec()
+        spec[1] = ["ldrb w8, [x19, x20]\nadd x20, x20, #1\nsub w8, w8, #1"]
+        edges = [e for e in edges if e[0] != 1] + [(1, 2, FALL, False, True)]
+        module, blocks, (data,), _ = self.build(spec, edges, table)
+        interval = data.byte_interval
+        word = 0x7fff0000 if after is None else blocks[after].address - blocks[2].address
+        interval.contents = bytes(interval.contents) + word.to_bytes(4, "little", signed=True)
+        interval.size = 16
+        gtirb.Symbol(name, payload=gtirb.DataBlock(offset=12, size=4, byte_interval=interval), module=module)
+        return module, blocks, data
+
+    def recover(self, module, guess=True):
+        return recover_dest32_tables(module, CachedGtirbInstructionDecoder(module.isa), guess_extent=guess)
+
+    def test_without_the_opt_in_an_unbounded_table_refuses(self):
+        module, _, _ = self.unbounded(None, ".L_800c")
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "an arrival is not a conditional branch"):
+            self.recover(module, guess=False)
+
+    def test_object_end_followed_by_a_non_case_is_the_extent(self):
+        module, blocks, data = self.unbounded(None, ".L_800c")
+        self.assertEqual(self.recover(module), 1)
+        entries = [data.byte_interval.symbolic_expressions[p] for p in (0, 4, 8)]
+        self.assertEqual([e.symbol1.referent for e in entries], [blocks[3], blocks[4], blocks[6]])
+        self.assertNotIn(12, data.byte_interval.symbolic_expressions)
+
+    def test_object_end_at_a_named_object_is_the_extent(self):
+        module, _, data = self.unbounded(3, "lookup_table")
+        self.assertEqual(self.recover(module), 1)
+        self.assertNotIn(12, data.byte_interval.symbolic_expressions)
+
+    def test_cases_running_past_a_mere_label_refuse(self):
+        """The word after the lift's object still names a case and only a local label starts there: the table
+        may run on, so no count is guessed."""
+        module, _, _ = self.unbounded(3, ".L_800c")
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "extent is uncertain"):
+            self.recover(module)
+
+    def test_cases_running_into_another_recovered_table_stop_there(self):
+        """llhttp: the next object is another dispatch's table, already proven and recovered."""
+        module, blocks, data = self.unbounded(3, ".L_800c")
+        recovery = dest32._Recovery(module, CachedGtirbInstructionDecoder(module.isa), guess_extent=True)
+        following = next(b for b in data.byte_interval.blocks if b.offset == 12)
+        recovery.recovered.append((None, next(iter(following.references)), 1))
+        try:
+            self.assertTrue(recovery.recover(blocks[2]))
+        finally:
+            recovery.close()
+        self.assertEqual((recovery.guessed[blocks[2]]["count"], recovery.guessed[blocks[2]]["after"]),
+                         (3, "another recovered table"))
+
+    def test_a_non_case_inside_the_object_refuses(self):
+        module, _, data = self.unbounded(None, ".L_800c")
+        contents = bytearray(data.byte_interval.contents)
+        contents[4:8] = (0x7fff0000).to_bytes(4, "little")
+        data.byte_interval.contents = bytes(contents)
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "entry 1 of the lift's 3-entry object"):
+            self.recover(module)
+
+
 class Dest32ClangFixtureTests(unittest.TestCase):
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("clang", "ddisasm")), "clang and ddisasm required")
     def test_clang_interpreter_loop(self):

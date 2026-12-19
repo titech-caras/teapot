@@ -7,7 +7,7 @@ is accepted. All components must be linked together with the generated layout
 and one matching runtime. No instrumentation is disabled.
 """
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import fcntl
 import hashlib
 import importlib.util
@@ -400,6 +400,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
             raise RuntimeError("selected export is not a uniquely recovered .text entry: " + name)
     anchor_rebinds = []
     compared_end_pointers = key_data.get('context', {}).get('riscv64_compared_end_pointers', False)
+    guess_extent = key_data.get('context', {}).get('aarch64_dest32_guess_extent', False)
     if isa == 'RISCV64':
         # A base the lift bound to a section this printer skips would print as `auipc rd,0`.
         from teapot.arch.riscv64.skipped_anchors import rebind_skipped_anchors
@@ -409,7 +410,9 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         except ValueError as error:
             converter.reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
     context = LinkedComponent(component_id, selected_symbols, own_exports)
-    pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
+    options = (replace(args.instrumentation_options, aarch64_dest32_guess_extent=True) if guess_extent
+               else args.instrumentation_options)
+    pipeline = TeapotPipeline(ir, args.mode_layout, options, linked_component=context,
                               runtime_contract=args.contract,
                               narrow_table_candidates=anchors,
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
@@ -529,6 +532,8 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "files": {name: sha(directory / name) for name in recorded}}
     if compared_end_pointers:
         result['riscv64_compared_end_pointers'] = True
+    if guess_extent:
+        result['aarch64_dest32_guess_extent'] = True
     if waived:
         result['aarch64_narrow_table_waivers'] = sorted(waived, key=lambda w: int(w['load'], 16))
     if left_unclaimed:
@@ -554,6 +559,8 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
         context = dict(context, aarch64_narrow_table_waivers=waivers)    # only this component's key
     if item['sha256'] in getattr(args, 'riscv64_compared_end_pointers', ()):
         context = dict(context, riscv64_compared_end_pointers=True)    # only this component's key
+    if item['sha256'] in getattr(args, 'aarch64_dest32_guess_extent', ()):
+        context = dict(context, aarch64_dest32_guess_extent=True)    # only this component's key
     policy = getattr(converter, 'component_frontend_policy', None)
     if policy is not None:
         allow = policy(item, args.allow_ambiguous_data_pointers)
@@ -662,6 +669,11 @@ def main():
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
                         help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
+    parser.add_argument("--aarch64-dest32-guess-extent", metavar="INPUT_SHA256", action="append", default=[],
+                        help="Opt-in (default off), per input ELF: an LLVM 32-bit jump table whose index no bound check "
+                             "covers takes the lift's object at its proven address as its extent, if every entry names "
+                             "an instruction of the function and the end is certain; prints one WARNING per table. "
+                             "Repeat per ELF.")
     parser.add_argument("--riscv64-compared-end-pointers", metavar="INPUT_SHA256", action="append", default=[],
                         help="Single-layout opt-in (default off), per input ELF: rebind an RV64 base the lift bound to a "
                              "printer-skipped section when it is only compared (a loop end pointer) to the one "
@@ -756,7 +768,8 @@ def main():
                **tool_key,
                "runtime_contract": contract_identity(args.contract),
                "options": {k:v for k,v in asdict(args.instrumentation_options).items()
-                           if k != "aarch64_narrow_table_islands" or v}, "ROB_LEN": ROB_LEN,
+                           if k not in ("aarch64_narrow_table_islands", "aarch64_dest32_guess_extent") or v},
+               "ROB_LEN": ROB_LEN,
                "mode": args.mode,
                "target_identification": args.target_identification,
                "liveness_contract": "standalone-ddisasm-abi-v1",
@@ -774,6 +787,10 @@ def main():
                 + ', '.join(sorted(unknown)))
     if args.riscv_profile == 'lp64-pure':
         context.update(converter.pure_cache_identity())
+    unknown = set(args.aarch64_dest32_guess_extent) - {item['sha256'] for item in [executable, *selected]
+                                                         if item['machine'] == 'EM_AARCH64'}
+    require(not unknown, '--aarch64-dest32-guess-extent names no AArch64 component of this closure: '
+            + ', '.join(sorted(unknown)))
     unknown = set(args.riscv64_compared_end_pointers) - {item['sha256'] for item in [executable, *selected]
                                                           if item['machine'] == 'EM_RISCV'}
     require(not unknown, '--riscv64-compared-end-pointers names no RV64 component of this closure: '

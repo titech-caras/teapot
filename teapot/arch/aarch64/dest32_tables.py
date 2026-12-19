@@ -49,9 +49,17 @@ caller-saved registers (AAPCS64), makes it unknown. Raw dispatches of the same
 function have no edges while they are being proven, so every recovered dispatch
 is proven again once all tables are recovered (``_Recovery.verify``): then each
 of their jumps is an edge of the CFG the proof ran on.
+
+Opt-in (``guess_extent``, off by default): a dispatch whose index no bound
+check covers (llparse's ``default: __builtin_unreachable()``) takes its entry
+count from the binary instead (``_Recovery.guessed_count``). The table address
+must still be proven. The table is taken to be the lift's whole object at that
+address, every entry in it must name an instruction of the function, and the
+end must be certain; anything else stays refused. Each use prints a WARNING.
 """
 import collections
 import contextlib
+import json
 from typing import Optional
 
 import gtirb
@@ -261,9 +269,10 @@ class _PageBases:
 
 
 class _Recovery:
-    def __init__(self, module, decoder):
+    def __init__(self, module, decoder, guess_extent=False):
         self.module = module
         self.decoder = decoder
+        self.guess_extent, self.guessed = guess_extent, {}
         self.function_of = {}
         self._index_functions()
         self._decoded = {}
@@ -344,6 +353,15 @@ class _Recovery:
                                 for e in block.incoming_edges):
                             self._taken.add(block)
         return self._taken
+
+    def case_block(self, dispatch, members, address):
+        """The block of the dispatching function holding an instruction at ``address``, or None. A case the lift
+        did not know as a target can sit inside a block: ``recover`` splits it there."""
+        owners = [b for b in self.module.code_blocks_on(address) if b.size and b in members]
+        if (len(owners) != 1 or (address - owners[0].address) % 4 or owners[0] is dispatch or
+                owners[0].byte_interval is not dispatch.byte_interval):
+            return None
+        return owners[0]
 
     def ends_in_call(self, block):
         instructions = self.decoded(block)
@@ -548,7 +566,12 @@ class _Recovery:
         if (len(edges) != 1 or not isinstance(edges[0].target, gtirb.ProxyBlock) or
                 edges[0].label.type != gtirb.Edge.Type.Branch or edges[0].label.direct):
             self.refuse(dispatch, "the BR already has resolved successors")
-        count = self.index_bound(dispatch, index_reg)
+        try:
+            count = self.index_bound(dispatch, index_reg)
+        except UnrecoverableJumpTable as error:
+            if not self.guess_extent:
+                raise
+            count = self.guessed_count(dispatch, data, symbol_address(anchor), error)
         size = 4 * count
         # The lift may cut a table into data blocks nothing names: those are bytes of the table and are
         # merged into it. A named block, a code block or one that runs past the table is another object.
@@ -571,11 +594,7 @@ class _Recovery:
         addresses = []
         for position in range(0, size, 4):
             address = base + int.from_bytes(contents[position:position + 4], "little", signed=True)
-            # A case the lift did not know as a target can sit inside a block: it is split
-            # there, as the lift would have split it had it recovered the table.
-            owners = [b for b in self.module.code_blocks_on(address) if b.size and b in members]
-            if (len(owners) != 1 or (address - owners[0].address) % 4 or owners[0] is dispatch or
-                    owners[0].byte_interval is not dispatch.byte_interval):
+            if self.case_block(dispatch, members, address) is None:
                 self.refuse(dispatch, f"entry {position // 4} ({address:#x}) is not an instruction "
                                       "of the dispatching function")
             addresses.append(address)
@@ -634,6 +653,61 @@ class _Recovery:
         self.recovered.append((dispatch, table, count))
         return True
 
+    def guessed_count(self, dispatch, data, base, error):
+        """Opt-in: the entry count of a table no bound check covers, from the binary alone.
+
+        The table is the lift's object at the proven address: it runs to the first boundary the lift has (a
+        block something names or references, code, a symbolic expression, a gap or the end of the bytes);
+        data blocks nothing names or references are pieces of it, as in ``recover``. The count is accepted only
+        when every entry of that object names an instruction of the function and the end is certain: the word
+        after it does not name one, or a named object or another dispatch's proven table starts there.
+        Anything else, including valid-looking entries running on past a mere label, keeps the refusal."""
+        unproved = str(error).split(": ", 1)[1].split(". The lift left")[0]
+        interval = data.byte_interval
+        expressions = interval.symbolic_expressions
+        end, boundary = data.offset + data.size, None
+        for block in sorted((b for b in interval.blocks if b is not data and b.size and b.offset >= data.offset),
+                            key=lambda b: b.offset):
+            if block.offset < end:
+                self.refuse(dispatch, f"{unproved}; another object overlaps the table at {data.address:#x}")
+            if (block.offset > end or not isinstance(block, gtirb.DataBlock) or any(True for _ in block.references)
+                    or any(block.offset <= p < block.offset + block.size for p in expressions)):
+                boundary = block if block.offset == end else None
+                break
+            end = block.offset + block.size
+        size = end - data.offset
+        if size % 4 or any(data.offset < p < end for p in expressions):
+            self.refuse(dispatch, f"{unproved}; the lift's object at {data.address:#x} is not a run of 32-bit entries")
+        members = self.members(self.function_of.get(dispatch))
+
+        def names_case(position):
+            if position + 4 > len(interval.contents):
+                return False
+            entry = int.from_bytes(bytes(interval.contents[position:position + 4]), "little", signed=True)
+            return self.case_block(dispatch, members, base + entry) is not None
+
+        count = size // 4
+        bad = next((n for n in range(count) if not names_case(data.offset + 4 * n)), None)
+        if bad is not None:
+            self.refuse(dispatch, f"{unproved}; entry {bad} of the lift's {count}-entry object at {data.address:#x} "
+                                  "is not an instruction of the function")
+        if not names_case(end):
+            after = "no case"
+        elif boundary is not None and boundary in {table.referent for _, table, _ in self.recovered}:
+            after = "another recovered table"
+        elif boundary is not None and any(not s.name.startswith((".L", "$")) for s in boundary.references):
+            after = "a named object"
+        else:
+            self.refuse(dispatch, f"{unproved}; entries past the lift's object end at {interval.address + end:#x} "
+                                  "still name instructions of the function, so the extent is uncertain")
+        record = dict(dispatch=hex(dispatch.address), load=hex(self.decoded(dispatch)[1].address),
+                      table=hex(data.address), count=count, end=hex(interval.address + end), after=after,
+                      unproved=unproved)
+        self.guessed[dispatch] = record
+        print("[teapot] WARNING guessed AArch64 32-bit jump table extent " + json.dumps(record, sort_keys=True),
+              flush=True)
+        return count
+
     def verify(self):
         """Prove every recovered dispatch again on the CFG with all recovered tables' edges. A path into a
         dispatch through another table's jump is then a CFG path, so the proofs cover every execution
@@ -650,7 +724,7 @@ class _Recovery:
             shape = self.dispatch(dispatch)
             if shape is None or self.table_symbol(dispatch, shape[2], strict=True) is not table:
                 self.refuse(dispatch, "the table address changed once the function's tables were recovered")
-            if self.index_bound(dispatch, shape[3], strict=True) != count:
+            if dispatch not in self.guessed and self.index_bound(dispatch, shape[3], strict=True) != count:
                 self.refuse(dispatch, "the bound changed once the function's tables were recovered")
 
     def bind_page_offsets(self):
@@ -696,11 +770,12 @@ class _Recovery:
         return bound
 
 
-def recover_dest32_tables(module: gtirb.Module, decoder) -> int:
-    """Symbolize every LLVM 32-bit AArch64 jump table the lift left raw; refuse unprovable ones."""
+def recover_dest32_tables(module: gtirb.Module, decoder, guess_extent: bool = False) -> int:
+    """Symbolize every LLVM 32-bit AArch64 jump table the lift left raw; refuse unprovable ones. With
+    ``guess_extent`` (opt-in), a table no bound check covers takes its count from the binary (``guessed_count``)."""
     if module.isa != gtirb.Module.ISA.ARM64:
         return 0
-    recovery = _Recovery(module, decoder)
+    recovery = _Recovery(module, decoder, guess_extent)
     recovered = 0
     try:
         # Every block holding the anchor shape: one that does not end in its BR is refused too.

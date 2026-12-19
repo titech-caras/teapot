@@ -155,6 +155,8 @@ class InstrumentationOptions:
     enable_transient_store_guard: bool = False
     enable_transient_store_guard_gated: bool = False
     aarch64_narrow_table_islands: bool = False
+    # Opt-in per input ELF: guess the entry count of an LLVM 32-bit jump table no bound check covers.
+    aarch64_dest32_guess_extent: bool = False
 
 
 def runtime_imports(arch, runtime_contract, options=None):
@@ -316,7 +318,8 @@ class TeapotPipeline:
         if self.arch.name == "aarch64":
             # Before any CFG consumer: LLVM 32-bit jump tables the lift left as raw offsets.
             from teapot.arch.aarch64.dest32_tables import recover_dest32_tables
-            recovered = recover_dest32_tables(self.module, self.decoder)
+            recovered = recover_dest32_tables(self.module, self.decoder,
+                                              guess_extent=self.options.aarch64_dest32_guess_extent)
             print(f"[teapot] AArch64 32-bit jump tables recovered: {recovered}", flush=True)
         rebound = normalize_integral_code_targets(self.module, self.decoder, self.arch)
         print(f"[teapot] integral direct transfers rebound: {rebound}", flush=True)
