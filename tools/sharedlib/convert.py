@@ -1460,8 +1460,13 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
         # The RV frontend forwards a module-local tls_index GOT pair to a symbol
         # named after its relocation, which is unnamed. rewrite_library_tls
         # replaces every reference to the pair and refuses any it cannot.
-        if (item['role'] == 'selected' and item.get('tls_index_slots') and item['machine'] == 'EM_RISCV'
-                and message == 'WARNING: Could not find GLOBAL/WEAK symbol for'):
+        # An AArch64 TLS descriptor in .got is a slot with an unnamed relocation as well;
+        # accept it only when every unnamed, non-RELATIVE .got relocation is a descriptor.
+        if (item['role'] == 'selected' and item.get('tls_index_slots') and message ==
+                'WARNING: Could not find GLOBAL/WEAK symbol for' and (item['machine'] == 'EM_RISCV' or (
+                    item['machine'] == 'EM_AARCH64' and set() < {
+                        address for address, kind, name, *_ in item.get('aarch64_got_relocations', ())
+                        if not name and kind != 1027} <= {address for address, _ in item['tls_index_slots']}))):
             accepted.append({'category': 'unnamed-tls-index-forwarding', 'diagnostic': message,
                              'evidence': 'references rewritten by rewrite_library_tls'})
             continue
@@ -2578,19 +2583,24 @@ def rewrite_library_tls(module, item):
                         or pair not in slots or not call_target(interval, at + 5)):
                     fail(address, 'unrecognised Local-Dynamic sequence')
                 rewrite(interval, at + 4, 5, slots[pair], [(lea, b'\x0f\x1f\x80\x00\x00\x00\x00')])
-            elif (arm and not expression.attributes and isinstance(expression, gtirb.SymAddrConst)
+            elif (arm and expression.attributes <= {A.GOT} and isinstance(expression, gtirb.SymAddrConst)
                     and isinstance(expression.symbol.referent, gtirb.DataBlock)
                     and expression.symbol.referent.address in slots):
                 # adrp xA,desc; ldr xR,[xA,:lo12:desc]; add x0,xA,:lo12:desc; blr xR (block end).
+                # A descriptor the linker put in .got (-z now merges .got.plt into it; lld
+                # always does) is lifted as a GOT slot: its page and load then carry
+                # :got:/:got_lo12:. The code and the descriptor are the same either way.
                 # The descriptor call preserves every register but x0 (and x30), which
                 # the liveness masks model as an ordinary call: refuse if that model
                 # kills a register the code keeps across it.
                 desc = expression.symbol.referent.address
                 adrp, ldr, add, blr = (word(interval, at + 4 * i) for i in range(4))
                 a, r = adrp & 31, ldr & 31
-                same = all(getattr(interval.symbolic_expressions.get(at + k), 'symbol', None) is not None and
-                           interval.symbolic_expressions[at + k].symbol.referent is expression.symbol.referent
-                           and A.LO12 in interval.symbolic_expressions[at + k].attributes for k in (4, 8))
+                parts = [interval.symbolic_expressions.get(at + k) for k in (0, 4, 8)]
+                same = (all(isinstance(e, gtirb.SymAddrConst) and e.offset == 0
+                            and e.symbol.referent is expression.symbol.referent for e in parts)
+                        and parts[1].attributes == {A.LO12} | expression.attributes
+                        and parts[2].attributes == {A.LO12})
                 if (adrp & 0x9f000000 != 0x90000000 or ldr & 0xffc00000 != 0xf9400000 or (ldr >> 5) & 31 != a
                         or add & 0xffc0001f != 0x91000000 or (add >> 5) & 31 != a or blr != 0xd63f0000 | r << 5
                         or not same):
