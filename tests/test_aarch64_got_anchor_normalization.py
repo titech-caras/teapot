@@ -113,6 +113,121 @@ sample: .xword 7
 .size sample,8
 """
 CC = "aarch64-linux-gnu-gcc"
+QEMU = ["qemu-aarch64", "-R", "0x40000000000", "-L", "/usr/aarch64-linux-gnu", "-E"]
+
+
+def got_reader(function, symbol, *, address=False):
+    """The fixture's ADR-anchored GOT load, returning *symbol (or its address)."""
+    return f"""
+.text
+.globl {function}
+.type {function},%function
+{function}:
+    adr x1, anchor
+    ldr x1, [x1, :gotpage_lo15:{symbol}]
+    {"mov x0, x1" if address else "ldr x0, [x1]"}
+    ret
+.size {function},.-{function}
+"""
+
+
+def data_object(name, value, header=".local {name}"):
+    return f"""
+.data
+.balign 8
+{header.format(name=name)}
+.type {name},%object
+{name}: .xword {value}
+.size {name},8
+"""
+
+
+ANCHOR = """
+.section .data.rel.ro,"aw"
+.balign 4096
+.type anchor,%object
+anchor: .xword 0
+.size anchor,8
+.section .note.GNU-stack,"",%progbits
+"""
+EXPORTED = ".globl {name}"
+HIDDEN = ".globl {name}\n.hidden {name}"
+# Independent Claude review of 38792e5 (F1-F4): library-internal globals that
+# a "local: *" version script (or .hidden) makes LOCAL, not first in their
+# section. (case, exported functions, source, caller, expected output)
+LOCAL_TARGET_CASES = (
+    ("second-in-data", "read_target",
+     got_reader("read_target", "target") + ANCHOR + data_object("pad", 7) + data_object("target", 21, EXPORTED),
+     '#include <stdio.h>\nextern unsigned long read_target(void);\n'
+     'int main(void) { printf("%lu\\n", read_target()); return 0; }\n', b"21\n"),
+    ("two-in-data", "read_a; read_b",
+     got_reader("read_a", "obj_a") + got_reader("read_b", "obj_b") + ANCHOR + data_object("pad", 3)
+     + data_object("obj_a", 21, EXPORTED) + data_object("obj_b", 7, EXPORTED),
+     '#include <stdio.h>\nextern unsigned long read_a(void), read_b(void);\n'
+     'int main(void) { printf("%lu %lu\\n", read_a(), read_b()); return 0; }\n', b"21 7\n"),
+    ("hidden-second-in-data", "read_target",
+     got_reader("read_target", "target") + ANCHOR + data_object("pad", 7) + data_object("target", 21, HIDDEN),
+     '#include <stdio.h>\nextern unsigned long read_target(void);\n'
+     'int main(void) { printf("%lu\\n", read_target()); return 0; }\n', b"21\n"),
+    ("function-second-in-text", "get_fn", got_reader("get_fn", "helper", address=True) + """
+.text
+.local first_fn
+.type first_fn,%function
+first_fn: mov x0, #7
+    ret
+.size first_fn,.-first_fn
+.globl helper
+.type helper,%function
+helper: mov x0, #21
+    ret
+.size helper,.-helper
+""" + ANCHOR,
+     '#include <stdio.h>\ntypedef unsigned long (*fn)(void);\nextern fn get_fn(void);\n'
+     'int main(void) { printf("%lu\\n", get_fn()()); return 0; }\n', b"21\n"),
+)
+# REVIEW-GOT-3 on 38792e5: a target named like a needed ELF version, and one
+# named "." (the location counter), followed by a witness object.
+NAMED_TARGET = """
+.data
+.balign 8
+.local {name}
+.type {name},%object
+{name}: .xword 21
+.size {name},8
+.globl witness
+.type witness,%object
+witness: .xword 17
+.size witness,8
+"""
+USES_LIBC = """
+.text
+.globl uses_libc
+.type uses_libc,%function
+uses_libc: b puts
+.size uses_libc,.-uses_libc
+"""
+WITNESS_MAIN = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+extern const void *got_read(void);
+extern const unsigned char witness[];
+int main(void) {
+    Dl_info owner, result;
+    if (!dladdr((void *)got_read, &owner)) return 2;
+    const void *p = got_read();
+    if ((uintptr_t)p + 8 == (uintptr_t)witness) puts("target");
+    else if (dladdr(p, &result) && result.dli_fbase == owner.dli_fbase) puts("other in library");
+    else puts("outside library");
+    return 0;
+}
+"""
+# A hidden provider_value after a pad object, at .data+8, where a LOCAL target
+# would bind the section start (see LOCAL_TARGET_CASES). It is .globl in the
+# input so GNU as keeps the input's GOT relocation on the symbol; the linker
+# makes it LOCAL in the DSO and gives its GOT slot a RELATIVE relocation.
+LOCAL_PROVIDER = data_object("pad", 7) + data_object("provider_value", 21, HIDDEN)
 DEFINED_PROVIDER = """
 .data
 .balign 8
@@ -148,7 +263,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
         return result
 
     def fixture(self, root, extra="", *, defined=False, local=False):
-        provider = DEFINED_PROVIDER.replace(".globl provider_value", ".local provider_value") if local else DEFINED_PROVIDER
+        provider = LOCAL_PROVIDER if local else DEFINED_PROVIDER
         (root / "input.S").write_text(ASM.format(extra=extra) + (provider if defined or local else ""))
         (root / "main.c").write_text(MAIN.replace("unsigned long provider_value = 21;\n", "") if defined or local else MAIN)
         cc = "aarch64-linux-gnu-gcc"
@@ -181,13 +296,11 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
     def test_real_adr_got_load_of_defined_object(self):
         self.check_roundtrip(defined=True)
 
-    def test_real_adr_relative_got_load_of_local_object(self):
-        self.check_roundtrip(defined=False, local=True)
-
     def test_real_adr_relative_got_load_of_hidden_or_protected_object(self):
         # The lift records the linked definition as LOCAL; give it the GLOBAL
         # HIDDEN/PROTECTED entry the rule accepts (QuickJS A's tg_input_len is
-        # GLOBAL HIDDEN) and require each linker to bind it RELATIVE again.
+        # GLOBAL HIDDEN). The printer then emits .globl/.hidden, so at .data+8
+        # each linker binds the target RELATIVE again, not the section start.
         for visibility in ("HIDDEN", "PROTECTED"):
             for linker in ("lld", "bfd"):
                 with self.subTest(visibility=visibility, linker=linker):
@@ -207,8 +320,9 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
             manager.run(ir)
             self.assertEqual(normalization.normalized, 1)
             ir.save_protobuf(root / "normalized.gtirb")
-            self.stage(root, "PRINT", ["gtirb-pprinter", "--ir", root / "normalized.gtirb",
-                "--asm", root / "normalized.S", "--policy", "complete", "--shared", "yes", "--layout"])
+            # RELATIVE cases print as the library converter does (--shared no).
+            self.stage(root, "PRINT", ["gtirb-pprinter", "--ir", root / "normalized.gtirb", "--asm",
+                root / "normalized.S", "--policy", "complete", "--shared", "no" if local else "yes", "--layout"])
             assembly = (root / "normalized.S").read_text()
             self.assertIn(":got:provider_value", assembly)
             self.assertIn(":got_lo12:provider_value", assembly)
@@ -231,11 +345,13 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
             print("[test] real ADR loader-GOT DSO normalize/print/assemble/link/run PASS", flush=True)
 
     def relative_fixture(self, root, *, stored=True):
-        """The lld DSO's RELATIVE slot to LOCAL provider_value.
+        """The lld DSO's RELATIVE slot to provider_value, made GLOBAL HIDDEN.
 
-        lld leaves the RELA slot zero, so DDisasm lifts no slot expression and
-        the pass searches by addend. GNU ld writes the address, so DDisasm lifts
-        SymAddrConst(0, target), as in QuickJS A; stored=True mirrors that.
+        The lift records the linked definition LOCAL; the accepted shape (and
+        QuickJS A's tg_input_len) is GLOBAL HIDDEN. lld leaves the RELA slot
+        zero, so DDisasm lifts no slot expression and the pass searches by
+        addend. GNU ld writes the address, so DDisasm lifts SymAddrConst(0,
+        target), as in QuickJS A; stored=True mirrors that.
         """
         ir, _, _ = self.fixture(root, local=True)
         module = ir.modules[0]
@@ -243,8 +359,9 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
         facts = module.aux_data["teapotAArch64GotRelocations"].data
         offset = next(iter(facts))
         target = next(module.symbols_named("provider_value"))
-        self.assertEqual(module.aux_data["elfSymbolInfo"].data[target][2:4], ("LOCAL", "DEFAULT"))
+        self.assertEqual(module.aux_data["elfSymbolInfo"].data[target][2], "LOCAL")
         self.assertNotIn(offset.displacement, offset.element_id.symbolic_expressions)
+        self.bind(module, target, "GLOBAL", "HIDDEN")
         if stored:
             offset.element_id.symbolic_expressions[offset.displacement] = gtirb.SymAddrConst(0, target)
         return ir, module, offset, target
@@ -298,7 +415,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
         # its PIE inference also matches a DSO with PT_INTERP and no SONAME,
         # where relinking :got:symbol emits a preemptible GLOB_DAT.
         for binary_type in (["DYN", "SHARED"], ["DYN", "PIE"], ["EXEC"]):
-            for stored, code in ((True, "A64_GOT_RELATIVE_NOT_LOCAL"), (False, "A64_GOT_RELATIVE_TARGET_ADDRESS")):
+            for stored, code in ((True, "A64_GOT_RELATIVE_BINDING"), (False, "A64_GOT_RELATIVE_TARGET_ADDRESS")):
                 name = "relative-global-{}-{}".format("-".join(binary_type).lower(), stored)
                 with self.subTest(binary_type=binary_type, stored=stored), artifact_directory(name) as root:
                     ir, module, offset, target = self.relative_fixture(root, stored=stored)
@@ -315,8 +432,8 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                     self.bind(module, target, "GLOBAL", visibility)
                     self.normalize_relative(ir, offset, target)
 
-    def test_relative_got_rejects_distinct_local_binding_candidates(self):
-        # LOCAL plus a HIDDEN/PROTECTED symbol at the addend: two candidates,
+    def test_relative_got_rejects_distinct_candidates(self):
+        # A second HIDDEN/PROTECTED definition at the addend: two candidates,
         # so no target is chosen and nothing is changed.
         for binding, visibility in (("GLOBAL", "HIDDEN"), ("WEAK", "PROTECTED")):
             with self.subTest(alias=(binding, visibility)), \
@@ -326,13 +443,14 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                 self.refuse_relative(ir, offset, "A64_GOT_RELATIVE_TARGET_ADDRESS", stored=False)
 
     def test_relative_got_ignores_aliases_that_are_not_candidates(self):
-        # An undefined alias, or a preemptible alias, at the addend is not a
-        # candidate; the defined LOCAL symbol remains the only one.
-        for visibility, defined in (("HIDDEN", False), ("DEFAULT", True)):
-            with self.subTest(visibility=visibility, defined=defined), \
-                    artifact_directory("relative-alias-" + visibility.lower()) as root:
+        # An undefined, LOCAL or preemptible alias at the addend is not a
+        # candidate; the GLOBAL HIDDEN definition remains the only one.
+        for binding, visibility, defined in (("GLOBAL", "HIDDEN", False), ("LOCAL", "DEFAULT", True),
+                                             ("GLOBAL", "DEFAULT", True)):
+            with self.subTest(alias=(binding, visibility), defined=defined), \
+                    artifact_directory("relative-alias-{}-{}".format(binding, visibility).lower()) as root:
                 ir, module, offset, target = self.relative_fixture(root, stored=False)
-                self.alias(module, target, "GLOBAL", visibility, defined=defined)
+                self.alias(module, target, binding, visibility, defined=defined)
                 self.normalize_relative(ir, offset, target)
 
     def test_relative_got_rejects_forwarded_target(self):
@@ -349,23 +467,31 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                 module.aux_data["symbolForwarding"].data[target] = external
                 self.refuse_relative(ir, offset, "A64_GOT_RELATIVE_FORWARDED", stored=stored)
 
-    def review_dso(self, root, source, *, linker="lld", soname=True):
-        """Independent review fixtures (REVIEW-GOT.md on 1d11897): real DSOs."""
+    def review_dso(self, root, source, *, linker="lld", soname=True, extra=(), libs=(), rename=None):
+        """Independent review fixtures (REVIEW-GOT*.md, claude-got-review): real DSOs.
+
+        extra applies to the original link only (a version script); libs also
+        to the relink; rename=(old, new) renames a symbol after linking.
+        """
         flags = [CC, "-fuse-ld=" + linker, "-shared", "-nostdlib", "-Wl,-z,separate-code"]
         if linker == "lld":
             flags.append("-B/usr/lib/llvm-18/bin/")
         if soname:
             flags.append("-Wl,-soname,libanchor.so")
         (root / "input.s").write_text(source)
-        self.stage(root, "COMPILE-DSO", flags + [root / "input.s", "-o", root / "libanchor.so"])
+        self.stage(root, "COMPILE-DSO", flags + list(extra) + [root / "input.s", *libs, "-o", root / "libanchor.so"])
+        if rename:
+            self.stage(root, "RENAME", ["aarch64-linux-gnu-objcopy", "--redefine-sym", "=".join(rename),
+                                        root / "libanchor.so"])
         item = inspect(root / "libanchor.so", "selected")
         self.stage(root, "LIFT", ["ddisasm", root / "libanchor.so", "--ir", root / "input.gtirb", "-j", "1"])
         ir = gtirb.IR.load_protobuf(root / "input.gtirb")
         record_got_relocations(ir.modules[0], item)
         return flags, ir, item
 
-    def refuse_or_show_relink(self, root, ir, flags, code, check):
-        """Require refusal; if normalized, relink first so check() shows the binding."""
+    def refuse_or_show_relink(self, root, ir, flags, code, check, libs=()):
+        """Require refusal; if normalized, print as the library converter does
+        (--policy complete --shared no), relink, and let check() show the binding."""
         normalization = NormalizeAArch64GotAnchorsPass(GtirbInstructionDecoder(ir.modules[0].isa))
         manager = PassManager()
         manager.add(normalization)
@@ -377,9 +503,9 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
             return
         ir.save_protobuf(root / "normalized.gtirb")
         self.stage(root, "PRINT", ["gtirb-pprinter", "--ir", root / "normalized.gtirb", "--asm",
-            root / "normalized.s", "--policy", "complete", "--shared", "yes", "--layout"])
+            root / "normalized.s", "--policy", "complete", "--shared", "no", "--layout"])
         (root / "rewritten").mkdir()
-        self.stage(root, "LINK-DSO", flags + [root / "normalized.s", "-o", root / "rewritten" / "libanchor.so"])
+        self.stage(root, "LINK-DSO", flags + [root / "normalized.s", *libs, "-o", root / "rewritten" / "libanchor.so"])
         check(root / "rewritten" / "libanchor.so")
         self.fail("normalized instead of refusing with " + code)
 
@@ -398,6 +524,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                 slot = next(module.symbols_named("target_slot"))
                 self.assertEqual(module.aux_data["elfSymbolInfo"].data[slot][2], "LOCAL")
                 self.assertEqual(module.aux_data["symbolForwarding"].data[slot].name, "external_value")
+                self.bind(module, slot, "GLOBAL", "HIDDEN")  # Past the binding rule.
                 if not forwarded:  # The GOT-cell check alone must refuse it.
                     del module.aux_data["symbolForwarding"].data[slot]
                 (root / "main.c").write_text(GOT_CELL_MAIN)
@@ -421,7 +548,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
         source = ASM.format(extra="").replace(":gotpage_lo15:provider_value", ":gotpage_lo15:.Lbacking")
         source += DEFINED_PROVIDER.replace("provider_value:", ".Lbacking:\nprovider_value:")
         source += '.section .interp,"a",%progbits\n.asciz "/lib/ld-linux-aarch64.so.1"\n'
-        for linker, code in (("lld", "A64_GOT_RELATIVE_TARGET_ADDRESS"), ("bfd", "A64_GOT_RELATIVE_NOT_LOCAL")):
+        for linker, code in (("lld", "A64_GOT_RELATIVE_TARGET_ADDRESS"), ("bfd", "A64_GOT_RELATIVE_BINDING")):
             with self.subTest(linker=linker), artifact_directory("relative-interp-dso-" + linker) as root:
                 flags, ir, item = self.review_dso(root, source, linker=linker, soname=False)
                 self.assertEqual((item["role"], item["soname"]), ("selected", None))
@@ -447,6 +574,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                     self.assertEqual(module.aux_data["elfSymbolInfo"].data[target][2], "LOCAL")
                     self.assertNotIn(target, module.aux_data["symbolForwarding"].data)
                     self.assertEqual(target.referent.address, item["aarch64_got_relocations"][0][3])
+                    self.bind(module, target, "GLOBAL", "HIDDEN")  # Past the binding rule.
                     (root / "main.c").write_text(IN_LIBRARY_MAIN)
                     self.stage(root, "LINK-MAIN", [CC, "-fPIC", "-pie", root / "main.c",
                         "-L" + str(root), "-lanchor", "-ldl", "-o", root / "main"])
@@ -474,6 +602,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                 self.assertNotEqual(target.referent.address, other.referent.address)
                 self.assertEqual([(row[1], row[3]) for row in item["aarch64_got_relocations"]],
                                  [(1027, target.referent.address)])
+                self.bind(module, target, "GLOBAL", "HIDDEN")  # Past the binding rule.
                 normalization = NormalizeAArch64GotAnchorsPass(GtirbInstructionDecoder(module.isa))
                 manager = PassManager()
                 manager.add(normalization)
@@ -492,8 +621,8 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                 self.fail("normalized instead of refusing with A64_GOT_RELATIVE_NAME")
 
     def test_relative_got_rejects_name_shared_with_another_object(self):
-        # Two LOCAL objects named provider_value (two translation units'
-        # statics): the name alone does not identify the target.
+        # Another object also named provider_value (say, a translation unit's
+        # static): the name alone does not identify the target.
         for stored in (True, False):
             with self.subTest(stored=stored), artifact_directory("relative-shared-name-" + str(stored)) as root:
                 ir, module, offset, target = self.relative_fixture(root, stored=stored)
@@ -503,19 +632,98 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                 module.aux_data["elfSymbolInfo"].data[twin] = module.aux_data["elfSymbolInfo"].data[anchor]
                 self.refuse_relative(ir, offset, "A64_GOT_RELATIVE_NAME", stored=stored)
 
+    def test_relative_got_rejects_local_target(self):
+        # The printer gives a LOCAL target no .globl/.hidden, and GNU as turns
+        # :got:target into .data+8: GNU ld then loads the section start and
+        # lld reads past its only GOT entry. 216ab98 refused these inputs.
+        for case, exports, source, caller, expected in LOCAL_TARGET_CASES:
+            for linker in ("lld", "bfd"):
+                with self.subTest(case=case, linker=linker), \
+                        artifact_directory("relative-local-{}-{}".format(case, linker)) as root:
+                    (root / "exports.map").write_text("{ global: %s; local: *; };\n" % exports)
+                    flags, ir, item = self.review_dso(root, source, linker=linker,
+                                                      extra=["-Wl,--version-script," + str(root / "exports.map")])
+                    rows = item["aarch64_got_relocations"]
+                    self.assertTrue(rows and all(row[1] == 1027 for row in rows), rows)
+                    module = ir.modules[0]
+                    for row in rows:
+                        target, = [symbol for symbol in module.symbols if symbol.referent is not None
+                                   and getattr(symbol.referent, "address", None) == row[3]
+                                   and symbol in module.aux_data["elfSymbolInfo"].data]
+                        self.assertEqual(module.aux_data["elfSymbolInfo"].data[target][2], "LOCAL")
+                        self.assertNotEqual(row[3], target.referent.section.address, "target starts its section")
+                    (root / "main.c").write_text(caller)
+                    self.stage(root, "LINK-MAIN", [CC, "-fPIC", "-pie", root / "main.c",
+                        "-L" + str(root), "-lanchor", "-o", root / "main"])
+                    baseline = self.stage(root, "RUN-BASELINE", QEMU + ["LD_LIBRARY_PATH=" + str(root), root / "main"])
+                    self.assertEqual(baseline.stdout, expected)
+
+                    def same_output(library):
+                        rerun = self.stage(root, "RUN-NORMALIZED",
+                                           QEMU + ["LD_LIBRARY_PATH=" + str(library.parent), root / "main"])
+                        self.assertEqual(rerun.stdout, baseline.stdout)
+                    code = "A64_GOT_RELATIVE_BINDING" if linker == "bfd" else "A64_GOT_RELATIVE_TARGET_ADDRESS"
+                    self.refuse_or_show_relink(root, ir, flags, code, same_output)
+
+    def test_relative_got_rejects_version_and_location_counter_names(self):
+        # REVIEW-GOT-3: the printer omits a symbol named like a needed ELF
+        # version (GLIBC_2.17), and ":got:." is the location counter. Refused
+        # as lifted (LOCAL) and as the accepted GLOBAL HIDDEN shape.
+        for name in ("GLIBC_2.17", "."):
+            for linker in ("lld", "bfd"):
+                local_code = "A64_GOT_RELATIVE_BINDING" if linker == "bfd" else "A64_GOT_RELATIVE_TARGET_ADDRESS"
+                for hidden, code in ((False, local_code), (True, "A64_GOT_RELATIVE_NAME")):
+                    label = "dot" if name == "." else name.lower()
+                    with self.subTest(name=name, linker=linker, hidden=hidden), \
+                            artifact_directory("relative-name-{}-{}-{}".format(label, linker, hidden)) as root:
+                        source_name = "cell_real" if name == "." else name
+                        source = GET_ADDRESS.replace(".Lsource", source_name)
+                        libs = []
+                        if name == ".":
+                            source = source.replace("adr x1, anchor", "adr x1, anchor\n    nop")
+                        else:
+                            source += USES_LIBC
+                            libs = ["-lc"]
+                        flags, ir, item = self.review_dso(
+                            root, source + NAMED_TARGET.format(name=source_name), linker=linker, libs=libs,
+                            rename=("cell_real", ".") if name == "." else None)
+                        module = ir.modules[0]
+                        target, = module.symbols_named(name)
+                        self.assertEqual(target.referent.section.name, ".data")
+                        self.assertEqual(module.aux_data["elfSymbolInfo"].data[target][1:4],
+                                         ("OBJECT", "LOCAL", "DEFAULT"))
+                        self.assertEqual([row[3] for row in item["aarch64_got_relocations"] if row[1] == 1027],
+                                         [target.referent.address])
+                        needed = module.aux_data["elfSymbolVersions"].data[1].get("libc.so.6", {})
+                        self.assertEqual("GLIBC_2.17" in needed.values(), name != ".")
+                        if hidden:
+                            self.bind(module, target, "GLOBAL", "HIDDEN")
+                        (root / "main.c").write_text(WITNESS_MAIN)
+                        self.stage(root, "LINK-MAIN", [CC, "-fPIC", "-pie", root / "main.c",
+                            "-L" + str(root), "-lanchor", "-ldl", "-o", root / "main"])
+                        baseline = self.stage(root, "RUN-BASELINE",
+                                              QEMU + ["LD_LIBRARY_PATH=" + str(root), root / "main"])
+                        self.assertEqual(baseline.stdout, b"target\n")
+
+                        def same_output(library):
+                            rerun = self.stage(root, "RUN-NORMALIZED",
+                                               QEMU + ["LD_LIBRARY_PATH=" + str(library.parent), root / "main"])
+                            self.assertEqual(rerun.stdout, baseline.stdout)
+                        self.refuse_or_show_relink(root, ir, flags, code, same_output, libs=libs)
+
     def test_relative_got_rejects_undefined_target(self):
         def mutate(module, facts, offset, stored):
             info = module.aux_data["elfSymbolInfo"].data
             entry = list(info[stored.symbol]); entry[4] = 0
             info[stored.symbol] = tuple(entry)
-        self.relative_refusal(mutate, "A64_GOT_RELATIVE_NOT_LOCAL")
+        self.relative_refusal(mutate, "A64_GOT_RELATIVE_BINDING")
 
     def test_relative_got_rejects_tls_target(self):
         def mutate(module, facts, offset, stored):
             info = module.aux_data["elfSymbolInfo"].data
             entry = list(info[stored.symbol]); entry[1] = "TLS"
             info[stored.symbol] = tuple(entry)
-        self.relative_refusal(mutate, "A64_GOT_RELATIVE_NOT_LOCAL")
+        self.relative_refusal(mutate, "A64_GOT_RELATIVE_BINDING")
 
     def test_relative_got_rejects_wrong_addend(self):
         def mutate(module, facts, offset, stored):
@@ -530,26 +738,6 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
         def mutate(module, facts, offset, stored):
             row = list(facts[offset]); row[1] = "provider_value"; facts[offset] = tuple(row)
         self.relative_refusal(mutate, "A64_GOT_RELATIVE_LOADER_SYMBOL")
-
-    def test_relative_got_rejects_ambiguous_local_symbols(self):
-        with artifact_directory("relative-ambiguous") as root:
-            ir, _, _ = self.fixture(root, local=True)
-            module = ir.modules[0]
-            facts = module.aux_data["teapotAArch64GotRelocations"].data
-            offset = next(iter(facts))
-            # The loader addend is known, but two local names are not a unique
-            # symbol proof. Do not choose one by name or insert a partial fact.
-            self.assertNotIn(offset.displacement, offset.element_id.symbolic_expressions)
-            target = next(module.symbols_named("provider_value"))
-            alias = gtirb.Symbol(name="another_local", payload=target.referent)
-            module.symbols.add(alias)
-            module.aux_data["elfSymbolInfo"].data[alias] = module.aux_data["elfSymbolInfo"].data[target]
-            normalization = NormalizeAArch64GotAnchorsPass(GtirbInstructionDecoder(module.isa))
-            manager = PassManager(); manager.add(normalization)
-            with self.assertRaisesRegex(ValueError, "A64_GOT_RELATIVE_TARGET_ADDRESS"):
-                manager.run(ir)
-            self.assertEqual(normalization.normalized, 0)
-            self.assertNotIn(offset.displacement, offset.element_id.symbolic_expressions)
 
     def test_real_two_use_adr_is_refused_before_rewrite(self):
         with artifact_directory("two-use") as root:

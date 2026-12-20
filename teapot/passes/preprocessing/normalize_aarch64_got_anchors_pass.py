@@ -19,8 +19,9 @@ GOT_SCHEMA = "mapping<Offset,tuple<uint64_t,string,int64_t,bool,uint64_t>>"
 # other section are refused as well.
 RELATIVE_TARGET_SECTIONS = frozenset({
     ".text", ".rodata", ".data", ".data.rel.ro", ".bss", ".sdata", ".sbss", ".init_array", ".fini_array"})
-# A name the patch assembler parses as exactly one symbol ("sample+0" is not).
-PLAIN_SYMBOL_NAME = re.compile(r"[A-Za-z_.][A-Za-z0-9_.]*")
+# A name the patch assembler parses as exactly one symbol: not "sample+0",
+# not "." (the location counter), no "@" version suffix, no leading ".".
+PLAIN_SYMBOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
 def record_got_relocations(module, item):
@@ -74,21 +75,31 @@ class NormalizeAArch64GotAnchorsPass(Pass):
 
     @staticmethod
     def _binds_in_module(symbol, entry):
-        """A defined non-TLS LOCAL symbol or HIDDEN/PROTECTED definition.
+        """A defined non-TLS GLOBAL/WEAK symbol of HIDDEN/PROTECTED visibility.
 
-        DEFAULT GLOBAL/WEAK symbols are refused even in an executable:
-        DDisasm's PIE inference also matches a DSO with PT_INTERP and no
-        SONAME, where relinking :got:symbol would emit a preemptible GLOB_DAT.
+        The printer then emits .globl/.hidden for it, so :got:symbol keeps the
+        symbol. A LOCAL symbol gets no such header and GNU as rewrites :got:
+        against it to section+offset, which both linkers bind to the section
+        start. A DEFAULT symbol is refused even in an executable: DDisasm's PIE
+        inference also matches a DSO with PT_INTERP and no SONAME, where
+        relinking :got:symbol would emit a preemptible GLOB_DAT.
         """
         return (entry is not None and entry[4] != 0 and entry[1] in ("OBJECT", "FUNC", "NOTYPE")
                 and isinstance(symbol.referent, (gtirb.DataBlock, gtirb.CodeBlock)) and not symbol.at_end
-                and (entry[2] == "LOCAL" or entry[3] in ("HIDDEN", "PROTECTED")))
+                and entry[2] in ("GLOBAL", "WEAK") and entry[3] in ("HIDDEN", "PROTECTED"))
 
     def begin_module(self, module, functions, rewriting_ctx):
         self.normalized = 0
         facts = module.aux_data.get(GOT_RELOCATIONS)
         forwarding = module.aux_data.get("symbolForwarding")
         info = module.aux_data.get("elfSymbolInfo")
+        # The printer omits every symbol named like an ELF version.
+        versions = module.aux_data.get("elfSymbolVersions")
+        version_names = set()
+        if versions:
+            definitions, needed, _ = versions.data
+            version_names.update(name for names, _ in definitions.values() for name in names)
+            version_names.update(name for library in needed.values() for name in library.values())
         plans = {}
         relative_slots = {}
         for block in sorted(module.code_blocks, key=lambda b: b.address or 0):
@@ -163,7 +174,7 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                                    "RELATIVE relocation must not name a loader symbol")
                     stored = interval.symbolic_expressions.get(offset.displacement)
                     if stored is None:
-                        # Undefined or preemptible aliases are not candidates.
+                        # Undefined, LOCAL or preemptible aliases are not candidates.
                         candidates = [symbol for symbol, entry in (info.data.items() if info else ())
                                       if self._binds_in_module(symbol, entry)
                                       and symbol_address(symbol) == addend]
@@ -179,8 +190,8 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                                    "requires an exact symbol slot expression")
                     target = stored.symbol
                     if not self._binds_in_module(target, info.data.get(target) if info else None):
-                        self._fail("A64_GOT_RELATIVE_NOT_LOCAL", load,
-                                   "requires a defined non-TLS LOCAL or HIDDEN/PROTECTED symbol")
+                        self._fail("A64_GOT_RELATIVE_BINDING", load,
+                                   "requires a defined non-TLS GLOBAL/WEAK HIDDEN/PROTECTED symbol")
                     # The printer names a forwarded symbol (a GOT cell) by its
                     # forwarding target, so :got: would bind that symbol instead.
                     forwarded = forwarding.data.get(target) if forwarding else None
@@ -190,12 +201,12 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                         self._fail("A64_GOT_RELATIVE_SECTION", load,
                                    "target must lie in " + ", ".join(sorted(RELATIVE_TARGET_SECTIONS)))
                     # The patch text names the target, so that name must parse
-                    # as one symbol and denote no other object.
-                    if (not PLAIN_SYMBOL_NAME.fullmatch(target.name)
+                    # as one symbol, be printed, and denote no other object.
+                    if (not PLAIN_SYMBOL_NAME.fullmatch(target.name) or target.name in version_names
                             or any(other.referent is not target.referent
                                    for other in module.symbols_named(target.name))):
                         self._fail("A64_GOT_RELATIVE_NAME", load,
-                                   "target name must be a plain symbol name no other object shares")
+                                   "target name must be a plain, non-version symbol name no other object shares")
                     if symbol_address(target) != addend:
                         self._fail("A64_GOT_RELATIVE_TARGET_ADDRESS", load,
                                    "symbol address must equal the relocation addend")
