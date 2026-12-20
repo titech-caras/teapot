@@ -32,7 +32,7 @@ A table is recovered only when every fact is proven from the lift:
 the exact LLVM sequence, a table address that is the same ADRP/ADD :lo12: pair
 on every path into the dispatch, an index bounded by ``cmp wI|xI, #N`` +
 ``b.hi``/``b.ls`` on every path into the dispatch (and, for a 32-bit compare, a
-32-bit definition of the index), a data block that holds exactly the entries
+32-bit definition of the index), or an unsigned CSEL/UMIN clamp, a data block that holds exactly the entries
 with no other symbol or symbolic expression, and an entry that names a block
 start of the same function. Any dispatch with the anchor shape that fails a
 proof is refused: leaving it raw is a silent wrong jump.
@@ -63,7 +63,7 @@ import json
 from typing import Optional
 
 import gtirb
-from capstone import CS_OP_MEM, CS_OP_REG
+from capstone import CS_OP_IMM, CS_OP_MEM, CS_OP_REG
 from gtirb_functions import Function
 from gtirb_rewriting._adt import BlockOrdering
 from gtirb_rewriting._modify import split_block
@@ -460,9 +460,90 @@ class _Recovery:
             stop = None
         return False
 
+    def _clamp_bound(self, dispatch, index_reg, strict):
+        """Track local unsigned ranges through constants, moves and unsigned clamps.
+
+        Start unknown at the head of a unique fallthrough chain. A select may use
+        a compare only while its flags and compared register remain unchanged.
+        W and X comparisons are kept separate; a W select zeroes the upper half.
+        """
+        unknown = self.analysis(dispatch, strict).unknown
+        chain = [dispatch]
+        while chain[-1] not in unknown and len(chain) < _MAX_CHAIN:
+            parent = _single_fallthrough_parent(chain[-1])
+            if parent is None or parent in chain:
+                break
+            chain.append(parent)
+        ranges, comparison = {}, None
+        for block in reversed(chain):
+            instructions = self.decoded(block)[:1 if block is dispatch else None]
+            if len(self.decoded(block)) * 4 != block.size:
+                return None
+            for inst in instructions:
+                ops, word = inst.operands, _word(inst)
+                width = 64 if word >> 31 else 32
+                mask = (1 << width) - 1
+                def value(reg):
+                    if reg == 31:
+                        return (0, 0)
+                    lo, hi = ranges.get(reg, (0, (1 << 64) - 1))
+                    return (lo, hi) if hi <= mask else (0, mask)
+                result, compare = None, None
+                if word & 0x7f800000 == 0x52800000:  # MOVZ
+                    constant = ((word >> 5) & 65535) << (16 * ((word >> 21) & 3))
+                    result = (constant, constant)
+                elif word & 0x7fe0ffe0 == 0x2a0003e0:  # MOV register
+                    result = value((word >> 16) & 31)
+                elif (inst.mnemonic == "umin" and len(ops) == 3
+                      and all(o.type == CS_OP_REG and inst.reg_name(o.reg).startswith(("w", "x"))
+                              for o in ops[:2])):
+                    a = value(aarch64_register_number(inst.reg_name(ops[1].reg)))
+                    if ops[2].type == CS_OP_IMM and 0 <= ops[2].imm <= mask:
+                        b = (ops[2].imm, ops[2].imm)
+                    elif ops[2].type == CS_OP_REG and inst.reg_name(ops[2].reg).startswith(("w", "x")):
+                        b = value(aarch64_register_number(inst.reg_name(ops[2].reg)))
+                    else:
+                        b = (0, mask)
+                    result = (min(a[0], b[0]), min(a[1], b[1]))
+                elif word & 0x7fe00c00 == 0x1a800000 and comparison is not None:  # CSEL
+                    reg, limit, bits = comparison
+                    condition = (word >> 12) & 15
+                    if bits == width and condition in (2, 3, 8, 9):  # HS, LO, HI, LS
+                        selected = []
+                        for source, cond in (((word >> 5) & 31, condition),
+                                             ((word >> 16) & 31, condition ^ 1)):
+                            lo, hi = value(source)
+                            if source == reg and cond in (3, 9):
+                                hi = min(hi, limit - (cond == 3))
+                            selected.append((lo, hi))
+                        if all(lo <= hi for lo, hi in selected):
+                            result = (min(v[0] for v in selected), max(v[1] for v in selected))
+                if word & 0x7fc0001f == 0x7100001f:  # CMP immediate
+                    compare = ((word >> 5) & 31, (word >> 10) & 4095, width)
+                elif word & 0x7fe0fc1f == 0x6b00001f:  # CMP register, no shift
+                    constant = value((word >> 16) & 31)
+                    if constant[0] == constant[1]:
+                        compare = ((word >> 5) & 31, constant[0], width)
+                killed = _killed(inst)
+                if _writes_flags(inst) or inst.mnemonic.startswith("bl") or inst.mnemonic in ("svc", "hvc", "smc"):
+                    comparison = None
+                if comparison is not None and comparison[0] in killed:
+                    comparison = None
+                for reg in killed:
+                    ranges.pop(reg, None)
+                if result is not None and word & 31 != 31:
+                    ranges[word & 31] = result
+                if compare is not None and compare[0] != 31:
+                    comparison = compare
+        bound = ranges.get(index_reg, (0, (1 << 64) - 1))[1]
+        return bound + 1 if bound < 4096 else None
+
     def index_bound(self, dispatch, index_reg, strict=False):
         """The entry count: every path into the table load passes ``cmp wR|xR, #N`` + ``b.hi`` (or ``b.ls``)
         and then only register moves of R (``mov wD, wR``, ``mov xD, xR``) before the index is used."""
+        clamp = self._clamp_bound(dispatch, index_reg, strict)
+        if clamp is not None:
+            return clamp
         unknown = self.analysis(dispatch, strict).unknown
         chain = [dispatch]
         while True:
@@ -573,24 +654,45 @@ class _Recovery:
                 raise
             count = self.guessed_count(dispatch, data, symbol_address(anchor), error)
         size = 4 * count
-        # The lift may cut a table into data blocks nothing names: those are bytes of the table and are
-        # merged into it. A named block, a code block or one that runs past the table is another object.
-        inner = sorted((b for b in interval.blocks if b is not data and data.offset <= b.offset < data.offset + size),
-                       key=lambda b: b.offset)
-        end = data.offset + data.size
-        for block in inner:
-            if (not isinstance(block, gtirb.DataBlock) or block.offset != end or any(True for _ in block.references)
-                    or block.offset + block.size > data.offset + size):
+        # Validate continuous ownership across byte intervals before changing any bytes.
+        table_end = data.address + size
+        pieces = sorted((b for b in data.section.byte_blocks
+                         if b.size and b.address is not None and b.address < table_end
+                         and b.address + b.size > data.address), key=lambda b: b.address)
+        cursor, groups = data.address, []
+        for block in pieces:
+            if block.address < cursor:
+                self.refuse(dispatch, "another object overlaps the table")
+            if (block.address != cursor or not isinstance(block, gtirb.DataBlock)
+                    or (block is not data and any(not s.at_end or symbol_address(s) != table_end
+                                                 for s in block.references))):
                 self.refuse(dispatch, "another object starts inside the table")
-            end += block.size
-        if end < data.offset + size:
-            self.refuse(dispatch, f"the table blocks hold {end - data.offset} bytes, fewer than {count} entries")
-        if any(data.offset + data.size <= p < data.offset + size for p in interval.symbolic_expressions):
-            self.refuse(dispatch, "the table is partly symbolized")
+            if block is not data and block.address + block.size > table_end:
+                self.refuse(dispatch, "another object starts inside the table")
+            if groups and groups[-1][0].byte_interval is block.byte_interval:
+                groups[-1].append(block)
+            else:
+                groups.append([block])
+            cursor = block.address + block.size
+        if cursor < table_end:
+            self.refuse(dispatch, f"the table blocks hold {cursor - data.address} bytes, fewer than {count} entries")
+        segments, raw = [], bytearray()
+        for group in groups:
+            first, last = group[0], group[-1]
+            owner = first.byte_interval
+            length = min(last.address + last.size, table_end) - first.address
+            if any(first.offset <= p < first.offset + length for p in owner.symbolic_expressions):
+                self.refuse(dispatch, "the table is partly symbolized")
+            if first.offset + length > len(owner.contents):
+                self.refuse(dispatch, "the table contains uninitialized bytes")
+            if (first.address - data.address) % 4 or length % 4:
+                self.refuse(dispatch, "an entry crosses a byte interval boundary")
+            segments.append((owner, first.offset, length))
+            raw.extend(owner.contents[first.offset:first.offset + length])
         function = self.function_of.get(dispatch)
         members = self.module.aux_data["functionBlocks"].data[function] if function is not None else set()
         base = symbol_address(anchor)
-        contents = bytes(interval.contents[data.offset:data.offset + size])
+        contents = bytes(raw)
         addresses = []
         for position in range(0, size, 4):
             address = base + int.from_bytes(contents[position:position + 4], "little", signed=True)
@@ -599,12 +701,16 @@ class _Recovery:
                                       "of the dispatching function")
             addresses.append(address)
         # Mutate only after every proof has passed.
-        for block in inner:
-            interval.blocks.discard(block)
-            for aux in self.module.aux_data.values():
-                if isinstance(aux.data, dict):
-                    aux.data.pop(block, None)
-        data.size = max(data.size, size)
+        for group in groups:
+            first, last = group[0], group[-1]
+            first.size = last.address + last.size - first.address
+            for block in group[1:]:
+                for symbol in list(block.references):
+                    symbol.referent = first  # only at_end symbols survived the checks above
+                block.byte_interval.blocks.discard(block)
+                for aux in self.module.aux_data.values():
+                    if isinstance(aux.data, dict):
+                        aux.data.pop(block, None)
         for address in sorted(set(addresses), reverse=True):
             owner = next(b for b in self.module.code_blocks_on(address) if b.size and b in members)
             if owner.address != address:
@@ -633,9 +739,15 @@ class _Recovery:
         # A split may have replaced the table object of this aux data: read it afterwards.
         widths = self.module.aux_data["symbolicExpressionSizes"].data
         for position, target in zip(range(0, size, 4), targets):
-            interval.symbolic_expressions[data.offset + position] = gtirb.SymAddrAddr(
+            address = data.address + position
+            owner, start, length = next(seg for seg in segments
+                                       if seg[0].address + seg[1] <= address < seg[0].address + seg[1] + seg[2])
+            offset = address - owner.address
+            if offset + 4 > start + length:
+                self.refuse(dispatch, "an entry crosses a byte interval boundary")
+            owner.symbolic_expressions[offset] = gtirb.SymAddrAddr(
                 scale=1, offset=0, symbol1=names[target], symbol2=anchor)
-            widths[gtirb.Offset(interval, data.offset + position)] = 4
+            widths[gtirb.Offset(owner, offset)] = 4
         encodings = self.module.aux_data.get("encodings")
         if encodings is not None:
             encodings.data.pop(data, None)
@@ -656,52 +768,76 @@ class _Recovery:
     def guessed_count(self, dispatch, data, base, error):
         """Opt-in: the entry count of a table no bound check covers, from the binary alone.
 
-        The table is the lift's object at the proven address: it runs to the first boundary the lift has (a
-        block something names or references, code, a symbolic expression, a gap or the end of the bytes);
-        data blocks nothing names or references are pieces of it, as in ``recover``. The count is accepted only
-        when every entry of that object names an instruction of the function and the end is certain: the word
-        after it does not name one, or a named object or another dispatch's proven table starts there.
-        Anything else, including valid-looking entries running on past a mere label, keeps the refusal."""
+        Contiguous intervals of a section form one address space. Every owned word must
+        name an instruction of the function. Only a recovered table, named data object
+        (using the symbol's actual address), or section end excludes further entries.
+        Gaps, local labels and non-case words are not positive boundaries. Known padding
+        is never consumed. These are opt-in guesses, not proofs of an object's extent."""
         unproved = str(error).split(": ", 1)[1].split(". The lift left")[0]
-        interval = data.byte_interval
-        expressions = interval.symbolic_expressions
-        end, boundary = data.offset + data.size, None
-        for block in sorted((b for b in interval.blocks if b is not data and b.size and b.offset >= data.offset),
-                            key=lambda b: b.offset):
-            if block.offset < end:
+        section = data.byte_interval.section
+        intervals = sorted((i for i in section.byte_intervals if i.address is not None), key=lambda i: i.address)
+        blocks = sorted((b for i in intervals for b in i.blocks if b.size), key=lambda b: b.address)
+        expressions = {i.address + p for i in intervals for p in i.symbolic_expressions}
+        boundaries = {symbol_address(t): "another recovered table" for _, t, _ in self.recovered}
+        for symbol in self.module.symbols:
+            if (isinstance(symbol.referent, gtirb.DataBlock) and symbol.referent.section is section
+                    and not symbol.name.startswith((".L", "$"))):
+                boundaries.setdefault(symbol_address(symbol), "a named object")
+        section_end = max(i.address + i.size for i in intervals)
+        padding = self.module.aux_data.get("padding")
+        padding_ranges = []
+        if padding is not None:
+            for offset, length in padding.data.items():
+                owner = offset.element_id
+                if getattr(owner, "section", None) is section and owner.address is not None:
+                    begin = owner.address + offset.displacement
+                    padding_ranges.append((begin, begin + length))
+        while any(end == section_end for begin, end in padding_ranges):
+            section_end = min(begin for begin, end in padding_ranges if end == section_end)
+        boundaries.setdefault(section_end, "section end")
+        end = data.address + data.size
+        for block in blocks:
+            if block is data or block.address + block.size <= data.address:
+                continue
+            if block.address < end:
                 self.refuse(dispatch, f"{unproved}; another object overlaps the table at {data.address:#x}")
-            if (block.offset > end or not isinstance(block, gtirb.DataBlock) or any(True for _ in block.references)
-                    or any(block.offset <= p < block.offset + block.size for p in expressions)):
-                boundary = block if block.offset == end else None
+            if end in boundaries:
                 break
-            end = block.offset + block.size
-        size = end - data.offset
-        if size % 4 or any(data.offset < p < end for p in expressions):
+            if (block.address != end or not isinstance(block, gtirb.DataBlock)
+                    or any(not s.at_end for s in block.references)
+                    or any(block.address <= p < block.address + block.size for p in expressions)):
+                break
+            end += block.size
+        if any(begin < end and finish > data.address for begin, finish in padding_ranges):
+            self.refuse(dispatch, f"{unproved}; padding overlaps the proposed table")
+        if any(data.address < boundary < end for boundary in boundaries):
+            self.refuse(dispatch, f"{unproved}; a positive boundary lies inside the lift's object")
+        size = end - data.address
+        if size % 4 or any(data.address <= p < end for p in expressions):
             self.refuse(dispatch, f"{unproved}; the lift's object at {data.address:#x} is not a run of 32-bit entries")
         members = self.members(self.function_of.get(dispatch))
 
-        def names_case(position):
+        def names_case(address):
+            pieces = [i for i in intervals if i.address <= address < i.address + i.size]
+            if len(pieces) != 1:
+                return False
+            interval = pieces[0]
+            position = address - interval.address
             if position + 4 > len(interval.contents):
                 return False
             entry = int.from_bytes(bytes(interval.contents[position:position + 4]), "little", signed=True)
             return self.case_block(dispatch, members, base + entry) is not None
 
         count = size // 4
-        bad = next((n for n in range(count) if not names_case(data.offset + 4 * n)), None)
+        bad = next((n for n in range(count) if not names_case(data.address + 4 * n)), None)
         if bad is not None:
             self.refuse(dispatch, f"{unproved}; entry {bad} of the lift's {count}-entry object at {data.address:#x} "
                                   "is not an instruction of the function")
-        if not names_case(end):
-            after = "no case"
-        elif boundary is not None and boundary in {table.referent for _, table, _ in self.recovered}:
-            after = "another recovered table"
-        elif boundary is not None and any(not s.name.startswith((".L", "$")) for s in boundary.references):
-            after = "a named object"
-        else:
-            self.refuse(dispatch, f"{unproved}; entries past the lift's object end at {interval.address + end:#x} "
-                                  "still name instructions of the function, so the extent is uncertain")
+        after = boundaries.get(end)
+        if after is None:
+            self.refuse(dispatch, f"{unproved}; no positive boundary at {end:#x}, so the extent is uncertain")
         record = dict(dispatch=hex(dispatch.address), load=hex(self.decoded(dispatch)[1].address),
-                      table=hex(data.address), count=count, end=hex(interval.address + end), after=after,
+                      table=hex(data.address), count=count, end=hex(end), after=after, boundary=after,
                       unproved=unproved)
         self.guessed[dispatch] = record
         print("[teapot] WARNING guessed AArch64 32-bit jump table extent " + json.dumps(record, sort_keys=True),

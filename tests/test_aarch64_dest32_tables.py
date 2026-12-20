@@ -375,14 +375,15 @@ class Dest32GuessTests(unittest.TestCase):
     The table address is proven as above; the count comes from the lift's object at that address."""
     build, loop_spec = Dest32PathTests.build, Dest32PathTests.loop_spec
 
-    def unbounded(self, after, name):
-        """The loop with no bound check (the index is ``opcode - 1``); the table's three entries are followed by
-        one word in a block named ``name``: the offset of block ``after`` from the anchor, or a word naming
-        nothing if ``after`` is None."""
+    def unbounded(self, after=None, name=None):
+        """The loop with no bound check and three table entries. A named trailing block, if requested, holds
+        the offset of block ``after`` from the anchor or a non-case word if ``after`` is None."""
         spec, edges, table = self.loop_spec()
         spec[1] = ["ldrb w8, [x19, x20]\nadd x20, x20, #1\nsub w8, w8, #1"]
         edges = [e for e in edges if e[0] != 1] + [(1, 2, FALL, False, True)]
         module, blocks, (data,), _ = self.build(spec, edges, table)
+        if name is None:
+            return module, blocks, data
         interval = data.byte_interval
         word = 0x7fff0000 if after is None else blocks[after].address - blocks[2].address
         interval.contents = bytes(interval.contents) + word.to_bytes(4, "little", signed=True)
@@ -398,12 +399,10 @@ class Dest32GuessTests(unittest.TestCase):
         with self.assertRaisesRegex(UnrecoverableJumpTable, "an arrival is not a conditional branch"):
             self.recover(module, guess=False)
 
-    def test_object_end_followed_by_a_non_case_is_the_extent(self):
-        module, blocks, data = self.unbounded(None, ".L_800c")
-        self.assertEqual(self.recover(module), 1)
-        entries = [data.byte_interval.symbolic_expressions[p] for p in (0, 4, 8)]
-        self.assertEqual([e.symbol1.referent for e in entries], [blocks[3], blocks[4], blocks[6]])
-        self.assertNotIn(12, data.byte_interval.symbolic_expressions)
+    def test_object_end_followed_by_a_non_case_refuses(self):
+        module, _, _ = self.unbounded(None, ".L_800c")
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "no positive boundary"):
+            self.recover(module)
 
     def test_object_end_at_a_named_object_is_the_extent(self):
         module, _, data = self.unbounded(3, "lookup_table")
@@ -436,6 +435,113 @@ class Dest32GuessTests(unittest.TestCase):
         contents[4:8] = (0x7fff0000).to_bytes(4, "little")
         data.byte_interval.contents = bytes(contents)
         with self.assertRaisesRegex(UnrecoverableJumpTable, "entry 1 of the lift's 3-entry object"):
+            self.recover(module)
+
+    def test_unsigned_select_clamps_are_proven_without_opt_in(self):
+        for clamp in ("mov w9, #2\n.long 0x1ac96d08",  # umin w8, w8, w9 (CSSC)
+                      ".long 0x11cc0908",  # umin w8, w8, #2
+                      "cmp w8, #2\ncsel w8, w8, wzr, ls",
+                      "cmp w8, #2\ncsel w8, wzr, w8, hi",
+                      "cmp w8, #3\ncsel w8, w8, wzr, lo",
+                      "mov w9, #2\ncmp w8, w9\ncsel w8, w8, w9, ls",
+                      "mov x9, #2\ncmp x8, x9\ncsel x8, x9, x8, hi"):
+            with self.subTest(clamp=clamp):
+                spec, edges, cases = self.loop_spec()
+                spec[1] = ["ldrb w8, [x19]\n" + clamp]
+                edges = [e for e in edges if e[0] != 1] + [(1, 2, FALL, False, True)]
+                module, _, _, _ = self.build(spec, edges, cases)
+                self.assertEqual(self.recover(module, guess=False), 1)
+
+    def test_invalid_select_clamps_are_not_proven(self):
+        for clamp in ("cmp w8, #2\ncsel w8, w8, wzr, le",
+                      "cmp w8, #2\nadds w10, w10, #1\ncsel w8, w8, wzr, ls",
+                      "cmp w8, #2\nadd w8, w8, #1\ncsel w8, w8, wzr, ls",
+                      "cmp w8, #2\ncsel x8, x8, xzr, ls",
+                      "cmp w8, #2\ncsel w8, w8, w10, ls"):
+            with self.subTest(clamp=clamp):
+                spec, edges, cases = self.loop_spec()
+                spec[1] = ["ldrb w8, [x19]\n" + clamp]
+                edges = [e for e in edges if e[0] != 1] + [(1, 2, FALL, False, True)]
+                module, _, _, _ = self.build(spec, edges, cases)
+                with self.assertRaises(UnrecoverableJumpTable):
+                    self.recover(module, guess=False)
+
+    def test_padding_is_not_guessed_as_entries(self):
+        module, _, data = self.unbounded()
+        module.aux_data["padding"] = gtirb.AuxData(
+            {gtirb.Offset(data.byte_interval, 8): 4}, "mapping<Offset,uint64_t>")
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "padding"):
+            self.recover(module)
+
+    def assert_three_entries_or_refusal(self, module):
+        try:
+            self.recover(module)
+        except UnrecoverableJumpTable:
+            return
+        rodata = next(s for s in module.sections if s.name == ".rodata")
+        entries = sorted(i.address + offset for i in rodata.byte_intervals
+                         for offset, expr in i.symbolic_expressions.items() if isinstance(expr, gtirb.SymAddrAddr))
+        self.assertEqual(entries, [0x8000, 0x8004, 0x8008])
+
+    def test_an_adjacent_unnamed_integer_stays_data(self):
+        # Every input selects index 0, 1 or 2. Case 0 reads the next word as an integer through the table base.
+        spec, edges, cases = self.loop_spec(case0="ldr w0, [x24, #12]")
+        spec[1] = ["ldrb w8, [x19], #1\ncmp w8, #2\ncsel w8, w8, wzr, ls"]
+        edges = [e for e in edges if e[0] != 1] + [(1, 2, FALL, False, True)]
+        module, blocks, (data,), _ = self.build(spec, edges, cases)
+        interval = data.byte_interval
+        scalar = 28
+        self.assertEqual(blocks[2].address + scalar, blocks[5].address)
+        interval.contents += scalar.to_bytes(4, "little") + (0x7fff0000).to_bytes(4, "little")
+        interval.size = len(interval.contents)
+        gtirb.DataBlock(offset=12, size=4, byte_interval=interval)
+        following = gtirb.DataBlock(offset=16, size=4, byte_interval=interval)
+        gtirb.Symbol(".L_after", payload=following, module=module)
+        self.assert_three_entries_or_refusal(module)
+
+    def test_a_table_can_continue_in_the_next_byte_interval(self):
+        module, _, data = self.unbounded()
+        interval = data.byte_interval
+        tail = gtirb.ByteInterval(address=interval.address + 8, contents=interval.contents[8:],
+                                  section=interval.section)
+        gtirb.DataBlock(size=4, byte_interval=tail)
+        interval.contents = interval.contents[:8]
+        interval.size = data.size = 8
+        self.assertEqual(self.recover(module), 1)
+        entries = sorted(i.address + p for i in interval.section.byte_intervals
+                         for p in i.symbolic_expressions)
+        self.assertEqual(entries, [0x8000, 0x8004, 0x8008])
+
+    def test_a_symbol_at_the_end_of_the_last_entry_does_not_shorten_the_table(self):
+        module, _, data = self.unbounded(None, ".L_after")
+        data.size = 8
+        last = gtirb.DataBlock(offset=8, size=4, byte_interval=data.byte_interval)
+        gtirb.Symbol("table_end", payload=last, at_end=True, module=module)
+        self.assertEqual(self.recover(module), 1)
+        self.assertEqual(sorted(data.byte_interval.symbolic_expressions), [0, 4, 8])
+        self.assertEqual(dest32.symbol_address(next(module.symbols_named("table_end"))), 0x800c)
+
+    def test_overlapping_block_refuses_a_guess(self):
+        module, _, data = self.unbounded()
+        gtirb.DataBlock(offset=4, size=4, byte_interval=data.byte_interval)
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "overlaps the table"):
+            self.recover(module)
+
+    def test_a_block_starting_before_the_table_can_overlap_it(self):
+        module, _, data = self.unbounded()
+        interval = data.byte_interval
+        interval.address -= 4
+        interval.contents = bytes(4) + interval.contents
+        interval.size = len(interval.contents)
+        data.offset = 4
+        gtirb.DataBlock(offset=0, size=8, byte_interval=interval)
+        with self.assertRaises(UnrecoverableJumpTable):
+            self.recover(module)
+
+    def test_partial_word_refuses_a_guess(self):
+        module, _, data = self.unbounded()
+        data.size -= 1
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "not a run of 32-bit entries"):
             self.recover(module)
 
 
