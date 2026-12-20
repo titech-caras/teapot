@@ -223,6 +223,89 @@ int main(void) {
     return 0;
 }
 """
+# REVIEW-2 P2 on 228b034: a GNU ld PIE (no libc) whose zero-size hidden
+# data_end ends .data where hidden bss_first starts .bss; _start exits with
+# data_end - arr, 16, loading data_end through the ADR-anchored GOT load.
+BOUNDARY_PIE = """
+.text
+.globl _start
+.type _start,%function
+_start:
+    bl compute
+    mov x8, #93
+    svc #0
+.size _start,.-_start
+compute:
+    adr x1, anchor
+    ldr x1, [x1, :gotpage_lo15:data_end]
+    adrp x2, arr
+    add x2, x2, :lo12:arr
+    sub x0, x1, x2
+    ret
+.data
+.balign 8
+.globl arr
+.hidden arr
+.type arr,%object
+arr: .xword 1, 2
+.size arr,16
+.globl data_end
+.hidden data_end
+.type data_end,%object
+data_end:
+.size data_end,0
+.section .bss,"aw"
+.balign 8
+.globl bss_first
+.hidden bss_first
+.type bss_first,%object
+bss_first: .zero 8
+.size bss_first,8
+""" + ANCHOR
+# One object linked after the rewritten one, where the runtime archives
+# (libcheckpoint.a, libhfuzz.a, libhfcommon.a) follow inst.o in the Exp2 link.
+EXTRA_OBJECT = """
+.data
+.balign 8
+.globl extra_data
+.type extra_data,%object
+extra_data: .xword 0x99
+.size extra_data,8
+.bss
+.balign 64
+.globl extra_bss
+.type extra_bss,%object
+extra_bss: .zero 64
+.size extra_bss,64
+.section .note.GNU-stack,"",%progbits
+"""
+
+
+def loader_got_facts(path):
+    """A standalone executable's loader GOT relocations, read as the Exp2
+    recorder (record_static_got.py) reads them: allocated RELA entries that
+    relocate .got/.got.plt slots."""
+    from elftools.elf.elffile import ELFFile
+    from elftools.elf.relocation import RelocationSection
+    rows = []
+    with open(path, "rb") as stream:
+        elf = ELFFile(stream)
+        dynsym = elf.get_section_by_name(".dynsym")
+        gots = [got for got in (elf.get_section_by_name(".got"), elf.get_section_by_name(".got.plt"))
+                if got is not None]
+        for section in elf.iter_sections():
+            if not isinstance(section, RelocationSection) or not section["sh_flags"] & 2:
+                continue
+            for relocation in section.iter_relocations():
+                address = relocation["r_offset"]
+                if any(got["sh_addr"] <= address and address + 8 <= got["sh_addr"] + got["sh_size"]
+                       for got in gots):
+                    symbol = dynsym.get_symbol(relocation["r_info_sym"])
+                    rows.append((address, relocation["r_info_type"], symbol.name,
+                                 relocation.entry.get("r_addend", 0), symbol["st_shndx"] == "SHN_UNDEF", 0))
+    return dict(machine="EM_AARCH64", aarch64_got_relocations=rows)
+
+
 # A hidden provider_value after a pad object, at .data+8, where a LOCAL target
 # would bind the section start (see LOCAL_TARGET_CASES). It is .globl in the
 # input so GNU as keeps the input's GOT relocation on the symbol; the linker
@@ -710,6 +793,61 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                                                QEMU + ["LD_LIBRARY_PATH=" + str(library.parent), root / "main"])
                             self.assertEqual(rerun.stdout, baseline.stdout)
                         self.refuse_or_show_relink(root, ir, flags, code, same_output, libs=libs)
+
+    def test_relative_got_rejects_target_at_section_boundary(self):
+        # REVIEW-2 P2: the addend is both the end of .data (data_end, at_end)
+        # and the start of .bss (bss_first). Normalized as :got:bss_first, an
+        # object linked after the rewritten one lands between the two: the
+        # program exits 64 (GNU ld) or 48 (lld) instead of 16.
+        qemu = QEMU[:5]
+        for stored in (True, False):
+            with self.subTest(stored=stored), artifact_directory("relative-boundary-" + str(stored)) as root:
+                (root / "input.s").write_text(BOUNDARY_PIE)
+                self.stage(root, "LINK-PIE", [CC, "-fuse-ld=bfd", "-pie", "-nostdlib", "-nostartfiles",
+                    "-Wl,-z,separate-code", root / "input.s", "-o", root / "prog"])
+                self.assertEqual(subprocess.run(qemu + [root / "prog"], timeout=60).returncode, 16)
+                item = loader_got_facts(root / "prog")
+                self.assertEqual([row[1] for row in item["aarch64_got_relocations"]], [1027])
+                addend = item["aarch64_got_relocations"][0][3]
+                self.stage(root, "LIFT", ["ddisasm", root / "prog", "--ir", root / "input.gtirb", "-j", "1"])
+                ir = gtirb.IR.load_protobuf(root / "input.gtirb")
+                module = ir.modules[0]
+                record_got_relocations(module, item)
+                data_end = next(module.symbols_named("data_end"))
+                bss_first = next(module.symbols_named("bss_first"))
+                self.assertTrue(data_end.at_end)
+                self.assertEqual(data_end.referent.address + data_end.referent.size, addend)
+                self.assertEqual((bss_first.referent.section.name, bss_first.referent.address), (".bss", addend))
+                self.assertEqual(module.aux_data["elfSymbolInfo"].data[bss_first][2:4], ("GLOBAL", "HIDDEN"))
+                offset = next(iter(module.aux_data["teapotAArch64GotRelocations"].data))
+                if not stored:  # The zero-slot form: the pass picks the target by addend.
+                    offset.element_id.symbolic_expressions.pop(offset.displacement, None)
+                normalization = NormalizeAArch64GotAnchorsPass(GtirbInstructionDecoder(module.isa))
+                manager = PassManager()
+                manager.add(normalization)
+                try:
+                    manager.run(ir)
+                except ValueError as error:
+                    self.assertRegex(str(error), "A64_GOT_RELATIVE_BOUNDARY")
+                    self.assertEqual(normalization.normalized, 0)
+                    continue
+                # Normalized: print and relink as the Exp2 cells do, one object after it.
+                ir.save_protobuf(root / "normalized.gtirb")
+                self.stage(root, "PRINT", ["gtirb-pprinter", "--ir", root / "normalized.gtirb", "--asm",
+                    root / "inst.S", "--policy", "complete", "--shared", "no"])
+                self.stage(root, "ASSEMBLE", [CC, "-c", "-Wa,--fatal-warnings", root / "inst.S", "-o", root / "inst.o"])
+                (root / "extra.s").write_text(EXTRA_OBJECT)
+                self.stage(root, "ASSEMBLE-EXTRA", [CC, "-c", root / "extra.s", "-o", root / "extra.o"])
+                exits = {}
+                for label, argv in (("pie-bfd", [CC, "-fuse-ld=bfd", "-pie", "-nostdlib", "-nostartfiles"]),
+                                    ("exp2-lld", [CC, "-B/usr/lib/llvm-18/bin/", "-fuse-ld=lld",
+                                                  "-Wl,-z,separate-code", "-no-pie", "-static",
+                                                  "-nostartfiles", "-nostdlib"])):
+                    relinked = root / ("relinked-" + label)
+                    self.stage(root, "LINK-" + label, argv + [root / "inst.o", root / "extra.o", "-o", relinked])
+                    exits[label] = subprocess.run(qemu + [relinked], timeout=60).returncode
+                self.assertEqual(exits, {"pie-bfd": 16, "exp2-lld": 16})
+                self.fail("normalized instead of refusing with A64_GOT_RELATIVE_BOUNDARY")
 
     def test_relative_got_rejects_undefined_target(self):
         def mutate(module, facts, offset, stored):

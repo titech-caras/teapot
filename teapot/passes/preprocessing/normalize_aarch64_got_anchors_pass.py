@@ -88,6 +88,23 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                 and isinstance(symbol.referent, (gtirb.DataBlock, gtirb.CodeBlock)) and not symbol.at_end
                 and entry[2] in ("GLOBAL", "WEAK") and entry[3] in ("HIDDEN", "PROTECTED"))
 
+    @staticmethod
+    def _boundary_addresses(module):
+        """Addresses an addend cannot attribute to one object.
+
+        Where one section ends and another starts, and where any symbol sits
+        at the end of its block (DDisasm's end-of-section markers), an addend
+        may mean the end of one object or the start of the next. Anything the
+        relink places between them separates the two.
+        """
+        sections = [section for section in module.sections if section.address is not None]
+        starts = {section.address for section in sections}
+        ends = {section.address + section.size for section in sections if section.size}
+        at_end = {symbol.referent.address + symbol.referent.size for symbol in module.symbols
+                  if symbol.at_end and isinstance(symbol.referent, gtirb.ByteBlock)
+                  and symbol.referent.address is not None}
+        return (starts & ends) | at_end
+
     def begin_module(self, module, functions, rewriting_ctx):
         self.normalized = 0
         facts = module.aux_data.get(GOT_RELOCATIONS)
@@ -100,6 +117,7 @@ class NormalizeAArch64GotAnchorsPass(Pass):
             definitions, needed, _ = versions.data
             version_names.update(name for names, _ in definitions.values() for name in names)
             version_names.update(name for library in needed.values() for name in library.values())
+        boundaries = None
         plans = {}
         relative_slots = {}
         for block in sorted(module.code_blocks, key=lambda b: b.address or 0):
@@ -210,6 +228,13 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                     if symbol_address(target) != addend:
                         self._fail("A64_GOT_RELATIVE_TARGET_ADDRESS", load,
                                    "symbol address must equal the relocation addend")
+                    # The addend alone cannot tell the end of one object from
+                    # the start of the next (REVIEW-2 P2): refuse it at either.
+                    if boundaries is None:
+                        boundaries = self._boundary_addresses(module)
+                    if addend in boundaries:
+                        self._fail("A64_GOT_RELATIVE_BOUNDARY", load,
+                                   "addend is a section boundary or the end of a symbol's block")
                 else:
                     if kind not in (257, 1025):
                         self._fail("A64_GOT_RELOCATION_TYPE", load, "requires ABS64 or GLOB_DAT")
