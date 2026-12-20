@@ -465,6 +465,9 @@ class _Recovery:
 
         Start unknown at the head of a unique fallthrough chain. A select may use
         a compare only while its flags and compared register remain unchanged.
+        Ranges here are exact contiguous domains from unsigned loads, constants,
+        moves and certified clamps, not conservative upper bounds. A clamp count
+        requires the complete 0..bound domain and a fallback no greater than bound.
         W and X comparisons are kept separate; a W select zeroes the upper half.
         """
         unknown = self.analysis(dispatch, strict).unknown
@@ -474,7 +477,7 @@ class _Recovery:
             if parent is None or parent in chain:
                 break
             chain.append(parent)
-        ranges, comparison = {}, None
+        ranges, clamped, comparison = {}, set(), None
         for block in reversed(chain):
             instructions = self.decoded(block)[:1 if block is dispatch else None]
             if len(self.decoded(block)) * 4 != block.size:
@@ -486,43 +489,64 @@ class _Recovery:
                 def value(reg):
                     if reg == 31:
                         return (0, 0)
-                    lo, hi = ranges.get(reg, (0, (1 << 64) - 1))
-                    return (lo, hi) if hi <= mask else (0, mask)
-                result, compare = None, None
+                    known = ranges.get(reg)
+                    if known is None:
+                        return None
+                    lo, hi = known
+                    if hi <= mask:
+                        return known
+                    # Truncating a complete unsigned domain still gives a complete domain.
+                    return (0, mask) if lo == 0 and hi == (1 << 64) - 1 else None
+
+                result, compare, certified = None, None, False
                 if word & 0x7f800000 == 0x52800000:  # MOVZ
                     constant = ((word >> 5) & 65535) << (16 * ((word >> 21) & 3))
                     result = (constant, constant)
                 elif word & 0x7fe0ffe0 == 0x2a0003e0:  # MOV register
-                    result = value((word >> 16) & 31)
+                    source = (word >> 16) & 31
+                    result, certified = value(source), source in clamped
+                elif (inst.mnemonic in ("ldr", "ldur", "ldrb", "ldurb", "ldrh", "ldurh")
+                      and len(ops) >= 2 and ops[0].type == CS_OP_REG and ops[1].type == CS_OP_MEM
+                      and inst.reg_name(ops[0].reg).startswith(("w", "x"))):
+                    # These unsigned loads introduce the complete value domain of their width.
+                    # Unknown arithmetic is deliberately not treated as a complete domain.
+                    bits = (8 if inst.mnemonic.endswith("b") else 16 if inst.mnemonic.endswith("h")
+                            else 32 if inst.reg_name(ops[0].reg).startswith("w") else 64)
+                    result = (0, (1 << bits) - 1)
                 elif (inst.mnemonic == "umin" and len(ops) == 3
                       and all(o.type == CS_OP_REG and inst.reg_name(o.reg).startswith(("w", "x"))
                               for o in ops[:2])):
                     a = value(aarch64_register_number(inst.reg_name(ops[1].reg)))
+                    b = None
                     if ops[2].type == CS_OP_IMM and 0 <= ops[2].imm <= mask:
                         b = (ops[2].imm, ops[2].imm)
                     elif ops[2].type == CS_OP_REG and inst.reg_name(ops[2].reg).startswith(("w", "x")):
                         b = value(aarch64_register_number(inst.reg_name(ops[2].reg)))
-                    else:
-                        b = (0, mask)
-                    result = (min(a[0], b[0]), min(a[1], b[1]))
+                    for source, limit in ((a, b), (b, a)):
+                        if (source is not None and limit is not None and source[0] == 0
+                                and limit[0] == limit[1] and source[1] >= limit[1]):
+                            result, certified = (0, limit[1]), True
+                            break
                 elif word & 0x7fe00c00 == 0x1a800000 and comparison is not None:  # CSEL
                     reg, limit, bits = comparison
                     condition = (word >> 12) & 15
                     if bits == width and condition in (2, 3, 8, 9):  # HS, LO, HI, LS
-                        selected = []
-                        for source, cond in (((word >> 5) & 31, condition),
-                                             ((word >> 16) & 31, condition ^ 1)):
-                            lo, hi = value(source)
-                            if source == reg and cond in (3, 9):
-                                hi = min(hi, limit - (cond == 3))
-                            selected.append((lo, hi))
-                        if all(lo <= hi for lo, hi in selected):
-                            result = (min(v[0] for v in selected), max(v[1] for v in selected))
+                        left, right = (word >> 5) & 31, (word >> 16) & 31
+                        source, fallback, cond = ((left, right, condition) if condition in (3, 9)
+                                                  else (right, left, condition ^ 1))
+                        bound = limit - (cond == 3)
+                        source_range, fallback_range = value(source), value(fallback)
+                        if (source == reg and source_range is not None and fallback_range is not None
+                                and source_range[0] == 0 and source_range[1] >= bound >= 0
+                                and 0 <= fallback_range[0] <= fallback_range[1] <= bound):
+                            # The checked arm covers every value 0..bound; the other arm adds none.
+                            # Even an unreachable fallback above bound invalidates this proof.
+                            result, certified = (0, bound), True
                 if word & 0x7fc0001f == 0x7100001f:  # CMP immediate
                     compare = ((word >> 5) & 31, (word >> 10) & 4095, width)
                 elif word & 0x7fe0fc1f == 0x6b00001f:  # CMP register, no shift
                     constant = value((word >> 16) & 31)
-                    if constant[0] == constant[1]:
+                    if constant is not None and constant[0] == constant[1]:
                         compare = ((word >> 5) & 31, constant[0], width)
                 killed = _killed(inst)
                 if _writes_flags(inst) or inst.mnemonic.startswith("bl") or inst.mnemonic in ("svc", "hvc", "smc"):
@@ -531,12 +555,15 @@ class _Recovery:
                     comparison = None
                 for reg in killed:
                     ranges.pop(reg, None)
+                    clamped.discard(reg)
                 if result is not None and word & 31 != 31:
                     ranges[word & 31] = result
+                    if certified:
+                        clamped.add(word & 31)
                 if compare is not None and compare[0] != 31:
                     comparison = compare
         bound = ranges.get(index_reg, (0, (1 << 64) - 1))[1]
-        return bound + 1 if bound < 4096 else None
+        return bound + 1 if index_reg in clamped and ranges[index_reg][0] == 0 and bound < 4096 else None
 
     def index_bound(self, dispatch, index_reg, strict=False):
         """The entry count: every path into the table load passes ``cmp wR|xR, #N`` + ``b.hi`` (or ``b.ls``)
@@ -669,6 +696,8 @@ class _Recovery:
                 self.refuse(dispatch, "another object starts inside the table")
             if block is not data and block.address + block.size > table_end:
                 self.refuse(dispatch, "another object starts inside the table")
+            if any(s.at_end and symbol_address(s) < table_end for s in block.references):
+                self.refuse(dispatch, "an end marker lies inside the table")
             if groups and groups[-1][0].byte_interval is block.byte_interval:
                 groups[-1].append(block)
             else:
@@ -769,8 +798,8 @@ class _Recovery:
         """Opt-in: the entry count of a table no bound check covers, from the binary alone.
 
         Contiguous intervals of a section form one address space. Every owned word must
-        name an instruction of the function. Only a recovered table, named data object
-        (using the symbol's actual address), or section end excludes further entries.
+        name an existing code-block start of the function. Only a recovered table,
+        nonzero-size ELF OBJECT/FUNC start, or section end excludes further entries.
         Gaps, local labels and non-case words are not positive boundaries. Known padding
         is never consumed. These are opt-in guesses, not proofs of an object's extent."""
         unproved = str(error).split(": ", 1)[1].split(". The lift left")[0]
@@ -779,10 +808,12 @@ class _Recovery:
         blocks = sorted((b for i in intervals for b in i.blocks if b.size), key=lambda b: b.address)
         expressions = {i.address + p for i in intervals for p in i.symbolic_expressions}
         boundaries = {symbol_address(t): "another recovered table" for _, t, _ in self.recovered}
-        for symbol in self.module.symbols:
-            if (isinstance(symbol.referent, gtirb.DataBlock) and symbol.referent.section is section
-                    and not symbol.name.startswith((".L", "$"))):
-                boundaries.setdefault(symbol_address(symbol), "a named object")
+        info = self.module.aux_data.get("elfSymbolInfo")
+        for symbol, properties in (() if info is None else info.data.items()):
+            if (isinstance(symbol.referent, (gtirb.DataBlock, gtirb.CodeBlock))
+                    and symbol.referent.section is section and not symbol.at_end
+                    and properties[0] > 0 and properties[1] in ("OBJECT", "FUNC")):
+                boundaries.setdefault(symbol_address(symbol), "an ELF sized object/function")
         section_end = max(i.address + i.size for i in intervals)
         padding = self.module.aux_data.get("padding")
         padding_ranges = []
@@ -826,7 +857,8 @@ class _Recovery:
             if position + 4 > len(interval.contents):
                 return False
             entry = int.from_bytes(bytes(interval.contents[position:position + 4]), "little", signed=True)
-            return self.case_block(dispatch, members, base + entry) is not None
+            target = self.case_block(dispatch, members, base + entry)
+            return target is not None and target.address == base + entry
 
         count = size // 4
         bad = next((n for n in range(count) if not names_case(data.address + 4 * n)), None)

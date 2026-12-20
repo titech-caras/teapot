@@ -406,6 +406,7 @@ class Dest32GuessTests(unittest.TestCase):
 
     def test_object_end_at_a_named_object_is_the_extent(self):
         module, _, data = self.unbounded(3, "lookup_table")
+        self.elf_symbol(module, next(module.symbols_named("lookup_table")), 4, "OBJECT")
         self.assertEqual(self.recover(module), 1)
         self.assertNotIn(12, data.byte_interval.symbolic_expressions)
 
@@ -473,6 +474,99 @@ class Dest32GuessTests(unittest.TestCase):
         with self.assertRaisesRegex(UnrecoverableJumpTable, "padding"):
             self.recover(module)
 
+    @staticmethod
+    def elf_symbol(module, symbol, size, kind):
+        module.aux_data.setdefault("elfSymbolInfo", gtirb.AuxData(
+            {}, "mapping<UUID,tuple<uint64_t,string,string,string,uint64_t>>")).data[symbol] = (
+                size, kind, "LOCAL", "DEFAULT", 0)
+
+    def modulo_three(self, boundary="end", middle=False, clamp=None):
+        spec, edges, cases = self.loop_spec(case0="ldr w0, [x24, #12]")
+        spec[1] = ["ldrb w8, [x19], #1\n" + (clamp or
+                   "mov w12, #3\nudiv w13, w8, w12\nmsub w8, w13, w12, w8")]
+        edges = [e for e in edges if e[0] != 1] + [(1, 2, FALL, False, True)]
+        module, blocks, (data,), _ = self.build(spec, edges, cases)
+        interval = data.byte_interval
+        scalar = blocks[5].address - blocks[2].address + (4 if middle else 0)
+        self.assertEqual(scalar, 32 if middle else 28)
+        interval.contents += scalar.to_bytes(4, "little")
+        gtirb.DataBlock(offset=12, size=4, byte_interval=interval)
+        if boundary != "end":
+            interval.contents += (0x7fff0000).to_bytes(4, "little")
+            following = gtirb.DataBlock(offset=16, size=4, byte_interval=interval)
+            sym = gtirb.Symbol("next_object" if boundary == "object" else ".L_after",
+                               payload=following, module=module)
+            if boundary == "object":
+                self.elf_symbol(module, sym, 4, "OBJECT")
+        interval.size = len(interval.contents)
+        return module, blocks, data
+
+    def test_double_csel_does_not_prove_an_unreachable_fourth_entry(self):
+        module, _, data = self.modulo_three(clamp=
+            "cmp w8, #2\ncsel w8, w8, wzr, ls\nmov w9, #3\ncmp w8, #2\ncsel w8, w8, w9, ls")
+        with self.assertRaises(UnrecoverableJumpTable):
+            self.recover(module, guess=False)
+        self.assertNotIn(12, data.byte_interval.symbolic_expressions)
+
+    def test_clamp_needs_an_exact_zero_based_range(self):
+        for clamp in ("mov w8, #1\ncmp w8, #2\ncsel w8, w8, wzr, ls",
+                      "mov w8, #1\n.long 0x11cc0908",  # UMIN of a singleton is not 0..2
+                      "and w8, w8, #1\ncmp w8, #2\ncsel w8, w8, wzr, ls",
+                      "cmp w8, #2\nmov w10, #3\ncsel w8, w8, w10, ls"):
+            with self.subTest(clamp=clamp):
+                module, _, _ = self.modulo_three(clamp=clamp)
+                with self.assertRaises(UnrecoverableJumpTable):
+                    self.recover(module, guess=False)
+
+    def test_modulo_three_scalar_at_positive_boundary_is_logged_residual_risk(self):
+        for boundary in ("end", "object"):
+            with self.subTest(boundary=boundary):
+                module, blocks, data = self.modulo_three(boundary)
+                self.assertEqual(self.recover(module), 1)
+                self.assertEqual(sorted(data.byte_interval.symbolic_expressions), [0, 4, 8, 12])
+                self.assertTrue(any(e.target is blocks[5] for e in blocks[2].outgoing_edges))
+
+    def test_modulo_three_scalar_at_local_label_refuses(self):
+        module, _, _ = self.modulo_three("local")
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "no positive boundary"):
+            self.recover(module)
+
+    def test_guesses_never_split_an_existing_code_block(self):
+        for boundary in ("end", "object"):
+            module, _, _ = self.modulo_three(boundary, middle=True)
+            with self.assertRaisesRegex(UnrecoverableJumpTable, "entry 3"):
+                self.recover(module)
+
+    def test_first_pair_end_never_establishes_a_two_entry_boundary(self):
+        module, _, data = self.modulo_three()
+        interval = data.byte_interval
+        # Keep only the three table entries, splitting after the first two.
+        for block in list(interval.blocks):
+            if block is not data:
+                interval.blocks.discard(block)
+        interval.contents = interval.contents[:12]
+        interval.size, data.size = 12, 8
+        gtirb.DataBlock(offset=8, size=4, byte_interval=interval)
+        symbol = gtirb.Symbol("first_pair_end", payload=data, at_end=True, module=module)
+        self.elf_symbol(module, symbol, 0, "NOTYPE")
+        self.assert_three_entries_or_refusal(module)
+
+    def test_only_sized_elf_object_or_function_starts_are_boundaries(self):
+        for size, kind, at_end, accepted in ((4, "OBJECT", False, True), (4, "FUNC", False, True),
+                (0, "OBJECT", False, False), (4, "NOTYPE", False, False),
+                (0, "NOTYPE", False, False), (4, "OBJECT", True, False)):
+            with self.subTest(size=size, kind=kind, at_end=at_end):
+                module, _, data = self.unbounded(None, "boundary")
+                symbol = next(module.symbols_named("boundary"))
+                if at_end:
+                    symbol.referent, symbol.at_end = data, True
+                self.elf_symbol(module, symbol, size, kind)
+                if accepted:
+                    self.assertEqual(self.recover(module), 1)
+                else:
+                    with self.assertRaises(UnrecoverableJumpTable):
+                        self.recover(module)
+
     def assert_three_entries_or_refusal(self, module):
         try:
             self.recover(module)
@@ -513,7 +607,7 @@ class Dest32GuessTests(unittest.TestCase):
         self.assertEqual(entries, [0x8000, 0x8004, 0x8008])
 
     def test_a_symbol_at_the_end_of_the_last_entry_does_not_shorten_the_table(self):
-        module, _, data = self.unbounded(None, ".L_after")
+        module, _, data = self.unbounded()
         data.size = 8
         last = gtirb.DataBlock(offset=8, size=4, byte_interval=data.byte_interval)
         gtirb.Symbol("table_end", payload=last, at_end=True, module=module)
