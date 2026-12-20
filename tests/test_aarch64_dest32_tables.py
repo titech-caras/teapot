@@ -531,11 +531,34 @@ class Dest32GuessTests(unittest.TestCase):
         with self.assertRaisesRegex(UnrecoverableJumpTable, "no positive boundary"):
             self.recover(module)
 
-    def test_guesses_never_split_an_existing_code_block(self):
+    def test_guesses_can_split_at_a_decoded_instruction_boundary(self):
         for boundary in ("end", "object"):
-            module, _, _ = self.modulo_three(boundary, middle=True)
-            with self.assertRaisesRegex(UnrecoverableJumpTable, "entry 3"):
-                self.recover(module)
+            with self.subTest(boundary=boundary):
+                module, blocks, data = self.modulo_three(boundary, middle=True)
+                target = blocks[5].address + 4
+                self.assertFalse(list(module.code_blocks_at(target)))
+                self.assertEqual(self.recover(module), 1)
+                expression = data.byte_interval.symbolic_expressions[12]
+                self.assertEqual(expression.symbol1.referent.address, target)
+                self.assertEqual(sorted(data.byte_interval.symbolic_expressions), [0, 4, 8, 12])
+
+    def test_guesses_refuse_mid_instruction_targets(self):
+        module, _, data = self.modulo_three(middle=True)
+        contents = bytearray(data.byte_interval.contents)
+        contents[12:16] = (33).to_bytes(4, "little")
+        data.byte_interval.contents = bytes(contents)
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "entry 3"):
+            self.recover(module)
+
+    def test_guesses_require_decoded_instructions_not_just_alignment(self):
+        module, blocks, _ = self.modulo_three(middle=True)
+        interval = blocks[5].byte_interval
+        contents = bytearray(interval.contents)
+        offset = blocks[5].offset + 4
+        contents[offset:offset + 4] = bytes.fromhex("ffffffff")
+        interval.contents = bytes(contents)
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "entry 3"):
+            self.recover(module)
 
     def test_first_pair_end_never_establishes_a_two_entry_boundary(self):
         module, _, data = self.modulo_three()

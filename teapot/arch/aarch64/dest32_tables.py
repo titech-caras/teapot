@@ -798,8 +798,9 @@ class _Recovery:
         """Opt-in: the entry count of a table no bound check covers, from the binary alone.
 
         Contiguous intervals of a section form one address space. Every owned word must
-        name an existing code-block start of the function. Only a recovered table,
-        nonzero-size ELF OBJECT/FUNC start, or section end excludes further entries.
+        name a decoded instruction boundary in the dispatching function's code interval.
+        Only a recovered table, nonzero-size ELF OBJECT/FUNC start, or section end
+        excludes further entries.
         Gaps, local labels and non-case words are not positive boundaries. Known padding
         is never consumed. These are opt-in guesses, not proofs of an object's extent."""
         unproved = str(error).split(": ", 1)[1].split(". The lift left")[0]
@@ -858,7 +859,9 @@ class _Recovery:
                 return False
             entry = int.from_bytes(bytes(interval.contents[position:position + 4]), "little", signed=True)
             target = self.case_block(dispatch, members, base + entry)
-            return target is not None and target.address == base + entry
+            return target is not None and any(
+                inst.address == base + entry and inst.size == 4 and inst.id != 0
+                for inst in self.decoded(target))
 
         count = size // 4
         bad = next((n for n in range(count) if not names_case(data.address + 4 * n)), None)
