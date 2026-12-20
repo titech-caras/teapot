@@ -1,4 +1,6 @@
 """Canonicalize one-use ADR(P) anchors of loader-relocated GOT loads."""
+import re
+
 import gtirb
 from capstone import CS_GRP_CALL, CS_GRP_INT, CS_GRP_JUMP, CS_GRP_RET, CS_OP_MEM, CS_OP_REG
 from gtirb_rewriting import Pass, Patch
@@ -10,6 +12,15 @@ from teapot.utils.symbol_references import reference_name
 
 GOT_RELOCATIONS = "teapotAArch64GotRelocations"
 GOT_SCHEMA = "mapping<Offset,tuple<uint64_t,string,int64_t,bool,uint64_t>>"
+# Ordinary program sections a RELATIVE target may lie in. gtirb-pprinter's
+# complete policy omits .interp, .plt*, .got* and .eh_frame*, and Teapot skips
+# .init/.fini; a :got: reference to a symbol there prints as 0. Loader-owned
+# sections (.dynamic, .dyn*, .rela*, .hash, .gnu.version*, .note*) and any
+# other section are refused as well.
+RELATIVE_TARGET_SECTIONS = frozenset({
+    ".text", ".rodata", ".data", ".data.rel.ro", ".bss", ".sdata", ".sbss", ".init_array", ".fini_array"})
+# A name the patch assembler parses as exactly one symbol ("sample+0" is not).
+PLAIN_SYMBOL_NAME = re.compile(r"[A-Za-z_.][A-Za-z0-9_.]*")
 
 
 def record_got_relocations(module, item):
@@ -173,10 +184,18 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                     # The printer names a forwarded symbol (a GOT cell) by its
                     # forwarding target, so :got: would bind that symbol instead.
                     forwarded = forwarding.data.get(target) if forwarding else None
-                    if ((forwarded is not None and forwarded is not target)
-                            or target.referent.section.name in (".got", ".got.plt")):
-                        self._fail("A64_GOT_RELATIVE_FORWARDED", load,
-                                   "target is a GOT cell or forwards to another symbol")
+                    if forwarded is not None and forwarded is not target:
+                        self._fail("A64_GOT_RELATIVE_FORWARDED", load, "target forwards to another symbol")
+                    if target.referent.section.name not in RELATIVE_TARGET_SECTIONS:
+                        self._fail("A64_GOT_RELATIVE_SECTION", load,
+                                   "target must lie in " + ", ".join(sorted(RELATIVE_TARGET_SECTIONS)))
+                    # The patch text names the target, so that name must parse
+                    # as one symbol and denote no other object.
+                    if (not PLAIN_SYMBOL_NAME.fullmatch(target.name)
+                            or any(other.referent is not target.referent
+                                   for other in module.symbols_named(target.name))):
+                        self._fail("A64_GOT_RELATIVE_NAME", load,
+                                   "target name must be a plain symbol name no other object shares")
                     if symbol_address(target) != addend:
                         self._fail("A64_GOT_RELATIVE_TARGET_ADDRESS", load,
                                    "symbol address must equal the relocation addend")

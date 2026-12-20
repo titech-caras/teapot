@@ -64,6 +64,54 @@ int main(void) {
     puts(result == (uintptr_t)&external_value ? "address" : result == external_value ? "value" : "other");
 }
 """
+# A function returning the RELATIVE slot's value: the address of .Lsource.
+GET_ADDRESS = ASM.format(extra="").replace(":gotpage_lo15:provider_value", ":gotpage_lo15:.Lsource").replace(
+    "ldr x0, [x1]\n    ldr x2, [x1]\n    add x0, x0, x2", "mov x0, x1")
+SKIPPED_SECTION_TARGETS = {
+    "interp_name": """
+.section .interp,"a",%progbits
+.local interp_name
+.type interp_name,%object
+.Lsource:
+interp_name: .asciz "/lib/ld-linux-aarch64.so.1"
+.size interp_name,.-interp_name
+""",
+    "dispatch_stub": """
+.section .plt,"ax",%progbits
+.balign 4
+.local dispatch_stub
+.type dispatch_stub,%function
+.Lsource:
+dispatch_stub: mov w0,#21
+    ret
+.size dispatch_stub,.-dispatch_stub
+""",
+}
+IN_LIBRARY_MAIN = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+extern const void *got_read(void);
+int main(void) {
+    Dl_info library, target;
+    if (!dladdr((void *)got_read, &library)) return 2;
+    int inside = dladdr(got_read(), &target) && target.dli_fbase == library.dli_fbase;
+    puts(inside ? "in library" : "outside library");
+    return 0;
+}
+"""
+ARITHMETIC_NAME = """
+.data
+.balign 8
+.local "sample+0"
+.type "sample+0",%object
+"sample+0": .xword 21
+.size "sample+0",8
+.local sample
+.type sample,%object
+sample: .xword 7
+.size sample,8
+"""
 CC = "aarch64-linux-gnu-gcc"
 DEFINED_PROVIDER = """
 .data
@@ -363,7 +411,8 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                     rerun = self.stage(root, "RUN-NORMALIZED",
                                        prefix + ["LD_LIBRARY_PATH=" + str(library.parent), root / "main"])
                     self.assertEqual(rerun.stdout, baseline.stdout)
-                self.refuse_or_show_relink(root, ir, flags, "A64_GOT_RELATIVE_FORWARDED", same_output)
+                code = "A64_GOT_RELATIVE_FORWARDED" if forwarded else "A64_GOT_RELATIVE_SECTION"
+                self.refuse_or_show_relink(root, ir, flags, code, same_output)
 
     def test_relative_got_rejects_interp_dso_global_default_target(self):
         # A -shared DSO with PT_INTERP, RELA and no SONAME: DDisasm infers PIE.
@@ -383,6 +432,76 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                     rows = inspect(library, "selected")["aarch64_got_relocations"]
                     self.assertNotIn((1025, "provider_value"), [(row[1], row[2]) for row in rows])
                 self.refuse_or_show_relink(root, ir, flags, code, no_glob_dat)
+
+    def test_relative_got_rejects_target_in_section_the_printer_skips(self):
+        # The complete printer omits .interp and .plt, so :got:symbol printed
+        # as 0: the rewritten load returned a pointer outside the library.
+        for name, definition in SKIPPED_SECTION_TARGETS.items():
+            for linker in ("lld", "bfd"):
+                with self.subTest(target=name, linker=linker), \
+                        artifact_directory("relative-skipped-{}-{}".format(name, linker)) as root:
+                    flags, ir, item = self.review_dso(root, GET_ADDRESS + definition, linker=linker)
+                    self.assertEqual([row[1] for row in item["aarch64_got_relocations"]], [1027])
+                    module = ir.modules[0]
+                    target = next(module.symbols_named(name))
+                    self.assertEqual(module.aux_data["elfSymbolInfo"].data[target][2], "LOCAL")
+                    self.assertNotIn(target, module.aux_data["symbolForwarding"].data)
+                    self.assertEqual(target.referent.address, item["aarch64_got_relocations"][0][3])
+                    (root / "main.c").write_text(IN_LIBRARY_MAIN)
+                    self.stage(root, "LINK-MAIN", [CC, "-fPIC", "-pie", root / "main.c",
+                        "-L" + str(root), "-lanchor", "-ldl", "-o", root / "main"])
+                    prefix = ["qemu-aarch64", "-R", "0x40000000000", "-L", "/usr/aarch64-linux-gnu", "-E"]
+                    baseline = self.stage(root, "RUN-BASELINE",
+                                          prefix + ["LD_LIBRARY_PATH=" + str(root), root / "main"])
+                    self.assertEqual(baseline.stdout, b"in library\n")
+
+                    def same_output(library):
+                        rerun = self.stage(root, "RUN-NORMALIZED",
+                                           prefix + ["LD_LIBRARY_PATH=" + str(library.parent), root / "main"])
+                        self.assertEqual(rerun.stdout, baseline.stdout)
+                    self.refuse_or_show_relink(root, ir, flags, "A64_GOT_RELATIVE_SECTION", same_output)
+
+    def test_relative_got_rejects_name_that_is_not_one_assembler_symbol(self):
+        # The patch text names the target; "sample+0" parses as sample + 0,
+        # which is the other object eight bytes later.
+        source = ASM.format(extra="").replace("provider_value", '"sample+0"') + ARITHMETIC_NAME
+        for linker in ("lld", "bfd"):
+            with self.subTest(linker=linker), artifact_directory("relative-arithmetic-name-" + linker) as root:
+                _, ir, item = self.review_dso(root, source, linker=linker)
+                module = ir.modules[0]
+                target = next(module.symbols_named("sample+0"))
+                other = next(module.symbols_named("sample"))
+                self.assertNotEqual(target.referent.address, other.referent.address)
+                self.assertEqual([(row[1], row[3]) for row in item["aarch64_got_relocations"]],
+                                 [(1027, target.referent.address)])
+                normalization = NormalizeAArch64GotAnchorsPass(GtirbInstructionDecoder(module.isa))
+                manager = PassManager()
+                manager.add(normalization)
+                try:
+                    manager.run(ir)
+                except ValueError as error:
+                    self.assertRegex(str(error), "A64_GOT_RELATIVE_NAME")
+                    continue
+                # Normalized: show which object the two :got: operands bind.
+                operands = [expr for interval in module.byte_intervals if interval.section.name == ".text"
+                            for expr in interval.symbolic_expressions.values()
+                            if isinstance(expr, gtirb.SymAddrConst)
+                            and gtirb.SymbolicExpression.Attribute.GOT in expr.attributes]
+                self.assertEqual([(expr.symbol.referent.address, expr.offset) for expr in operands],
+                                 [(target.referent.address, 0)] * 2)
+                self.fail("normalized instead of refusing with A64_GOT_RELATIVE_NAME")
+
+    def test_relative_got_rejects_name_shared_with_another_object(self):
+        # Two LOCAL objects named provider_value (two translation units'
+        # statics): the name alone does not identify the target.
+        for stored in (True, False):
+            with self.subTest(stored=stored), artifact_directory("relative-shared-name-" + str(stored)) as root:
+                ir, module, offset, target = self.relative_fixture(root, stored=stored)
+                anchor = next(module.symbols_named("anchor"))
+                twin = gtirb.Symbol(name="provider_value", payload=anchor.referent)
+                module.symbols.add(twin)
+                module.aux_data["elfSymbolInfo"].data[twin] = module.aux_data["elfSymbolInfo"].data[anchor]
+                self.refuse_relative(ir, offset, "A64_GOT_RELATIVE_NAME", stored=stored)
 
     def test_relative_got_rejects_undefined_target(self):
         def mutate(module, facts, offset, stored):
