@@ -438,7 +438,7 @@ class Dest32GuessTests(unittest.TestCase):
         with self.assertRaisesRegex(UnrecoverableJumpTable, "entry 1 of the lift's 3-entry object"):
             self.recover(module)
 
-    def test_unsigned_select_clamps_are_proven_without_opt_in(self):
+    def test_clamps_have_no_default_bound_proof(self):
         for clamp in ("mov w9, #2\n.long 0x1ac96d08",  # umin w8, w8, w9 (CSSC)
                       ".long 0x11cc0908",  # umin w8, w8, #2
                       "cmp w8, #2\ncsel w8, w8, wzr, ls",
@@ -451,7 +451,8 @@ class Dest32GuessTests(unittest.TestCase):
                 spec[1] = ["ldrb w8, [x19]\n" + clamp]
                 edges = [e for e in edges if e[0] != 1] + [(1, 2, FALL, False, True)]
                 module, _, _, _ = self.build(spec, edges, cases)
-                self.assertEqual(self.recover(module, guess=False), 1)
+                with self.assertRaises(UnrecoverableJumpTable):
+                    self.recover(module, guess=False)
 
     def test_invalid_select_clamps_are_not_proven(self):
         for clamp in ("cmp w8, #2\ncsel w8, w8, wzr, le",
@@ -501,6 +502,33 @@ class Dest32GuessTests(unittest.TestCase):
         interval.size = len(interval.contents)
         return module, blocks, data
 
+    def test_flag_off_counterexamples_match_the_production_refusal(self):
+        modulo = "mov w12, #3\nudiv w13, w8, w12\nmsub w8, w13, w12, w8"
+        spill = "sub sp, sp, #16\nstrb w8, [sp]\nldrb w8, [sp]\nadd sp, sp, #16"
+        for clamp in (
+                "cmp w8, #2\ncsel w8, w8, wzr, ls",  # original three-entry table plus scalar
+                "cmp w8, #2\ncsel w8, w8, wzr, ls\nmov w9, #3\ncmp w8, #2\ncsel w8, w8, w9, ls",
+                modulo + "\n" + spill + "\ncmp w8, #3\ncsel w8, w8, wzr, ls",
+                modulo + "\n" + spill + "\n.long 0x11cc0d08"):
+            for options in ({}, {"guess_extent": False}):
+                with self.subTest(clamp=clamp, options=options):
+                    module, _, data = self.modulo_three("local", clamp=clamp)
+                    decoder = CachedGtirbInstructionDecoder(module.isa)
+                    with self.assertRaises(UnrecoverableJumpTable) as result:
+                        recover_dest32_tables(module, decoder, **options)
+                    self.assertIn("an arrival is not a conditional branch", str(result.exception))
+                    self.assertFalse(data.byte_interval.symbolic_expressions)
+
+    def test_flag_off_uses_production_without_constructing_opt_in_recovery(self):
+        from unittest.mock import patch
+        self.assertIs(dest32._Recovery.index_bound, dest32._proven._Recovery.index_bound)
+        self.assertFalse(hasattr(dest32._Recovery, "_clamp_bound"))
+        for options in ({}, {"guess_extent": False}):
+            module, _, _ = self.unbounded()
+            with patch.object(dest32, "_Recovery", side_effect=AssertionError("opt-in path used")):
+                with self.assertRaises(UnrecoverableJumpTable):
+                    recover_dest32_tables(module, CachedGtirbInstructionDecoder(module.isa), **options)
+
     def test_double_csel_does_not_prove_an_unreachable_fourth_entry(self):
         module, _, data = self.modulo_three(clamp=
             "cmp w8, #2\ncsel w8, w8, wzr, ls\nmov w9, #3\ncmp w8, #2\ncsel w8, w8, w9, ls")
@@ -541,6 +569,26 @@ class Dest32GuessTests(unittest.TestCase):
                 expression = data.byte_interval.symbolic_expressions[12]
                 self.assertEqual(expression.symbol1.referent.address, target)
                 self.assertEqual(sorted(data.byte_interval.symbolic_expressions), [0, 4, 8, 12])
+
+    def test_split_target_keeps_its_validated_function_with_an_overlapping_block(self):
+        from uuid import uuid4
+        module, blocks, data = self.modulo_three(middle=True)
+        source = blocks[5]
+        target_address = source.address + 4
+        own = next(iter(module.aux_data["functionBlocks"].data))
+        foreign = gtirb.CodeBlock(size=source.size, offset=source.offset,
+                                  byte_interval=source.byte_interval)
+        other = uuid4()
+        module.aux_data["functionBlocks"].data[other] = {foreign}
+        module.aux_data["functionEntries"].data[other] = {foreign}
+        module.aux_data["functionNames"].data[other] = gtirb.Symbol(
+            "foreign_entry", payload=foreign, module=module)
+        self.assertEqual(self.recover(module), 1)
+        target = data.byte_interval.symbolic_expressions[12].symbol1.referent
+        self.assertEqual(target.address, target_address)
+        self.assertIn(target, module.aux_data["functionBlocks"].data[own])
+        self.assertNotIn(target, module.aux_data["functionBlocks"].data[other])
+        self.assertTrue(any(edge.target is target for edge in blocks[2].outgoing_edges))
 
     def test_guesses_refuse_mid_instruction_targets(self):
         module, _, data = self.modulo_three(middle=True)
