@@ -62,25 +62,22 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                 and symbol.referent.section.name in (".got", ".got.plt"))
 
     @staticmethod
-    def _binds_in_module(symbol, entry, executable):
-        """A defined non-TLS symbol that no other module can preempt.
+    def _binds_in_module(symbol, entry):
+        """A defined non-TLS LOCAL symbol or HIDDEN/PROTECTED definition.
 
-        Every definition in the main executable binds there; in a DSO only
-        LOCAL symbols and HIDDEN/PROTECTED definitions do.
+        DEFAULT GLOBAL/WEAK symbols are refused even in an executable:
+        DDisasm's PIE inference also matches a DSO with PT_INTERP and no
+        SONAME, where relinking :got:symbol would emit a preemptible GLOB_DAT.
         """
         return (entry is not None and entry[4] != 0 and entry[1] in ("OBJECT", "FUNC", "NOTYPE")
                 and isinstance(symbol.referent, (gtirb.DataBlock, gtirb.CodeBlock)) and not symbol.at_end
-                and (executable or entry[2] == "LOCAL" or entry[3] in ("HIDDEN", "PROTECTED")))
+                and (entry[2] == "LOCAL" or entry[3] in ("HIDDEN", "PROTECTED")))
 
     def begin_module(self, module, functions, rewriting_ctx):
         self.normalized = 0
         facts = module.aux_data.get(GOT_RELOCATIONS)
         forwarding = module.aux_data.get("symbolForwarding")
         info = module.aux_data.get("elfSymbolInfo")
-        # DDisasm records ["EXEC"], ["DYN", "PIE"] or ["DYN", "SHARED"].
-        binary_type = module.aux_data.get("binaryType")
-        binary_type = set(binary_type.data) if binary_type else set()
-        executable = "EXEC" in binary_type or {"DYN", "PIE"} <= binary_type
         plans = {}
         relative_slots = {}
         for block in sorted(module.code_blocks, key=lambda b: b.address or 0):
@@ -157,7 +154,7 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                     if stored is None:
                         # Undefined or preemptible aliases are not candidates.
                         candidates = [symbol for symbol, entry in (info.data.items() if info else ())
-                                      if self._binds_in_module(symbol, entry, executable)
+                                      if self._binds_in_module(symbol, entry)
                                       and symbol_address(symbol) == addend]
                         if len(candidates) != 1:
                             self._fail("A64_GOT_RELATIVE_TARGET_ADDRESS", load,
@@ -170,10 +167,16 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                         self._fail("A64_GOT_RELATIVE_EXPRESSION", load,
                                    "requires an exact symbol slot expression")
                     target = stored.symbol
-                    if not self._binds_in_module(target, info.data.get(target) if info else None, executable):
+                    if not self._binds_in_module(target, info.data.get(target) if info else None):
                         self._fail("A64_GOT_RELATIVE_NOT_LOCAL", load,
-                                   "requires a defined non-TLS symbol that binds in this module "
-                                   "(LOCAL, HIDDEN/PROTECTED, or main executable)")
+                                   "requires a defined non-TLS LOCAL or HIDDEN/PROTECTED symbol")
+                    # The printer names a forwarded symbol (a GOT cell) by its
+                    # forwarding target, so :got: would bind that symbol instead.
+                    forwarded = forwarding.data.get(target) if forwarding else None
+                    if ((forwarded is not None and forwarded is not target)
+                            or target.referent.section.name in (".got", ".got.plt")):
+                        self._fail("A64_GOT_RELATIVE_FORWARDED", load,
+                                   "target is a GOT cell or forwards to another symbol")
                     if symbol_address(target) != addend:
                         self._fail("A64_GOT_RELATIVE_TARGET_ADDRESS", load,
                                    "symbol address must equal the relocation addend")
