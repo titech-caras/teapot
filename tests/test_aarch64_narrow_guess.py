@@ -76,11 +76,14 @@ class NarrowGuessTests(unittest.TestCase):
         # Remove the guard proof; all three initialized bytes are valid entries.
         text = next(b for b in m.code_blocks if b.offset == 12).byte_interval
         text.contents[16:20] = (0x540000c1).to_bytes(4, 'little')
-        islands = NarrowTableIslands((), guess=True)
+        islands = NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, guess=True)
         with contextlib.redirect_stdout(io.StringIO()):
             lookup, table = islands.snapshot(m,W())[0]
         self.assertEqual(lookup.count,3)
         self.assertEqual(len(table.targets),3)
+        self.assertEqual(islands.guessed_lookups,[])
+        with contextlib.redirect_stdout(io.StringIO()):
+            islands.prepare(m,[(lookup,table)],W())
         self.assertEqual(islands.guessed_lookups[0]['count'],3)
 
     def test_retired_manifest_key_is_hard_error_even_when_empty(self):

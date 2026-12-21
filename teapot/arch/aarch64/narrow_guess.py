@@ -8,8 +8,26 @@ from gtirb_capstone.instructions import GtirbInstructionDecoder
 from teapot.utils.misc import symbol_address
 
 
-def trailing_fields(module, snapshots, widening):
+def referenced_addresses(module):
+    """Addresses named by lifted code/data relocations, including SAC addends.
+
+    Read this before any table rewriting can replace the original expressions.
+    A reference to the table start is normal; an interior address is ambiguous.
+    """
+    result = set()
+    for interval in module.byte_intervals:
+        for expression in interval.symbolic_expressions.values():
+            for symbol in expression.symbols:
+                address = symbol_address(symbol)
+                if address is not None:
+                    result.add(address + expression.offset if isinstance(expression, gtirb.SymAddrConst)
+                               else address)
+    return result
+
+
+def trailing_fields(module, snapshots, widening, references=None):
     accepted = set()
+    references = referenced_addresses(module) if references is None else references
     decoder = GtirbInstructionDecoder(module.isa)
     sizes = module.aux_data['symbolicExpressionSizes'].data
     info = module.aux_data.get('elfSymbolInfo')
@@ -28,6 +46,9 @@ def trailing_fields(module, snapshots, widening):
         if len(counts) != 1:
             continue
         boundary, = counts
+        table_start = min(table.start for _, table in consumers)
+        if any(table_start < address < end for address in references):
+            continue
         suffix = [(pos, expr) for pos, expr in run['entries'] if interval.address + pos >= boundary]
         if not suffix or len(run['entries']) != (run['end'] - run['start']) // width:
             continue
@@ -86,7 +107,7 @@ def trailing_fields(module, snapshots, widening):
             accepted.update(id(expr) for _, expr in suffix)
     return accepted
 
-def guessed_lookup(module, lookup, widening):
+def guessed_lookup(module, lookup, widening, references=None):
     """Infer an unproved count up to a binary boundary, then validate every entry.
 
     A neighbouring object or table can name an interior entry: this remains a
@@ -112,14 +133,26 @@ def guessed_lookup(module, lookup, widening):
                 boundaries.add(at)
             if at == start:
                 boundaries.add(at + row[0])
-    for at, run in widening._tables(module).items():
-        if start < at and run['interval'] is interval and run['base'] is not lookup.base:
-            boundaries.add(at)
+    runs = widening._tables(module)
     end = min(at for at in boundaries if at > start)
     if any(a <= start < b and b != end for a, b in sized):
         return None
     if end > interval.address + len(interval.contents) or (end-start) % lookup.width:
         return None
+    references = referenced_addresses(module) if references is None else references
+    if any(start < address < end for address in references):
+        return None
+    # A lifted run crossing a symbol boundary is evidence of a continuation.
+    # Another table run is never, by itself, a count boundary: it may be an
+    # overlapping/shared suffix. Reject both overlap and a run at the boundary.
+    for at, run in runs.items():
+        if run['interval'] is not interval:
+            continue
+        run_end = interval.address + run['end']
+        if at <= end < run_end and run['base'] is lookup.base:
+            return None
+        if start < at <= end and run['base'] is not lookup.base:
+            return None
     context = widening._function(module, lookup.dispatch)
     if context is None:
         return None

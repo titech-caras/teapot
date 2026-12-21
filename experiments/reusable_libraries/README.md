@@ -257,3 +257,19 @@ refuse. Guesses are warnings and recorded component metadata, never proof.
 Keep a guessed cell only after every normal native-versus-Teapot case agrees
 and there is no crash. The `leave_unclaimed_fields` manifest key is now a hard
 error, including an empty list; remove it and use the uniform per-file switch.
+
+
+Guess metadata and warnings are published only after the islands pass consumes
+the lookup; a lookup already handled by widening has no guess record. Before
+planning any guessed extent, code/data symbolic references (including constant
+addends) are collected from the original module. An interior referenced address
+refuses both count and trailing-field guesses. A sized-symbol boundary that
+cuts through a lifted run also refuses. Another different-base table run is no
+longer used as a positive count boundary: a run inside the extent or at its end
+refuses because it could be a shared suffix. This can refuse adjacent real
+tables, intentionally. It is not a proof that all remaining boundaries are
+true table ends.
+
+The waiver converter's check, replay and assembly paths reject the retired
+`leave_unclaimed_fields` key, including an empty list. Conversion emits only
+lookup waivers; it does not translate residual address exemptions.

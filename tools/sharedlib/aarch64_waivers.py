@@ -17,7 +17,7 @@ lift of that ELF can use it (teapot/arch/aarch64/narrow_islands.py load_waivers)
 
 Version-1 manifests named one DDisasm lift (lift_sha256) and gave lookup, table and split addresses as the module
 had them at the islands snapshot, after preprocessing (which can move code: the drill's GCC libarchive narrow loads
-sat 0x1d0 below their ELF addresses), and leave_unclaimed_fields after widening. Only a replay of the same
+sat 0x1d0 below their ELF addresses). The retired leave_unclaimed_fields key is rejected. Only a replay of the same
 preprocessing on the same lift can translate them, so conversion is a replay, not arithmetic.
 """
 import argparse
@@ -47,8 +47,14 @@ def section_at(elf, address, size=1):
     return found[0] if len(found) == 1 else None
 
 
+def reject_retired_fields(entry):
+    if 'leave_unclaimed_fields' in entry:
+        raise ValueError('leave_unclaimed_fields is no longer supported; use --aarch64-narrow-table-guess')
+
+
 def check_entry(elf_path, entry):
     """Problems of one entry against its ELF ([] when every address is a plausible original address)."""
+    reject_retired_fields(entry)
     problems = []
     with open(elf_path, 'rb') as stream:
         elf = ELFFile(stream)
@@ -70,10 +76,6 @@ def check_entry(elf_path, entry):
                 code = section_at(elf, split, 4)
                 if code is None or not code['sh_flags'] & SHF_EXECINSTR or split % 4:
                     problems.append(f'lookup {load}: split {row["split"]} is not an aligned code address')
-        for field in entry.get('leave_unclaimed_fields') or ():
-            data = section_at(elf, int(field, 16))
-            if data is None or data['sh_flags'] & SHF_EXECINSTR:
-                problems.append(f'leave_unclaimed field {field} is not in a data section')
     return problems
 
 
@@ -90,11 +92,11 @@ def replay(spec_path):
     lift/{stdout,stderr,result.json}), "lift_sha256", "v1" (map: the version-1 entry), "v2" (verify: the version-2
     manifest), "out"}.
     map: the v1 lookups are applied at their snapshot-time addresses, as the version-1 loader did; WaiverAnchors
-    (bound to the untouched lift) translate the lookups, tables and splits to original ELF addresses and the residual
-    fields after widening to their original addresses, giving the version-2 entry.
-    verify: the version-2 manifest goes through the real option and loader. Both record the waiver and
-    left-unclaimed records for comparison with the original run's component.json."""
+    (bound to the untouched lift) translate lookups, tables and splits to original ELF addresses.
+    verify: the version-2 manifest goes through the real option and loader. Both record lookup waivers.
+    Entries carrying the retired residual-field exemption are refused before replay."""
     spec = json.loads(Path(spec_path).read_text())
+    reject_retired_fields(spec.get('v1') or {})
     tree = Path(spec['tree'])
     sys.path[:0] = [str(tree)]
     work = Path(tempfile.mkdtemp(prefix='waiver-replay-'))
@@ -187,7 +189,6 @@ def replay(spec_path):
         except ValueError as error:
             state['prepare'] = str(error)
         state['waivers'] = sorted(self.waivers.values(), key=lambda w: int(w['load'], 16))
-        state['left_unclaimed'] = self.left_unclaimed
         state['residual_fields'] = [[hex(o), hex(n), w, t, b] for o, n, w, t, b in getattr(self, 'residual_fields', ())]
         raise Done()
 
@@ -216,28 +217,7 @@ def replay(spec_path):
                     continue
                 new['split'] = hex(state['splits'][load])
             lookups[seen['original_load']] = new
-        mapping = {now: original for original, now, *_ in state['residual_fields']}
-        listed = list(v1.get('leave_unclaimed_fields') or ())
-        fields = [mapping[field] for field in listed if field in mapping]
-        if listed and len(fields) != len(listed):
-            # This tree may widen other tables than the original run's (another widening rule), which moves the
-            # residual fields elsewhere. Then match the original run's left-unclaimed records (component.json:
-            # field after widening, width, target, base) to the replay's residual fields by (width, target, base)
-            # in address order; the whole list must correspond one to one.
-            records = json.loads(Path(spec['drill_component']).read_text()).get(
-                'aarch64_narrow_table_left_unclaimed', []) if spec.get('drill_component') else []
-            records = sorted(records, key=lambda r: int(r['field'], 16))
-            residual = sorted(state['residual_fields'], key=lambda r: int(r[0], 16))
-            if (sorted(r['field'] for r in records) == sorted(listed) and len(records) == len(residual) and
-                    all((r['width'], r['target'], r['base']) == (w, t, b)
-                        for r, (_, _, w, t, b) in zip(records, residual))):
-                by_field = {r['field']: o for r, (o, *_) in zip(records, residual)}
-                fields = [by_field[field] for field in listed]
-                state['fields_matched_by'] = 'width/target/base sequence of the original run\'s records'
-            else:
-                problems.append(f'leave_unclaimed fields {listed}: not reproduced after widening '
-                                f'(replay residual {residual}, original records {records})')
-        state['v2_entry'] = dict(lookups=lookups, **({'leave_unclaimed_fields': fields} if fields else {}))
+        state['v2_entry'] = dict(lookups=lookups)
         state['problems'] = problems
     state.pop('anchors', None)
     state['spec'] = spec
@@ -256,6 +236,8 @@ def assemble(maps, out_dir, elves):
         spec, entry = state['spec'], state.get('v2_entry')
         if state.get('error') or state.get('problems') or entry is None:
             sys.exit(f'{path}: the replay did not map this entry: {state.get("error") or state.get("problems")}')
+        reject_retired_fields(entry)
+        reject_retired_fields(spec.get('v1') or {})
         digest = state['input_sha256']
         entry = dict(entry, provenance=dict(converted_from=spec.get('manifest') or spec.get('key'),
                                             lift_sha256=spec['lift_sha256'], replay=str(path),
@@ -313,7 +295,7 @@ def main():
         print(json.dumps(dict(components=len(manifest['components']), problems=bad), indent=1))
         sys.exit(1 if bad else 0)
     components = assemble(args.maps, args.out_dir, elves)
-    print(json.dumps({digest: dict(lookups=len(entry['lookups']), fields=entry.get('leave_unclaimed_fields', []))
+    print(json.dumps({digest: dict(lookups=len(entry['lookups']))
                       for digest, entry in components.items()}, indent=1))
 
 

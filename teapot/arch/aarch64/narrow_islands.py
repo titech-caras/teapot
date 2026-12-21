@@ -42,8 +42,8 @@ def merge_waivers(manifests):
 def load_waivers(path):
     """A version-2 waiver manifest: {"schema", "version", "components": {input ELF sha256: entry}}.
 
-    An entry has "lookups" ({load: {"table", "count", "width"[, "split"]}}) and optionally
-    "leave_unclaimed_fields" ([field]); every address is a hex original ELF address (before any widening), so a
+    An entry has "lookups" ({load: {"table", "count", "width"[, "split"]}}). The retired
+    "leave_unclaimed_fields" key is rejected. Every address is an original ELF address, so a
     fresh lift of the same ELF can use it. Version-1 manifests bound to one lift are refused: convert them with
     tools/sharedlib/aarch64_waivers.py."""
     manifest = json.loads(Path(path).read_text())
@@ -171,6 +171,7 @@ class NarrowTableIslands(Pass):
         self.guess = guess
         self.guessed_fields = []
         self.guessed_lookups = []
+        self._pending_guesses = {}
         self.guessed_expressions = set()
         self.markers = tuple(markers)
         self.anchors = candidates if isinstance(candidates, WaiverAnchors) else None
@@ -194,6 +195,11 @@ class NarrowTableIslands(Pass):
             self.original_fields = {id(expr): (expr, run['interval'].address + pos)
                                     for run in widening._tables(module).values() for pos, expr in run['entries']}
         snapshots = []
+        self._pending_guesses = {}
+        references = None
+        if self.guess:
+            from teapot.arch.aarch64.narrow_guess import referenced_addresses
+            references = referenced_addresses(module)
         lookups = original_lookups(module, widening)
         # A reviewed interior target may split a block in the module iterator.
         for lookup in (list(lookups) if self.candidates or self.guess else lookups):
@@ -206,19 +212,18 @@ class NarrowTableIslands(Pass):
                     lookup, table = self._assume_extent(module, lookup, widening, candidate)
             if self.guess and isinstance(table, str):
                 from teapot.arch.aarch64.narrow_guess import guessed_lookup
-                guessed = guessed_lookup(module, lookup, widening)
+                guessed = guessed_lookup(module, lookup, widening, references)
                 if guessed is not None:
                     lookup, table = guessed
                     record = dict(load=hex(lookup.load), table=hex(table.start),
                                   end=hex(table.start + len(table.targets) * table.width),
                                   count=len(table.targets), width=table.width,
                                   interpretation='ambiguous extent inferred from binary boundary')
-                    self.guessed_lookups.append(record)
-                    print('[teapot] WARNING guessed AArch64 narrow table ' + json.dumps(record, sort_keys=True), flush=True)
+                    self._pending_guesses[lookup.load] = record
             snapshots.append((lookup, table))
         if self.guess:
             from teapot.arch.aarch64.narrow_guess import trailing_fields
-            self.guessed_expressions = trailing_fields(module, snapshots, widening)
+            self.guessed_expressions = trailing_fields(module, snapshots, widening, references)
         return snapshots
 
     def _assume_extent(self, module, lookup, widening, candidate):
@@ -428,6 +433,13 @@ class NarrowTableIslands(Pass):
                 # GCC may keep the original base register live in a case. Its
                 # value is independent of the private origin used by ADD.
                 self.insertions.append((block, item.add_offset+4, item.base_reg, item.base))
+        for items in retained.values():
+            for item, _ in items:
+                record = self._pending_guesses.get(item.load)
+                if record is not None:
+                    self.guessed_lookups.append(record)
+                    print('[teapot] WARNING guessed AArch64 narrow table ' +
+                          json.dumps(record, sort_keys=True), flush=True)
         print(f'[teapot] planned {len(self.groups)} AArch64 narrow tables, {len(claimed)} fields '
               f'({self.raw_count} recovered from original bytes)', flush=True)
 

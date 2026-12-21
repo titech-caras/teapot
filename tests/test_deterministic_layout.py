@@ -113,9 +113,6 @@ class DeterministicLayoutTests(unittest.TestCase):
                    if line.startswith("gtirb-rewriting @ "))
         revision = pin.rsplit("@", 1)[1]
         self.assertIn("gtirb-rewriting.git#" + revision, (root / "Dockerfile").read_text())
-        # Exercise the runtime gate's inspected revision. The build manifests
-        # can pin a different checkout; they are checked against one another above.
-        revision = dependencies.INSPECTED_REWRITING_REVISION
         public = dependencies.INSPECTED_VERSIONS["gtirb-rewriting"].partition("+")[0]
         accepted = [public + "+g" + revision[:length] for length in (7, 9, 40)]
         wrong = revision[:8] + ("0" if revision[8] != "0" else "1")
