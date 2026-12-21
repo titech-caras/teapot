@@ -412,11 +412,12 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
                               narrow_table_candidates=anchors,
+                              aarch64_narrow_table_guess=key_data.get('context', {}).get('aarch64_narrow_table_guess', False),
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
     started = time.monotonic()
     pipeline.run()
     waived = list(pipeline.narrow_table_islands.waivers.values()) if anchors else []
-    left_unclaimed = list(pipeline.narrow_table_islands.left_unclaimed) if anchors else []
+    left_unclaimed = list(pipeline.narrow_table_islands.guessed_fields) + list(pipeline.narrow_table_islands.guessed_lookups) if anchors else []
     rewrite_seconds = time.monotonic() - started
     if pipeline.reg_manager.analysis_source != "ddisasm":
         raise RuntimeError("component liveness unexpectedly fell back to Python")
@@ -532,7 +533,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     if waived:
         result['aarch64_narrow_table_waivers'] = sorted(waived, key=lambda w: int(w['load'], 16))
     if left_unclaimed:
-        result['aarch64_narrow_table_left_unclaimed'] = left_unclaimed
+        result['aarch64_narrow_table_guesses'] = left_unclaimed
     dump(directory / "component.json", result)
     return result
 
@@ -549,6 +550,9 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
     require(type(context.get('allow_ambiguous_data_pointers')) is bool and
             context['allow_ambiguous_data_pointers'] is args.allow_ambiguous_data_pointers,
             'request/component cache policy mismatch or missing policy')
+    if item['sha256'] in getattr(args, 'aarch64_narrow_table_guess', ()):
+        require(for_machine(item['machine'])[0] == 'ARM64', 'narrow-table guess requires AArch64')
+        context = dict(context, aarch64_narrow_table_guess=True)
     waivers = waiver_entry(getattr(args, 'aarch64_narrow_table_islands_assume_unproved', None), item['sha256'])
     if waivers is not None:
         context = dict(context, aarch64_narrow_table_waivers=waivers)    # only this component's key
@@ -657,6 +661,8 @@ def main():
                         help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
+    parser.add_argument('--aarch64-narrow-table-guess', action='append', default=[], metavar='INPUT_ELF',
+                        help='Uniform binary-only trailing-field guess for this file (repeatable); requires islands.')
     add_assumed_islands_option(parser)
     parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
@@ -667,6 +673,9 @@ def main():
                              "printer-skipped section when it is only compared (a loop end pointer) to the one "
                              "referenced data block ending at it. Repeat per ELF.")
     args = parser.parse_args()
+    if args.aarch64_narrow_table_guess and not args.aarch64_narrow_table_islands:
+        parser.error('--aarch64-narrow-table-guess requires --aarch64-narrow-table-islands')
+    args.aarch64_narrow_table_guess = {sha(path) for path in args.aarch64_narrow_table_guess}
     args.aarch64_narrow_table_islands_assume_unproved = merge_waivers(args.aarch64_narrow_table_islands_assume_unproved)
     if args.aarch64_narrow_table_islands_assume_unproved is not None and not args.aarch64_narrow_table_islands:
         parser.error('--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands')

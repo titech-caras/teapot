@@ -159,6 +159,8 @@ def main():
             "expression widths that the GTIRB pretty-printer does not consume."
         ),
     )
+    parser.add_argument('--aarch64-narrow-table-guess', action='store_true',
+                        help='Guess ambiguous trailing narrow fields from binary evidence; requires islands.')
     add_assumed_islands_option(parser)
     parser.add_argument("--aarch64-narrow-table-islands-input-elf", metavar="ELF",
                         help="The ELF the input GTIRB was lifted from; its sha256 selects the entry of "
@@ -233,7 +235,8 @@ def main():
     refusals = (RuntimeContractError, RuntimeNameError, RiscvProfileError)
     try:
         pipeline = TeapotPipeline(ir, args.dift_layout, options, runtime_contract=runtime_contract,
-                                  riscv_profile=args.riscv_profile, narrow_table_candidates=anchors)
+                                  riscv_profile=args.riscv_profile, narrow_table_candidates=anchors,
+                                  aarch64_narrow_table_guess=args.aarch64_narrow_table_guess)
         pipeline.run()
     except refusals as error:
         sys.exit(f"teapot: {error}")

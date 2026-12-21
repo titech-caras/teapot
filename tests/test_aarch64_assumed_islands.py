@@ -92,72 +92,12 @@ class LeaveUnclaimedFieldsTests(unittest.TestCase):
                                                 'covers this field$'):
             self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS))
 
-    def test_refusal_lists_every_unlisted_field(self):
-        module, data = self.residual_fixture((2, 3))
-        a, b = data.address + 2, data.address + 3
-        with self.assertRaisesRegex(ValueError, f'refused at {a:#x}: .* \\(2 unclaimed fields: {a:#x}, {b:#x}\\)'):
-            self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS))
-        module, data = self.residual_fixture((2, 3))
-        with self.assertRaisesRegex(ValueError, f'refused at {b:#x}: no proved bounded lookup covers this field$'):
-            self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {a}))
-
-    def test_listed_field_keeps_lifted_expression(self):
-        module, data = self.residual_fixture()
-        field = data.address + 2
-        kept = data.symbolic_expressions[2]
-        islands = NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {field})
-        log = self.apply(module, islands)
-        self.assertIs(data.symbolic_expressions[2], kept)
-        self.assertEqual(islands.left_unclaimed, [dict(field=hex(field), original_field=hex(field), width=1,
-                                                       target=hex(kept.symbol1.referent.address),
-                                                       base=hex(kept.symbol2.referent.address))])
-        self.assertIn('WARNING left unclaimed AArch64 narrow field as lifted', log)
-        # The guarded table itself is still islanded: both of its fields now name island labels.
-        for pos in (0, 1):
-            self.assertTrue(data.symbolic_expressions[pos].symbol1.name.startswith('.L__teapot_island_body_'))
-
-    def test_stale_listed_field_is_refused(self):
-        module, data = self.residual_fixture()
-        listed = {data.address + 2, data.address + 4}
-        with self.assertRaisesRegex(ValueError, f'not residual scaled fields: {data.address + 4:#x}$'):
-            self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, listed))
-        module, data = self.residual_fixture()
-        with self.assertRaisesRegex(ValueError, f'not residual scaled fields: {data.address + 1:#x}$'):
-            # A claimed table field is not residual either.
-            self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {data.address + 1,
-                                                                                    data.address + 2}))
-
-    def test_moved_field_is_listed_by_its_original_address(self):
-        # Widening grows replaced tables and moves the fields after them: the manifest names original addresses.
-        from unittest.mock import patch
-        from gtirb_rewriting._modify.edit import edit_byte_interval
-        module, data = self.residual_fixture()
-        original = data.address + 2
-        kept = data.symbolic_expressions[2]
-        real = WidenAArch64ByteJumpTablesPass._widen
-
-        def grow(self, module, *args, **kwargs):
-            result = real(self, module, *args, **kwargs)
-            edit_byte_interval(data, 2, 0, bytes(4))    # widening ahead of the field (data is the interval)
-            return result
-        with patch.object(WidenAArch64ByteJumpTablesPass, '_widen', grow):
-            # Listing the address after widening (the version-1 meaning) leaves the field unlisted; the refusal
-            # names its original address.
-            with self.assertRaisesRegex(ValueError, f'refused at {original:#x}: no proved bounded lookup'):
-                self.apply(module, NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {original + 4}))
-            module, data = self.residual_fixture()
-            kept = data.symbolic_expressions[2]
-            islands = NarrowTableIslands(AArch64Architecture.MAGIC_WORDS, {}, {original})
-            self.apply(module, islands)
-        self.assertEqual(islands.left_unclaimed, [dict(field=hex(original + 4), original_field=hex(original), width=1,
-                                                       target=hex(kept.symbol1.referent.address),
-                                                       base=hex(kept.symbol2.referent.address))])
-
-    def test_manifest_key(self):
-        self.assertEqual(unclaimed_fields_for(None), frozenset())
-        self.assertEqual(unclaimed_fields_for(dict(lookups={})), frozenset())
-        self.assertEqual(unclaimed_fields_for(dict(lookups={}, leave_unclaimed_fields=['0x36551', '0x36552'])),
-                         frozenset({0x36551, 0x36552}))
+    def test_per_address_bypass_is_removed(self):
+        with self.assertRaisesRegex(ValueError, 'no longer supported'):
+            NarrowTableIslands((), {}, {123})
+        for value in ([], ['0x123']):
+            with self.assertRaisesRegex(ValueError, 'no longer supported'):
+                unclaimed_fields_for(dict(lookups={}, leave_unclaimed_fields=value))
 
 
 class WaiverManifestTests(unittest.TestCase):
@@ -170,8 +110,7 @@ class WaiverManifestTests(unittest.TestCase):
             return load_waivers(path)
 
     def test_entry_is_selected_by_input_sha256(self):
-        entry = dict(lookups={'0x10f00': dict(table='0x36540', count=17, width=1)},
-                     leave_unclaimed_fields=['0x36551'])
+        entry = dict(lookups={'0x10f00': dict(table='0x36540', count=17, width=1)})
         manifest = self.load(dict(schema=WAIVER_SCHEMA, version=2, components={self.SHA: entry}))
         self.assertEqual(waiver_entry(manifest, self.SHA), entry)
         self.assertIsNone(waiver_entry(manifest, 'cd' * 32))

@@ -139,7 +139,7 @@ for an ELF whose run needs it; the record says which assumption was made.
 |---|---|---|
 | `--riscv64-compared-end-pointers SHA256` (repeatable) | that RV64 ELF | `riscv64_compared_end_pointers`, `riscv_anchor_rebinds` rows with no uses |
 | `--aarch64-narrow-table-islands-assume-unproved WAIVERS.json` (repeatable; needs `--aarch64-narrow-table-islands`) | the entries' ELF sha256 keys; original ELF addresses | `aarch64_narrow_table_waivers` |
-| `leave_unclaimed_fields` key of a waiver entry | same entry | `aarch64_narrow_table_left_unclaimed` |
+| `--aarch64-narrow-table-guess INPUT_ELF` | selected input SHA-256 only | `aarch64_narrow_table_guesses` |
 
 Version-1 waiver manifests were bound to one DDisasm lift and named some fields after widening;
 `tools/sharedlib/aarch64_waivers.py convert` turns them into version-2 manifests (one per ELF) and
@@ -238,3 +238,22 @@ early-runtime fragment): the runtime maps its helper and DIFT shadows before
 ASan can call an interposed executable export. Cached component objects can
 be relinked with this fragment; their instrumentation is unchanged. Use an
 ARM runtime with allocation-free early stack-map discovery.
+
+
+`--aarch64-narrow-table-guess INPUT_ELF` is a repeatable, per-file switch requiring
+`--aarch64-narrow-table-islands`. It applies the same binary-only rule to each
+selected AArch64 ELF. It guesses an unproved count only when the original table
+address is known, checks the bytes and lifted relocations against decoded block
+starts in the dispatching function, and logs the inferred extent. It can also
+retain an ambiguous contiguous scaled suffix after a bounded lookup when a
+neighbouring symbol, another table, or section end supplies its boundary and
+all fields decode consistently to instructions in that same function.
+
+The guard does not prove the suffix is unused, and the boundary does not prove
+an index bound. Ordinary scalars or padding can decode as additional entries;
+interior symbols or shared table suffixes can give a misleading extent. Missing
+addresses, invalid targets, conflicting relocations, and ambiguous ownership
+refuse. Guesses are warnings and recorded component metadata, never proof.
+Keep a guessed cell only after every normal native-versus-Teapot case agrees
+and there is no crash. The `leave_unclaimed_fields` manifest key is now a hard
+error, including an empty list; remove it and use the uniform per-file switch.

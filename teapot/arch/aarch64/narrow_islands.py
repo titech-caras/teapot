@@ -23,9 +23,8 @@ def add_assumed_islands_option(parser):
     parser.add_argument('--aarch64-narrow-table-islands-assume-unproved', metavar='WAIVERS.json', type=load_waivers,
                         action='append', help='Single-layout opt-in (default off; repeatable, one manifest per ELF is '
                              'usual): assume the listed unproved narrow-table extents of the input ELFs a manifest '
-                             'names by sha256. Every address is an original ELF address. An optional '
-                             '"leave_unclaimed_fields" list names residual scaled fields that keep DDisasm\'s '
-                             'expression instead of being refused. Requires islands.')
+                             'names by sha256. Every address is an original ELF address. '
+                             'Requires islands.')
 
 
 def merge_waivers(manifests):
@@ -65,8 +64,7 @@ def load_waivers(path):
             if set(row) - {'table', 'count', 'width', 'split'} or row['width'] not in (1, 2) or \
                     type(row['count']) is not int or row['count'] <= 0:
                 raise ValueError(f'{path}: entry {sha} lookup {load} is malformed')
-        for field in entry.get('leave_unclaimed_fields') or ():
-            int(field, 16)
+        unclaimed_fields_for(entry)
     return manifest
 
 
@@ -76,9 +74,10 @@ def waiver_entry(manifest, input_sha256):
 
 
 def unclaimed_fields_for(entry):
-    """Opt-in "leave_unclaimed_fields" of an entry: original addresses of residual scaled fields that keep the
-    expression DDisasm emitted. Each must be an unclaimed scaled field of the module; unlisted fields still refuse."""
-    return frozenset(int(address, 16) for address in (entry or {}).get('leave_unclaimed_fields') or ())
+    """Reject the retired per-address bypass, including an empty list."""
+    if entry is not None and 'leave_unclaimed_fields' in entry:
+        raise ValueError('leave_unclaimed_fields is no longer supported; use --aarch64-narrow-table-guess')
+    return frozenset()
 
 
 class WaiverAnchors:
@@ -164,9 +163,15 @@ class Table:
 
 
 class NarrowTableIslands(Pass):
-    def __init__(self, markers, candidates=None, leave_unclaimed=()):
+    def __init__(self, markers, candidates=None, leave_unclaimed=(), *, guess=False):
         # candidates: {current load: row} (tests), or WaiverAnchors bound to the untouched lift, which also supply
         # the original addresses used in records and refusals and the leave_unclaimed_fields.
+        if leave_unclaimed:
+            raise ValueError('leave_unclaimed_fields is no longer supported')
+        self.guess = guess
+        self.guessed_fields = []
+        self.guessed_lookups = []
+        self.guessed_expressions = set()
         self.markers = tuple(markers)
         self.anchors = candidates if isinstance(candidates, WaiverAnchors) else None
         self.candidates = {} if self.anchors else candidates or {}
@@ -191,7 +196,7 @@ class NarrowTableIslands(Pass):
         snapshots = []
         lookups = original_lookups(module, widening)
         # A reviewed interior target may split a block in the module iterator.
-        for lookup in (list(lookups) if self.candidates else lookups):
+        for lookup in (list(lookups) if self.candidates or self.guess else lookups):
             try:
                 table = self._original_table(module, lookup, widening)
             except ValueError as error:
@@ -199,7 +204,21 @@ class NarrowTableIslands(Pass):
                 candidate = self.candidates.get(hex(lookup.load))
                 if candidate is not None:
                     lookup, table = self._assume_extent(module, lookup, widening, candidate)
+            if self.guess and isinstance(table, str):
+                from teapot.arch.aarch64.narrow_guess import guessed_lookup
+                guessed = guessed_lookup(module, lookup, widening)
+                if guessed is not None:
+                    lookup, table = guessed
+                    record = dict(load=hex(lookup.load), table=hex(table.start),
+                                  end=hex(table.start + len(table.targets) * table.width),
+                                  count=len(table.targets), width=table.width,
+                                  interpretation='ambiguous extent inferred from binary boundary')
+                    self.guessed_lookups.append(record)
+                    print('[teapot] WARNING guessed AArch64 narrow table ' + json.dumps(record, sort_keys=True), flush=True)
             snapshots.append((lookup, table))
+        if self.guess:
+            from teapot.arch.aarch64.narrow_guess import trailing_fields
+            self.guessed_expressions = trailing_fields(module, snapshots, widening)
         return snapshots
 
     def _assume_extent(self, module, lookup, widening, candidate):
@@ -375,22 +394,18 @@ class NarrowTableIslands(Pass):
         residual.sort(key=lambda row: row[0])
         self.residual_fields = [(original, now, width, hex(symbol_address(expr.symbol1)), hex(symbol_address(expr.symbol2)))
                                 for original, now, width, expr in residual]
-        unlisted = [address for address, _, _, _ in residual if address not in self.leave_unclaimed]
+        unlisted = [address for address, _, _, expr in residual if id(expr) not in self.guessed_expressions]
         if unlisted:
             more = (f' ({len(unlisted)} unclaimed fields: ' + ', '.join(map(hex, unlisted[:32])) +
                     (', ...' if len(unlisted) > 32 else '') + ')') if len(unlisted) > 1 else ''
             raise ValueError(f'AArch64 narrow table refused at {unlisted[0]:#x}: '
                              'no proved bounded lookup covers this field' + more)
-        stale = sorted(self.leave_unclaimed - {address for address, _, _, _ in residual})
-        if stale:
-            raise ValueError('AArch64 narrow table: listed unclaimed fields are not residual scaled fields: ' +
-                             ', '.join(map(hex, stale)))
         for original, address, width, expr in residual:
-            # Explicit opt-in (manifest leave_unclaimed_fields): keep DDisasm's expression.
             record = dict(field=hex(address), original_field=hex(original), width=width,
-                          target=hex(symbol_address(expr.symbol1)), base=hex(symbol_address(expr.symbol2)))
-            self.left_unclaimed.append(record)
-            print('[teapot] WARNING left unclaimed AArch64 narrow field as lifted ' +
+                          target=hex(symbol_address(expr.symbol1)), base=hex(symbol_address(expr.symbol2)),
+                          interpretation='ambiguous trailing scaled field retained as lifted')
+            self.guessed_fields.append(record)
+            print('[teapot] WARNING guessed AArch64 narrow table ' +
                   json.dumps(record, sort_keys=True), flush=True)
         if not records:
             return
