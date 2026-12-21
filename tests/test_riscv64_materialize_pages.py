@@ -80,8 +80,8 @@ class RiscvMaterializePagesTests(unittest.TestCase):
                         '-o', str(root / name)], check=True, capture_output=True)
         return root / name
 
-    def lift(self, root):
-        binary = self.link(root, 'bin', SOURCE, '0x20000')
+    def lift(self, root, source=SOURCE):
+        binary = self.link(root, 'bin', source, '0x20000')
         self.assertEqual(subprocess.run([QEMU, str(binary)]).returncode, 0)
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         result = subprocess.run([DDISASM, str(binary), '--ir', str(root / 'in.gtirb'), '-j', '1',
@@ -104,9 +104,17 @@ class RiscvMaterializePagesTests(unittest.TestCase):
         return normalization
 
     def test_moved_program_reads_the_target(self):
+        self.check_moved(SOURCE)
+
+    def test_moved_program_reads_through_a_got_page(self):
+        self.check_moved(SOURCE.replace('%pcrel_hi(target)', '%got_pcrel_hi(target)')
+                         .replace('ld s1,%pcrel_lo(.Lhi)(a0)', 'ld s1,%pcrel_lo(.Lhi)(a0)\nld s1,0(s1)')
+                         .replace('ld a0,%pcrel_lo(.Lhi)(a0)\nret', 'ld a0,%pcrel_lo(.Lhi)(a0)\nld a0,0(a0)\nret'))
+
+    def check_moved(self, source):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            ir = self.lift(root)
+            ir = self.lift(root, source)
             module = ir.modules[0]
             [high] = module.aux_data['riscvMaterializedPcrelPages'].data
             self.assertEqual(self.materialize(ir).materialized, 1)

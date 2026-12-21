@@ -1423,9 +1423,10 @@ def validate_materialized_page_warning(module, item, message):
     anchored = [ea for ea, expression in expressions.items()
                 if isinstance(expression, gtirb.SymAddrConst) and attrs.LO in expression.attributes
                 and expression.symbol.referent is not None and expression.symbol.referent.address == high]
+    got = isinstance(hi, gtirb.SymAddrConst) and hi.attributes == {attrs.GOT}
     if (pages.data.get(high) != target or not isinstance(hi, gtirb.SymAddrConst)
-            or hi.attributes != {attrs.PCREL, attrs.HI}
-            or hi.symbol.referent.address + hi.offset != int(match[4], 16) or anchored
+            or not (got or hi.attributes == {attrs.PCREL, attrs.HI})
+            or (not got and hi.symbol.referent.address + hi.offset != int(match[4], 16)) or anchored
             or any(ea in expressions for ea in lows)):
         reject('FRONTEND_DIAGNOSTIC', item['path'], 'page materialization expression mismatch')
     return dict(category='riscv-page-materialization', evidence='unproven heuristic',

@@ -35,15 +35,23 @@ class RISCV64MaterializePagesPass(Pass):
             offset = block.offset + high - block.address
             word = int.from_bytes(block.byte_interval.contents[offset:offset + 4], "little")
             expression = block.byte_interval.symbolic_expressions.get(offset)
+            got = isinstance(expression, gtirb.SymAddrConst) and expression.attributes == {attrs.GOT}
             if (word & 127 != 0x17 or not isinstance(expression, gtirb.SymAddrConst)
-                    or expression.attributes != {attrs.PCREL, attrs.HI}):
+                    or not (got or expression.attributes == {attrs.PCREL, attrs.HI})):
                 raise ValueError(f"RV64 materialized page {high:#x} is not a %pcrel_hi AUIPC")
             page = (high + (word & 0xfffff000) - ((word & 0x80000000) << 1)) % (1 << 64)
-            referent = expression.symbol.referent
-            if referent is None or referent.address + expression.offset != page:
-                raise ValueError(f"RV64 materialized page {high:#x} does not name its original page")
             register = self.arch.abi.get_register(f"x{(word >> 7) & 31}").name
             assembly = self.arch._pcrel_address_snippet(register, expression)
+            if got:
+                # The expression names the GOT slot; restore the page's offset from it.
+                delta = page - pages.data[high]
+                if expression.offset or not -2048 <= delta < 2048:
+                    raise ValueError(f"RV64 materialized GOT page {high:#x} is out of ADDI range")
+                assembly += f"addi {register}, {register}, {delta}\n"
+            else:
+                referent = expression.symbol.referent
+                if referent is None or referent.address + expression.offset != page:
+                    raise ValueError(f"RV64 materialized page {high:#x} does not name its original page")
             rewriting_ctx.replace_at(
                 block, high - block.address, 4,
                 Patch.from_function(lambda _ctx, assembly=assembly: assembly, Constraints()))
