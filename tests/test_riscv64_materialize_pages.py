@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
+import json
 
 import gtirb
 from gtirb_rewriting import PassManager
@@ -125,6 +127,32 @@ class RiscvMaterializePagesTests(unittest.TestCase):
                            check=True, capture_output=True)
             moved = self.link(root, 'moved', (root / 'out.S').read_text(), '0x23458')
             self.assertEqual(subprocess.run([QEMU, str(moved)]).returncode, 0)
+
+    def test_converter_checks_ignored_low_sections(self):
+        from tools.sharedlib import convert as converter
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ir = self.lift(root)
+            module = ir.modules[0]
+            [(high, target)] = module.aux_data['riscvMaterializedPcrelPages'].data.items()
+            expressions = {bi.address + off: e for bi in module.byte_intervals
+                           if bi.address is not None for off, e in bi.symbolic_expressions.items()}
+            hi = expressions[high]
+            page = hi.symbol.referent.address + hi.offset
+            keys = root / 'keys.json'
+            keys.write_text(json.dumps(['a' * 64]))
+            item = dict(path='/fixture', sha256='a' * 64, machine='EM_RISCV')
+            with patch.dict(os.environ, TEAPOT_RV_SPILL_GUESS_KEYS=str(keys)):
+                for other, accepted in ((target + 1, True), (high, False), (0, False)):
+                    warning = (f'WARNING: materialized RISC-V AUIPC page at 0x{high:x}: '
+                               f'target 0x{target:x} (tier 0), page 0x{page:x} = target; '
+                               f'lows 0x{high + 8:x}; ignored 0x{high + 12:x}->0x{other:x}; replaces: test;')
+                    with self.subTest(other=other):
+                        if accepted:
+                            converter.validate_materialized_page_warning(module, item, warning)
+                        else:
+                            with self.assertRaisesRegex(converter.Unsupported, 'outside the target section'):
+                                converter.validate_materialized_page_warning(module, item, warning)
 
     def test_missing_refusal_row_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

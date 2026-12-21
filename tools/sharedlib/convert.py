@@ -1429,6 +1429,21 @@ def validate_materialized_page_warning(module, item, message):
             or (not got and hi.symbol.referent.address + hi.offset != int(match[4], 16)) or anchored
             or any(ea in expressions for ea in lows)):
         reject('FRONTEND_DIAGNOSTIC', item['path'], 'page materialization expression mismatch')
+    # Older frontends only logged these candidates. Enforce the review condition
+    # at the converter too, so an enabled digest cannot admit an unsafe old lift.
+    if match[6]:
+        ignored = re.fullmatch(r'; ignored((?: 0x[0-9a-f]+->0x[0-9a-f]+)+)', match[6])
+        if ignored is None:
+            reject('FRONTEND_DIAGNOSTIC', item['path'], 'malformed ignored page lows')
+        def sections_on(address):
+            return {section for section in module.sections for interval in section.byte_intervals
+                    if interval.address is not None
+                    and interval.address <= address < interval.address + interval.size}
+        target_sections = sections_on(target)
+        for other in re.findall(r'->0x([0-9a-f]+)', ignored[1]):
+            if not target_sections.intersection(sections_on(int(other, 16))):
+                reject('FRONTEND_DIAGNOSTIC', item['path'],
+                       'ignored low completes an address outside the target section')
     return dict(category='riscv-page-materialization', evidence='unproven heuristic',
                 input_sha256=item['sha256'], high=high, target=target, lows=lows, diagnostic=message)
 
