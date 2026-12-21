@@ -1361,6 +1361,48 @@ def preserved_plain_word(module, item, address, size, value):
     return original == expected == bytes(interval.contents[offset:offset + size])
 
 
+def validate_spill_guess_warning(module, item, message):
+    """Private board gate: digest-scoped admission, with expression cross-checks."""
+    keyfile = os.environ.get('TEAPOT_RV_SPILL_GUESS_KEYS')
+    if not keyfile or item['sha256'] not in json.loads(Path(keyfile).read_text()):
+        reject('FRONTEND_POLICY', item['path'], 'spill guess digest is not enabled')
+    match = re.fullmatch(r'WARNING: guessed RISC-V spill pairing at 0x([0-9a-f]+)((?:; [^\n]+)+)', message)
+    if not match or item['machine'] != 'EM_RISCV':
+        reject('FRONTEND_DIAGNOSTIC', item['path'], 'malformed spill guess warning')
+    high = int(match[1], 16)
+    rows = []
+    for part in match[2].split('; ')[1:]:
+        row = re.fullmatch(r'slot CFA([+-][0-9]+), low 0x([0-9a-f]+) -> 0x([0-9a-f]+), overridden: ([^;\n]+)', part)
+        if not row:
+            reject('FRONTEND_DIAGNOSTIC', item['path'], 'malformed spill guess member')
+        rows.append(dict(slot=int(row[1]), low=int(row[2],16), target=int(row[3],16), reason=row[4]))
+    expressions = {interval.address + offset: expression for interval in module.byte_intervals
+                   if interval.address is not None for offset, expression in interval.symbolic_expressions.items()}
+    attrs = gtirb.SymbolicExpression.Attribute
+    def address(symbol):
+        return symbol.referent.address if symbol.referent is not None else symbol.value
+    def expression_at(ea, attribute):
+        found = [expressions[ea + offset] for offset in range(4) if ea + offset in expressions]
+        if (len(found) != 1 or not isinstance(found[0], gtirb.SymAddrConst)
+                or not {attrs.PCREL, attribute} <= found[0].attributes):
+            reject('FRONTEND_DIAGNOSTIC', item['path'], 'spill guess expression mismatch')
+        return found[0]
+    hi = expression_at(high, attrs.HI)
+    lows = {row['low'] for row in rows}
+    for row in rows:
+        lo = expression_at(row['low'], attrs.LO)
+        if (address(hi.symbol) + hi.offset != row['target']
+                or address(lo.symbol) != high or lo.offset != 0):
+            reject('FRONTEND_DIAGNOSTIC', item['path'], 'spill guess target mismatch')
+    anchored = {ea for ea, expression in expressions.items()
+                if isinstance(expression, gtirb.SymAddrConst) and attrs.LO in expression.attributes
+                and address(expression.symbol) == high}
+    if not lows or anchored != lows:
+        reject('FRONTEND_DIAGNOSTIC', item['path'], 'spill guess low-half inventory mismatch')
+    return dict(category='riscv-spill-pairing-guess', evidence='unproven heuristic',
+                input_sha256=item['sha256'], high=high, members=rows, diagnostic=message)
+
+
 def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_data_pointers=False):
     """Distinguish failed candidate decodes of proven data from lost instructions.
 
@@ -1392,6 +1434,9 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
         if 'WARNING' not in line:
             continue
         message = line[line.index('WARNING'):].strip()
+        if message.startswith('WARNING: guessed RISC-V spill pairing '):
+            accepted.append(validate_spill_guess_warning(module, item, message))
+            continue
         if line.startswith('WARNING: unresolved RISC-V AUIPC pair '):
             if auipc_proofs is None:
                 auipc_proofs = gcc_rv_auipc_proofs(module, item, diagnostics)
