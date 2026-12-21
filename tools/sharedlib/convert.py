@@ -1403,6 +1403,35 @@ def validate_spill_guess_warning(module, item, message):
                 input_sha256=item['sha256'], high=high, members=rows, diagnostic=message)
 
 
+def validate_materialized_page_warning(module, item, message):
+    """Private board gate for the frontend page-materialization opt-in."""
+    keyfile = os.environ.get('TEAPOT_RV_SPILL_GUESS_KEYS')
+    if not keyfile or item['sha256'] not in json.loads(Path(keyfile).read_text()):
+        reject('FRONTEND_POLICY', item['path'], 'page materialization digest is not enabled')
+    match = re.fullmatch(r'WARNING: materialized RISC-V AUIPC page at 0x([0-9a-f]+): target 0x([0-9a-f]+) '
+                         r'\(tier ([0-9])\), page 0x([0-9a-f]+) = \S+; lows((?: 0x[0-9a-f]+)+)(; ignored[^;]*)?; '
+                         r'replaces:.*', message)
+    pages = module.aux_data.get('riscvMaterializedPcrelPages')
+    if not match or item['machine'] != 'EM_RISCV' or pages is None:
+        reject('FRONTEND_DIAGNOSTIC', item['path'], 'malformed page materialization warning')
+    high, target = int(match[1], 16), int(match[2], 16)
+    lows = [int(low, 16) for low in match[5].split()]
+    attrs = gtirb.SymbolicExpression.Attribute
+    expressions = {interval.address + offset: expression for interval in module.byte_intervals
+                   if interval.address is not None for offset, expression in interval.symbolic_expressions.items()}
+    hi = expressions.get(high)
+    anchored = [ea for ea, expression in expressions.items()
+                if isinstance(expression, gtirb.SymAddrConst) and attrs.LO in expression.attributes
+                and expression.symbol.referent is not None and expression.symbol.referent.address == high]
+    if (pages.data.get(high) != target or not isinstance(hi, gtirb.SymAddrConst)
+            or hi.attributes != {attrs.PCREL, attrs.HI}
+            or hi.symbol.referent.address + hi.offset != int(match[4], 16) or anchored
+            or any(ea in expressions for ea in lows)):
+        reject('FRONTEND_DIAGNOSTIC', item['path'], 'page materialization expression mismatch')
+    return dict(category='riscv-page-materialization', evidence='unproven heuristic',
+                input_sha256=item['sha256'], high=high, target=target, lows=lows, diagnostic=message)
+
+
 def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_data_pointers=False):
     """Distinguish failed candidate decodes of proven data from lost instructions.
 
@@ -1436,6 +1465,9 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
         message = line[line.index('WARNING'):].strip()
         if message.startswith('WARNING: guessed RISC-V spill pairing '):
             accepted.append(validate_spill_guess_warning(module, item, message))
+            continue
+        if message.startswith('WARNING: materialized RISC-V AUIPC page '):
+            accepted.append(validate_materialized_page_warning(module, item, message))
             continue
         if line.startswith('WARNING: unresolved RISC-V AUIPC pair '):
             if auipc_proofs is None:
