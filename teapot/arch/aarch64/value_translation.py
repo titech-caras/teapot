@@ -284,11 +284,13 @@ class ValueTranslation:
         names = {at: label(f'target_{at:x}', block) for at, block in self.blocks.items()}
         if self.dispatches:
             lists, stops = section('.teapot_value_lists'), section('.teapot_value_stops', flag.Executable)
+        # Later passes expect an address on every block: behind the program.
+        free = max(b.address + b.size for b in module.byte_intervals if b.address is not None) + 4095 & -4096
         for d in self.dispatches:
             text = f'Teapot: jump-table value without a known target at the dispatch {d.address:#x}\n'.encode()
             # BTI J; MOV X0,#2; ADR X1,text; MOV X2,#len; MOV X8,#write; SVC; UDF
             words = (0xd503249f, 0xd2800040, 0x10000001, 0xd2800002 | len(text) << 5, 0xd2800808, 0xd4000001, 0)
-            code = gtirb.ByteInterval(section=stops, contents=b''.join(w.to_bytes(4, 'little') for w in words) +
+            code = gtirb.ByteInterval(section=stops, address=free, contents=b''.join(w.to_bytes(4, 'little') for w in words) +
                                       text.ljust(len(text) + 3 & ~3, b'\0'))
             stop = label(f'stop_{d.address:x}', gtirb.CodeBlock(byte_interval=code, size=28))
             message = label(f'text_{d.address:x}', gtirb.DataBlock(byte_interval=code, offset=28, size=code.size - 28))
@@ -296,8 +298,9 @@ class ValueTranslation:
             entries = [d.targets.get(d.low + i & 0xffff) for i in range(d.count)]
             if d.width == 2:
                 entries.append(None)  # where the lookup sends every value outside the range
-            data = gtirb.ByteInterval(section=lists, contents=bytes(4 * len(entries)))
+            data = gtirb.ByteInterval(section=lists, address=free + code.size, contents=bytes(4 * len(entries)))
             owner = gtirb.DataBlock(byte_interval=data, size=data.size)
+            free = data.address + data.size
             module.aux_data['alignment'].data[owner] = 4
             d.label = label(f'list_{d.address:x}', owner)
             for i, at in enumerate(entries):
