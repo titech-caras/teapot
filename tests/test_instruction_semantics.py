@@ -35,6 +35,16 @@ class InstructionSemanticsTests(unittest.TestCase):
                 with self.subTest(instruction=str(inst)):
                     self.assertEqual(arch.dift_clears_destination_tags(inst), expected)
 
+    def test_carry_mask_and_all_ones_do_not_depend_on_the_register(self):
+        arch = X64Architecture()
+        independent = ('19c0', '4819c0', '4519c0', '83c8ff', '4883c8ff', '0dffffffff')
+        dependent = ('19d8', '83c8fe', '18c0', '6619c0', '0cff', '6683c8ff', '1900', '8308ff')
+        for expected, cases in ((True, independent), (False, dependent)):
+            for encoded in cases:
+                inst, = x64_decoder().disasm(bytes.fromhex(encoded), 0)
+                with self.subTest(instruction=str(inst)):
+                    self.assertEqual(arch.dift_clears_destination_tags(inst), expected)
+
     def test_barriers_and_unlogged_cache_stores_rollback(self):
         for encoded in ('ff3003d5', '9f2203d5', '9f3003d5', '9f3403d5',
                         '20740bd5', '60740bd5', '80740bd5'):
