@@ -1,8 +1,9 @@
 """Fully instrumented comparison of value translation with the widened tables (run inside the pinned image).
 
-python3 tests/aarch64_value_e2e.py OUT RUNTIME ASAN
+python3 tests/aarch64_value_e2e.py OUT RUNTIME ASAN [nested]
 RUNTIME: a build folder with libcheckpoint.a and its contract (vma42), beside its source `libcheckpoint`;
 ASAN: a folder with libasan_preinit.o and libasan.so.5 (GCC 13's own library does not start under this QEMU).
+With `nested`, RUNTIME holds libcheckpoint_nested_hashed and the rewrite uses the campaigns' options.
 The program (fixtures/aarch64_values/taint.c) is rewritten both ways and run under QEMU: same output as the
 native program, same register tags after every jump, same reports, and simulated jumps to unknown values roll back.
 """
@@ -30,6 +31,8 @@ void probe(int where) {
 __attribute__((destructor)) static void show(void) {
     fprintf(stderr, "ROLLBACKS");
     for (int i = 0; i < 5; i++) fprintf(stderr, " %lu", (unsigned long)simulation_statistics.rollback_reason[i]);
+    fprintf(stderr, "\nDEPTHS");
+    for (int i = 0; i < MAX_CHECKPOINTS; i++) fprintf(stderr, " %lu", (unsigned long)simulation_statistics.ckpt_depth[i]);
     fprintf(stderr, "\n");
 }
 '''
@@ -52,12 +55,14 @@ def symbols(binary):
 def run(binary, data):
     p = subprocess.run([*QEMU, str(binary)], input=data, capture_output=True, timeout=300)
     where = symbols(binary)
-    result = dict(exit=p.returncode, output=p.stdout, probes=[], reports=collections.Counter(), rollbacks=None)
+    result = dict(exit=p.returncode, output=p.stdout, probes=[], reports=collections.Counter(), rollbacks=None, depths=None)
     for line in p.stderr.decode(errors='replace').splitlines():
         if line.startswith('PROBE'):
             result['probes'].append(line)
         elif line.startswith('ROLLBACKS'):
             result['rollbacks'] = [int(n) for n in line.split()[1:]]
+        elif line.startswith('DEPTHS'):
+            result['depths'] = [int(n) for n in line.split()[1:]]
         elif match := re.match(r'\[teapot\], (\d+ \w+), (0x[0-9a-f]+), 0x[0-9a-f]+, (0x[0-9a-f]+)', line):
             at = int(match[2], 16)
             result['reports'][match[1], next((n for a, n in reversed(where) if a <= at), '?'), match[3]] += 1
@@ -67,6 +72,9 @@ def run(binary, data):
 def main():
     out, runtime, asan = map(Path, sys.argv[1:4])
     out.mkdir(parents=True, exist_ok=True)
+    nested = sys.argv[4:] == ['nested']
+    library = runtime / ('libcheckpoint_nested_hashed' if nested else 'libcheckpoint')
+    options = ['--enable-nested-speculation', '--transient-store-guard', '--fault-continue', '--nested-density', '0'] if nested else []
     (out / 'stub.c').write_text('void probe(int where) {}\n')
     (out / 'probe.c').write_text(PROBE)
     data = b''.join(bytes((n, y)) for n in (*range(20), *range(20, 256, 5)) for y in (3, 200)) + bytes(
@@ -83,13 +91,14 @@ def main():
         runs = {}
         for name, flags in dict(widened=[], values=['--aarch64-value-translation']).items():
             command([sys.executable, '-B', '-m', 'teapot.cmdline', work / 'lift.gtirb', work / f'{name}.gtirb',
-                     '--runtime-contract', runtime / 'libcheckpoint.contract.json', '--dift-layout', 'aarch64-vma42', *flags],
+                     '--runtime-contract', f'{library}.contract.json', '--dift-layout', 'aarch64-vma42', *options, *flags],
                     work / f'{name}.rewrite.log')
             command(['gtirb-pprinter', '--ir', work / f'{name}.gtirb', '--asm', work / f'{name}.S'], work / f'{name}.print.log')
             command(['aarch64-linux-gnu-gcc', '-o', work / name, work / f'{name}.S', out / 'probe.c', f'-I{runtime.parent}/libcheckpoint/include',
-                     '-DDIFT_XOR_MASK=0',
+                     # The statistics' layout depends on the runtime's nesting mode.
+                     '-DDIFT_XOR_MASK=0', *(['-DENABLE_NESTED_SPECULATION', '-DENABLE_HASHED_NESTED'] if nested else []),
                      '-no-pie', '-nostartfiles', '-B/usr/lib/llvm-18/bin/', '-fuse-ld=lld', f'-Wl,-T,{TREE}/scripts/X64EarlyRuntime.ld', 
-                     asan / 'libasan_preinit.o', runtime / 'libcheckpoint.a', asan / 'libasan.so.5', '-lm'], work / f'{name}.link.log')
+                     asan / 'libasan_preinit.o', f'{library}.a', asan / 'libasan.so.5', '-lm'], work / f'{name}.link.log')
             runs[name] = run(work / name, data)
         old, new = runs['widened'], runs['values']
         checks = dict(
@@ -97,10 +106,11 @@ def main():
             tags=old['probes'] == new['probes'] and len(new['probes']) > 0,
             reports=old['reports'] == new['reports'] and (cc == 'gcc' or any(k[0].startswith('45') for k in new['reports'])),
             landing=any(k[1].startswith('inside') for k in new['reports']),
+            nesting=bool(new['depths']) and any(new['depths'][1:]) == nested,
             unknown_rolls_back=new['rollbacks'] is not None and new['rollbacks'][4] > 0)
         print(cc, checks)
         for name, r in runs.items():
-            print(' ', name, 'exit', r['exit'], r['output'], 'probes', len(r['probes']), 'rollbacks by reason', r['rollbacks'])
+            print(' ', name, 'exit', r['exit'], r['output'], 'probes', len(r['probes']), 'rollbacks by reason', r['rollbacks'], 'checkpoints by depth', r['depths'])
             for key, count in sorted(r['reports'].items()):
                 print('     ', *key, count)
         ok &= all(checks.values())
