@@ -147,6 +147,8 @@ def main():
         ),
     )
     add_assumed_islands_option(parser)
+    parser.add_argument('--aarch64-value-translation', action='store_true',
+                        help='Leave AArch64 byte and halfword switch tables as they are; translate the loaded value.')
     parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
@@ -169,9 +171,15 @@ def main():
         logging.getLogger("gtirb_rewriting").setLevel(logging.INFO)
 
     ir = gtirb.IR.load_protobuf(args.input)
+    value_translation = None
+    if args.aarch64_value_translation:
+        from teapot.arch.aarch64.value_translation import ValueTranslation
+        value_translation = ValueTranslation()
+        value_translation.plan(ir.modules[0])
     options = InstrumentationOptions(
         assume_private_jump_tables=args.assume_private_jump_tables,
         aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
+        aarch64_value_translation=args.aarch64_value_translation,
         enable_dift=not args.disable_dift,
         eager_transient_dift=args.transient_dift == "eager",
         enable_asan=not args.disable_asan,
@@ -200,7 +208,8 @@ def main():
     try:
         pipeline = TeapotPipeline(ir, args.dift_layout, options, runtime_contract=runtime_contract,
                                   riscv_profile=args.riscv_profile, narrow_table_candidates=candidates_for_lift(
-                                      args.aarch64_narrow_table_islands_assume_unproved, args.input))
+                                      args.aarch64_narrow_table_islands_assume_unproved, args.input),
+                                  value_translation=value_translation)
         pipeline.run()
     except refusals as error:
         sys.exit(f"teapot: {error}")

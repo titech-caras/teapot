@@ -1,0 +1,127 @@
+"""Value translation: recognition, target choice, lists, stops, liveness and refusals."""
+import unittest
+
+import gtirb
+from teapot.arch import AArch64Architecture
+from teapot.arch.aarch64.value_translation import ValueTranslation
+from teapot.pipeline import InstrumentationOptions
+from test_live_register_preservation import make_module
+import test_widen_aarch64_byte_jump_tables as fixtures
+
+BR_X9 = 0xd61f0120
+
+
+def code(words):
+    _, module, block, _, _ = make_module(AArch64Architecture(), gtirb.Module.ISA.ARM64,
+                                         b''.join(w.to_bytes(4, 'little') for w in words))
+    return module, block
+
+
+def lists(plan, module):
+    plan.emit(module)
+    section = next(s for s in module.sections if s.name == '.teapot_value_lists')
+    return [[expr.symbol1.name for _, expr in sorted(bi.symbolic_expressions.items())] for bi in section.byte_intervals]
+
+
+class ValueTranslationTests(unittest.TestCase):
+    def fixture(self, *, signed=True, half=False):
+        _, module, _, _, block, data, _, _, _ = fixtures.WidenByteJumpTablesTests().loop_fixture(partial=True)
+        if not signed:
+            block.byte_interval.contents[28:32] = (0x8b090969).to_bytes(4, 'little')
+        if half:
+            block.byte_interval.contents[20:24] = (0x78685949).to_bytes(4, 'little')
+            block.byte_interval.contents[28:32] = (0x8b29a969).to_bytes(4, 'little')
+            data.contents[:4] = bytes((0, 0, 1, 0))
+            data.symbolic_expressions.clear()
+        return module, block, data
+
+    def test_table_and_code_keep_their_bytes(self):
+        for signed in (False, True):
+            with self.subTest(signed=signed):
+                module, block, data = self.fixture(signed=signed)
+                before = bytes(data.contents), bytes(block.byte_interval.contents)
+                plan = ValueTranslation()
+                plan.plan(module)
+                self.assertEqual((bytes(data.contents), bytes(block.byte_interval.contents)), before)
+                self.assertFalse(data.symbolic_expressions)
+                dispatch, = plan.dispatches
+                self.assertEqual((dispatch.signed, dispatch.width, dispatch.count), (signed, 1, 256))
+
+    def test_list_names_original_addresses_and_one_stop(self):
+        module, _, _ = self.fixture()
+        plan = ValueTranslation()
+        plan.plan(module)
+        dispatch, = plan.dispatches
+        entries, = lists(plan, module)
+        for value, name in enumerate(entries):
+            at = dispatch.targets.get(value)
+            if at is None:
+                self.assertEqual(name, f'.L__teapot_value_stop_{dispatch.address:x}')
+            else:
+                self.assertEqual(at, dispatch.base + 4 * (value - 256 if value > 127 else value))
+                self.assertEqual(next(module.symbols_named(name)).referent.address, at)
+        self.assertTrue(set(dispatch.targets) < set(range(256)))
+
+    def test_every_target_gets_an_edge_and_the_masks_go_if_it_reads_more(self):
+        for at_targets, kept in ((1 << 9, True), (3 << 9, False)):
+            with self.subTest(at_targets=at_targets):
+                module, block, _ = self.fixture()
+                module.ir.cfg.discard(next(e for e in block.outgoing_edges if e.target.address == 0x1028))
+                masks = {gtirb.Offset(b, at): 1 << 9 if b is block else at_targets
+                         for b in module.code_blocks for at in range(0, b.size, 4)}
+                module.aux_data['liveRegisterSets'] = gtirb.AuxData(masks, 'mapping<Offset,uint64_t>')
+                plan = ValueTranslation()
+                plan.plan(module)
+                dispatch, = plan.dispatches
+                reached = {e.target.address for e in dispatch.block.outgoing_edges if not e.label.direct}
+                self.assertLessEqual(set(dispatch.targets.values()), reached)
+                self.assertEqual(bool(module.aux_data['liveRegisterSets'].data), kept)
+
+    def test_halfword_list_covers_the_known_range_only(self):
+        module, _, _ = self.fixture(half=True)
+        plan = ValueTranslation()
+        plan.plan(module)
+        dispatch, = plan.dispatches
+        entries, = lists(plan, module)
+        near = [(at - dispatch.base) // 4 for at in dispatch.targets.values()]
+        self.assertEqual((dispatch.low, dispatch.count), (min(near), max(near) - min(near) + 1))
+        self.assertEqual(len(entries), dispatch.count + 1)
+        self.assertIn('stop', entries[-1])
+
+    def test_refusals_name_the_site(self):
+        for words, message in (
+                ([0x91001009, BR_X9], '0x1004: BR target computed at 0x1000'),  # ADD X9, X0, #4
+                ([0xd2800009, BR_X9], '0x1004: BR target computed at 0x1000'),  # MOV X9, #0
+                ([0x91001008, 0x9a881009, BR_X9], '0x1008: BR target computed at 0x1000')):  # CSEL X9, X0, X8, NE
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                ValueTranslation().plan(code(words)[0])
+
+    def test_received_and_loaded_pointers_are_accepted(self):
+        for words in ([0xd61f0000], [0xf9400009, BR_X9], [0xaa0003e9, BR_X9], [0x9a811009, BR_X9]):
+            with self.subTest(words=words):
+                module, block = code(words)
+                plan = ValueTranslation()
+                plan.plan(module)
+                self.assertEqual(plan.dispatches, [])
+
+    def test_dead_code_after_a_call_keeps_the_registers_of_the_caller(self):
+        # ADD X19, X0, #4; BL (never returns, so the lift has no fallthrough edge); BR X19
+        module, block = code([0x91001013, 0x94000000, 0xd61f0260])
+        block.size = 8
+        rest = gtirb.CodeBlock(offset=block.offset + 8, size=4, byte_interval=block.byte_interval)
+        next(g for g in module.aux_data['functionBlocks'].data.values() if block in g).add(rest)
+        with self.assertRaisesRegex(ValueError, '0x1008: BR target computed at 0x1000'):
+            ValueTranslation().plan(module)
+
+    def test_a_pointer_changed_and_spilled_is_a_known_limit(self):
+        # ADD X9, X0, #4; STR X9, [SP, #16]; LDR X9, [SP, #16]; BR X9
+        ValueTranslation().plan(code([0x91001009, 0xf9000be9, 0xf9400be9, BR_X9])[0])
+
+    def test_option_is_off_by_default(self):
+        self.assertFalse(InstrumentationOptions().aarch64_value_translation)
+        names = [type(p).__name__ for p in AArch64Architecture().normalize_passes(None, None)]
+        self.assertIn('WidenAArch64ByteJumpTablesPass', names)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -321,6 +321,12 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     module = ir.modules[0]
     isa, target = for_machine(item['machine'])
     require(module_isa_name(module) == isa, 'check failed: module_isa_name(module) == isa')
+    value_translation = None
+    if args.instrumentation_options.aarch64_value_translation:
+        # Planned before the converter or any pass moves code or data.
+        from teapot.arch.aarch64.value_translation import ValueTranslation
+        value_translation = ValueTranslation()
+        value_translation.plan(module)
     pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
     converter.validate_frontend_diagnostics(module, item,
         (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
@@ -373,7 +379,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     candidates = candidates_for_lift(manifest, lifted) if manifest and manifest['input_sha256'] == item['sha256'] else None
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
-                              narrow_table_candidates=candidates,
+                              narrow_table_candidates=candidates, value_translation=value_translation,
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
     started = time.monotonic()
     pipeline.run()
@@ -582,6 +588,8 @@ def main():
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
     add_assumed_islands_option(parser)
+    parser.add_argument('--aarch64-value-translation', action='store_true',
+                        help='Leave AArch64 byte and halfword switch tables as they are; translate the loaded value.')
     parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
@@ -643,6 +651,7 @@ def main():
     args.instrumentation_options = InstrumentationOptions(
         assume_private_jump_tables=args.assume_private_jump_tables,
         aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
+        aarch64_value_translation=args.aarch64_value_translation,
         aarch64_tag_storage=mode['tag_storage'], target_identification=args.target_identification)
     # Once, before any cache lookup: a cached component skips the pipeline and
     # with it the rewrite-time check against this runtime.
@@ -670,7 +679,7 @@ def main():
                **tool_key,
                "runtime_contract": contract_identity(args.contract),
                "options": {k:v for k,v in asdict(args.instrumentation_options).items()
-                           if k != "aarch64_narrow_table_islands" or v}, "ROB_LEN": ROB_LEN,
+                           if k not in ("aarch64_narrow_table_islands", "aarch64_value_translation") or v}, "ROB_LEN": ROB_LEN,
                "mode": args.mode,
                "target_identification": args.target_identification,
                "liveness_contract": "standalone-ddisasm-abi-v1",

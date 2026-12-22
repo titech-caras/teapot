@@ -149,6 +149,7 @@ class InstrumentationOptions:
     enable_fault_training: bool = False
     enable_fault_publishing: bool = False
     aarch64_narrow_table_islands: bool = False
+    aarch64_value_translation: bool = False
 
 
 def runtime_imports(arch, runtime_contract):
@@ -194,13 +195,17 @@ class TeapotPipeline:
     def __init__(self, ir: gtirb.IR, dift_layout_name=None,
                  options: InstrumentationOptions = InstrumentationOptions(), *,
                  linked_component=None, runtime_contract=None, fault_training_sites=(), fault_training_threshold=2,
-                 riscv_profile="lp64d", narrow_table_candidates=None):
+                 riscv_profile="lp64d", narrow_table_candidates=None, value_translation=None):
         self.ir = ir
         self.dift_layout_name = dift_layout_name
         self.options = options
         if narrow_table_candidates is not None and not options.aarch64_narrow_table_islands:
             raise ValueError('--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands')
         self.narrow_table_candidates = narrow_table_candidates
+        # Planned on the fresh lift (teapot/arch/aarch64/value_translation.py).
+        if (value_translation is not None) != options.aarch64_value_translation:
+            raise ValueError('--aarch64-value-translation needs its plan, made before anything moves code')
+        self.value_translation = value_translation
         self.linked_component = linked_component
         self.fault_training_sites = tuple(fault_training_sites)
         self.fault_training_threshold = fault_training_threshold
@@ -258,6 +263,10 @@ class TeapotPipeline:
         self.mode = validate_options(self.options, self.arch.name, component=self.linked_component is not None)
         if self.mode.architecture is not None:
             self.arch = self.mode.architecture()
+        if self.value_translation is not None:
+            if self.arch.name != 'aarch64' or self.options.aarch64_narrow_table_islands:
+                raise ValueError('--aarch64-value-translation requires AArch64 without islands')
+            object.__setattr__(self.arch, 'value_translation', True)
         self.narrow_table_islands = None
         if self.options.aarch64_narrow_table_islands:
             if self.arch.name != 'aarch64':
@@ -296,6 +305,8 @@ class TeapotPipeline:
             _add_arch_feature(self.module, AARCH64_MTE_ARCH_FEATURE)
         self.text_section = [section for section in self.module.sections if section.name == ".text"][0]
         self.decoder = CachedGtirbInstructionDecoder(self.module.isa)
+        if self.value_translation is not None:
+            self.value_translation.emit(self.module)
         remove_unused_dynamic_anchors(self.module)
         rebound = normalize_integral_code_targets(self.module, self.decoder, self.arch)
         print(f"[teapot] integral direct transfers rebound: {rebound}", flush=True)
@@ -837,6 +848,7 @@ class TeapotPipeline:
                 self.checkpoint_block_uuids, self.checkpoint_spare_registers,
                 self.checkpoint_df_blocks, self.options.force_checkpoint_df,
                 self.checkpoint_vector_cases, self.checkpoint_site_indices))
+        self._add_value_lookups(pass_manager, lambda block: block)
         self._run_pass_manager(pass_manager, "text")
         if external_calls is not None and external_calls.unlisted:
             print("[teapot] library calls on no DFSan ABI list, results untagged: "
@@ -925,7 +937,13 @@ class TeapotPipeline:
         for arch_pass in self.arch.transient_instruction_passes(
                 self.reg_manager, self.transient_section, self.decoder, self.dift_layout, self.options):
             pass_manager.add(arch_pass)
+        self._add_value_lookups(pass_manager, lambda block: self.text_transient_mapping.code_blocks_map[block.uuid])
         self._run_pass_manager(pass_manager, "transient")
+
+    def _add_value_lookups(self, pass_manager, block_of):
+        if self.value_translation is not None:
+            from teapot.arch.aarch64.value_translation import ValueLookupPass
+            pass_manager.add(ValueLookupPass(self.value_translation, block_of, self.reg_manager))
 
     def _run_transient_coalescing_passes(self):
         # A round of its own: it reads the patches the earlier rounds applied.

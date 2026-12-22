@@ -57,6 +57,8 @@ class AArch64Architecture(
         from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import (
             NormalizeAArch64GotAnchorsPass,
         )
+        if getattr(self, 'value_translation', False):
+            return [NormalizeAArch64GotAnchorsPass(decoder)]
         from teapot.passes.preprocessing.widen_aarch64_byte_jump_tables_pass import (
             WidenAArch64ByteJumpTablesPass,
         )
