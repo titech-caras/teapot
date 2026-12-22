@@ -204,7 +204,8 @@ class TeapotPipeline:
     def __init__(self, ir: gtirb.IR, dift_layout_name=None,
                  options: InstrumentationOptions = InstrumentationOptions(), *,
                  linked_component=None, runtime_contract=None, fault_training_sites=(), fault_training_threshold=2,
-                 riscv_profile="lp64d", narrow_table_candidates=None, narrow_table_leave_unclaimed=()):
+                 riscv_profile="lp64d", narrow_table_candidates=None, narrow_table_leave_unclaimed=(),
+                 value_translation=None):
         self.ir = ir
         self.dift_layout_name = dift_layout_name
         self.options = options
@@ -214,6 +215,10 @@ class TeapotPipeline:
         if narrow_table_leave_unclaimed and narrow_table_candidates is None:
             raise ValueError('leave_unclaimed_fields requires --aarch64-narrow-table-islands-assume-unproved')
         self.narrow_table_leave_unclaimed = frozenset(narrow_table_leave_unclaimed)
+        # Planned on the fresh lift (teapot/arch/aarch64/value_translation.py).
+        if (value_translation is not None) != options.aarch64_value_translation:
+            raise ValueError('--aarch64-value-translation needs its plan, made before anything moves code')
+        self.value_translation = value_translation
         self.linked_component = linked_component
         self.fault_training_sites = tuple(fault_training_sites)
         self.fault_training_threshold = fault_training_threshold
@@ -274,12 +279,9 @@ class TeapotPipeline:
         self.mode = validate_options(self.options, self.arch.name, component=self.linked_component is not None)
         if self.mode.architecture is not None:
             self.arch = self.mode.architecture()
-        self.value_translation = None
-        if self.options.aarch64_value_translation:
+        if self.value_translation is not None:
             if self.arch.name != 'aarch64' or self.options.aarch64_narrow_table_islands:
                 raise ValueError('--aarch64-value-translation requires AArch64 without islands')
-            from teapot.arch.aarch64.value_translation import ValueTranslation
-            self.value_translation = ValueTranslation()
             object.__setattr__(self.arch, 'value_translation', True)
         self.narrow_table_islands = None
         if self.options.aarch64_narrow_table_islands:
@@ -321,7 +323,7 @@ class TeapotPipeline:
         self.text_section = [section for section in self.module.sections if section.name == ".text"][0]
         self.decoder = CachedGtirbInstructionDecoder(self.module.isa)
         if self.value_translation is not None:
-            self.value_translation.plan(self.module)
+            self.value_translation.emit(self.module)
         remove_unused_dynamic_anchors(self.module)
         if self.arch.name == "aarch64":
             # Before any CFG consumer: LLVM 32-bit jump tables the lift left as raw offsets.

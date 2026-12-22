@@ -229,7 +229,7 @@ class ValueTranslation:
     # -- the rewrite -----------------------------------------------------
 
     def plan(self, module):
-        """Before any pass moves code or data. The labels made here follow their blocks afterwards."""
+        """On the fresh lift, before anything moves code or data; blocks keep their identity afterwards."""
         module.aux_data.setdefault('alignment', gtirb.AuxData({}, 'mapping<UUID,uint64_t>'))
         module.aux_data.setdefault('symbolicExpressionSizes', gtirb.AuxData({}, 'mapping<Offset,uint64_t>'))
         self._decoder, self._bodies = GtirbInstructionDecoder(module.isa), {}
@@ -248,12 +248,11 @@ class ValueTranslation:
                 owner = next(b for b in module.code_blocks_on(at) if b.size)
                 if owner.address != at:
                     split_block(cache, owner, at - owner.address)
-        blocks = {at: next(b for b in module.code_blocks_at(at) if b.size) for at in wanted}
+        self.blocks = {at: next(b for b in module.code_blocks_at(at) if b.size) for at in wanted}
         for d in self.dispatches:
             d.block = next(b for b in module.code_blocks_on(d.add) if b.size)
             d.tail = d.block.address + d.block.size - d.add
-            self._connect(module, d, {blocks[at] for at in d.targets.values()})
-        self._emit(module, blocks)
+            self._connect(module, d, {self.blocks[at] for at in d.targets.values()})
         del self._bodies, self._members, self._entries, self._pointers
 
     def _connect(self, module, d, targets):
@@ -272,8 +271,8 @@ class ValueTranslation:
             print(f'[teapot] value translation: new targets of {d.address:#x} read other registers; '
                   'every register is live in its function', flush=True)
 
-    def _emit(self, module, blocks):
-        """One read-only list and one stop per dispatch."""
+    def emit(self, module):
+        """One read-only list and one stop per dispatch. Their labels follow the targets from here on."""
         flag = gtirb.Section.Flag
         def section(name, *flags):
             made = gtirb.Section(name=name, module=module, flags={flag.Loaded, flag.Initialized, flag.Readable, *flags})
@@ -282,7 +281,7 @@ class ValueTranslation:
         def label(name, block):
             return gtirb.Symbol(f'.L__teapot_value_{name}', payload=block, module=module)
         sizes = module.aux_data['symbolicExpressionSizes'].data
-        names = {at: label(f'target_{at:x}', block) for at, block in blocks.items()}
+        names = {at: label(f'target_{at:x}', block) for at, block in self.blocks.items()}
         if self.dispatches:
             lists, stops = section('.teapot_value_lists'), section('.teapot_value_stops', flag.Executable)
         for d in self.dispatches:
@@ -304,7 +303,7 @@ class ValueTranslation:
             for i, at in enumerate(entries):
                 data.symbolic_expressions[4 * i] = gtirb.SymAddrAddr(1, 0, names.get(at, stop), d.label)
                 sizes[gtirb.Offset(data, 4 * i)] = 4
-        print(f'[teapot] value translation: {len(self.dispatches)} dispatches, {len(blocks)} targets', flush=True)
+        print(f'[teapot] value translation: {len(self.dispatches)} dispatches, {len(self.blocks)} targets', flush=True)
 
 
 class ValueLookupPass(Pass):

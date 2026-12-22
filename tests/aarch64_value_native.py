@@ -50,6 +50,7 @@ def rewrite(work):
     plan = ValueTranslation()
     with patch.dict(_ABIS, {(module.isa, module.file_format): TableOnlyABI()}):
         plan.plan(module)
+        plan.emit(module)
         functions = Function.build_functions(module)
         context = RewritingContext(module, functions)
         ValueLookupPass(plan, lambda block: block).begin_module(module, functions, context)

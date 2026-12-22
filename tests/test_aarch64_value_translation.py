@@ -17,7 +17,8 @@ def code(words):
     return module, block
 
 
-def lists(module):
+def lists(plan, module):
+    plan.emit(module)
     section = next(s for s in module.sections if s.name == '.teapot_value_lists')
     return [[expr.symbol1.name for _, expr in sorted(bi.symbolic_expressions.items())] for bi in section.byte_intervals]
 
@@ -51,7 +52,7 @@ class ValueTranslationTests(unittest.TestCase):
         plan = ValueTranslation()
         plan.plan(module)
         dispatch, = plan.dispatches
-        entries, = lists(module)
+        entries, = lists(plan, module)
         for value, name in enumerate(entries):
             at = dispatch.targets.get(value)
             if at is None:
@@ -81,7 +82,7 @@ class ValueTranslationTests(unittest.TestCase):
         plan = ValueTranslation()
         plan.plan(module)
         dispatch, = plan.dispatches
-        entries, = lists(module)
+        entries, = lists(plan, module)
         near = [(at - dispatch.base) // 4 for at in dispatch.targets.values()]
         self.assertEqual((dispatch.low, dispatch.count), (min(near), max(near) - min(near) + 1))
         self.assertEqual(len(entries), dispatch.count + 1)
