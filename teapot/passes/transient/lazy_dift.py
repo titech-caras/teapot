@@ -19,6 +19,7 @@ from teapot.configs.runtime import (
     MEMORY_HISTORY_SIZE_OFFSET,
 )
 from teapot.configs.slots import ScratchpadSlots
+from teapot.datacls.dift_layout import TAG_WINDOW_SHIFT
 from teapot.passes.mixins import InstVisitorPassMixin, VisitorPassMixin
 from teapot.passes.text.dift.base import TextDiftLLVMBase
 from teapot.passes.text.dift.x64 import X64TextDiftPropagationLLVMPass
@@ -406,7 +407,7 @@ class TransientDiftReplayMixin:
         for offset in range(size):
             byte_addr = mem_addr if offset == 0 else self._add("i64", mem_addr, offset)
             shadow = self._inttoptr("i64", self._xor("i64", byte_addr, self.dift_layout.xor_mask))
-            merged = self._or(self.TAG_TYPE, self._load(self.TAG_TYPE, shadow, dift_mem=True), source)
+            merged = self._or(self.TAG_TYPE, self._load_shadow_mem_tag(mem_addr, shadow), source)
             self._store_shadow_mem_tags(merged, mem_addr, offset, 1)
         self._br(f"%{label}_done")
         self._label(label + "_done")
@@ -501,6 +502,20 @@ class TransientDiftReplayMixin:
             type = f"i{width * 8}"
             value = self._build_inst(f"zext i8 {tag} to {type}")
             value = self._build_inst(f"mul {type} {value}, {int.from_bytes(bytes([1]) * width, 'little')}")
+        return value
+
+    def _load_shadow_mem_tag(self, mem_addr, memtag_addr):
+        # A wrong path can load from tag memory: dead registers keep tag
+        # addresses. The XOR partner of a tag address is ordinary application
+        # memory, whose bytes are no tags. Give such a load the memory tag 0,
+        # as a load that faults has with --fault-continue.
+        value = super()._load_shadow_mem_tag(mem_addr, memtag_addr)
+        window = self._build_inst(f"lshr i64 {mem_addr}, {TAG_WINDOW_SHIFT}")
+        if self.arch.name == "aarch64":  # the top byte is not part of the address
+            window = self._build_inst(f"and i64 {window}, {(1 << (56 - TAG_WINDOW_SHIFT)) - 1}")
+        for first, last in self.dift_layout.tag_windows:
+            inside = self._icmp("ult", "i64", self._add("i64", window, -first), last - first)
+            value = self._build_inst(f"select i1 {inside}, i8 0, i8 {value}")
         return value
 
     def _store_shadow_mem_tags(self, tag, mem_addr, offset, size):

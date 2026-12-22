@@ -114,7 +114,7 @@ class X64TransientRepTests(unittest.TestCase):
                                 if mode != "original":
                                     dift = X64TransientRepPass(
                                         SimpleNamespace(abi=self.arch.abi), None, None, self.arch,
-                                        dift_layout=SimpleNamespace(xor_mask=1 << 32),
+                                        dift_layout=SimpleNamespace(xor_mask=1 << 32, tag_windows=()),
                                         insert_memlog=mode == "history", enable_mem_policy=False,
                                         enable_port_policy=False, enable_dift=enable_dift or function is not None)
                                     before = rep_tests.wrapped_patch(
@@ -158,7 +158,7 @@ class X64TransientRepTests(unittest.TestCase):
                 pipeline.arch = self.arch
                 pipeline.reg_manager = LiveRegisterManager(module, abi)
                 pipeline.decoder = pipeline.reg_manager.decoder
-                pipeline.dift_layout = SimpleNamespace(xor_mask=1 << 32, asan_shadow_offset=0x10000000)
+                pipeline.dift_layout = SimpleNamespace(xor_mask=1 << 32, asan_shadow_offset=0x10000000, tag_windows=())
                 pipeline.text_section = pipeline.transient_section = block.section
                 pipeline.guard_section = gtirb.Section(name=".guards", module=module)
                 gtirb.ByteInterval(section=pipeline.guard_section)
@@ -204,7 +204,7 @@ class X64TransientRepTests(unittest.TestCase):
                 for original in manager.decoder.get_instructions(block):
                     module.aux_data["liveRegisterSets"].data[gtirb.Offset(
                         block, original.address - block.address)] = (1 << len(registers)) - 1
-                layout = SimpleNamespace(xor_mask=1 << 32, asan_shadow_offset=0x10000000)
+                layout = SimpleNamespace(xor_mask=1 << 32, asan_shadow_offset=0x10000000, tag_windows=())
                 rep = X64TransientRepPass(manager, block.section, manager.decoder, self.arch,
                                            dift_layout=layout, insert_memlog=True)
                 effects = rep._rep_string_effects(inst)
