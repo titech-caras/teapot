@@ -166,6 +166,22 @@ CASES.update({f'{name}-{"signed" if signed else "unsigned"}-{count}':
               for signed in (False, True) for count in counts})
 
 
+# The lift holds only the tail of this table, and its start is not visible: GCC keeps the address in x8 across a call.
+REFUSED = {'spilled-start-gcc': (FIXTURES / 'g50008.c', 'the start of its table is not known')}
+
+
+def check_refused(name, work):
+    source, reason = REFUSED[name]
+    work.mkdir(parents=True, exist_ok=True)
+    command([*COMPILERS['gcc'], '-O2', '-fno-pie', '-no-pie', source, '-o', work / 'native'], work, 'compile')
+    command(['ddisasm-aarch64', work / 'native', '--ir', work / 'input.gtirb', '-j', '1'], work, 'lift')
+    try:
+        records, refusal = rewrite(work), None
+    except ValueError as error:
+        records, refusal = None, str(error)
+    return dict(case=name, records=records, refusal=refusal, passed=refusal is not None and reason in refusal)
+
+
 def check(name, work):
     work.mkdir(parents=True, exist_ok=True)
     expected = CASES[name](work)
@@ -190,9 +206,9 @@ def check(name, work):
 
 def main():
     out, rows = Path(sys.argv[1]), []
-    for name in sys.argv[2:] or CASES:
+    for name in sys.argv[2:] or [*CASES, *REFUSED]:
         try:
-            row = check(name, out / name)
+            row = (check_refused if name in REFUSED else check)(name, out / name)
         except Exception:
             row = dict(case=name, passed=False, error=traceback.format_exc())
         rows.append(row)

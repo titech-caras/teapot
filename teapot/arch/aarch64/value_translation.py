@@ -76,10 +76,14 @@ class ValueTranslation:
         return self._bodies[block]
 
     @staticmethod
-    def _expression_address(block, inst):
-        expr = block.byte_interval.symbolic_expressions.get(block.offset + inst.address - block.address)
+    def _address_at(interval, pos):
+        """The address that the symbolic expression at this position names, if any."""
+        expr = interval.symbolic_expressions.get(pos)
         at = symbol_address(expr.symbol) if isinstance(expr, gtirb.SymAddrConst) else None
         return None if at is None else at + expr.offset
+
+    def _expression_address(self, block, inst):
+        return self._address_at(block.byte_interval, block.offset + inst.address - block.address)
 
     def _definition(self, block, stop, reg):
         """The last write of reg before index stop in this block; a call writes x0-x18 and x30."""
@@ -185,6 +189,12 @@ class ValueTranslation:
         return {self._expression_address(*s) if s is not None and s[1].mnemonic in ('add', 'adr') else None
                 for s in self._sources(block, index, reg)} - {None}
 
+    def _formed_addresses(self, block):
+        """The data addresses that the function of this block computes with ADRP and ADD."""
+        return {self._address_at(b.byte_interval, pos) for b in self._members.get(block, ())
+                for pos in range(b.offset, b.offset + b.size, 4)
+                if int.from_bytes(b.byte_interval.contents[pos:pos + 4], 'little') & 0xffc00000 == 0x91000000}
+
     def _choose_targets(self, module):
         """Raw value -> original target, from the lifted fields and the original bytes.
 
@@ -205,8 +215,13 @@ class ValueTranslation:
             symbol_address(s) for s in module.symbols if isinstance(s.referent, gtirb.DataBlock) and not s.at_end})
         for d in self.dispatches:
             positions = set(fields[d.base, d.width])
-            # A spilled table address is not followed: start at the first lifted field.
-            for start in starts[d.add] or sorted(positions)[:1]:
+            if not starts[d.add]:
+                # The address was spilled or crossed a call. The first lifted field must then be the start, not a
+                # later entry: the function forms its address, and no other table is mixed into these fields.
+                starts[d.add] = {min(positions, default=-1)} & self._formed_addresses(d.block)
+                if not starts[d.add] or sum((o.base, o.width) == (d.base, d.width) for o in self.dispatches) > 1:
+                    self._refuse(d.address, 'the start of its table is not known')
+            for start in starts[d.add]:
                 n = bisect_right(labels, start)
                 interval = next(iter(module.byte_intervals_on(start)))
                 end = interval.address + len(interval.contents)
