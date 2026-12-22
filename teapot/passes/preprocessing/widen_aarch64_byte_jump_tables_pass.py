@@ -11,7 +11,7 @@ from gtirb_rewriting._modify.edit import edit_byte_interval
 
 from teapot.arch.aarch64.control_flow import AARCH64_CALL_MNEMONICS
 from teapot.arch.aarch64.operands import aarch64_register_number
-from teapot.utils.misc import symbol_address
+from teapot.utils.misc import drop_pending_block_moves, symbol_address
 from teapot.utils.return_abi import POINTER_RETURNS, has_pointer_return_contract
 
 
@@ -1088,8 +1088,10 @@ class WidenAArch64ByteJumpTablesPass(Pass):
                 edit_byte_interval(interval, position, 0, bytes(value))
                 if not owned:
                     gtirb.DataBlock(offset=position, size=value, byte_interval=interval)
+                drop_pending_block_moves(interval)
                 continue
             edit_byte_interval(interval, position, width, value.to_bytes(4, 'little', signed=True))
+            drop_pending_block_moves(interval)
             interval.symbolic_expressions[position] = expression
             # edit_byte_interval can replace the AuxData's underlying map.
             module.aux_data['symbolicExpressionSizes'].data[gtirb.Offset(interval, position)] = 4

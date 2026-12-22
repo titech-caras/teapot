@@ -64,3 +64,15 @@ def symbol_address(symbol: gtirb.Symbol) -> Optional[int]:
     if not isinstance(referent, gtirb.ByteBlock) or referent.address is None:
         return None
     return referent.address + (referent.size if symbol.at_end else 0)
+
+
+def drop_pending_block_moves(interval):
+    """Forget the byte interval's lazy block index; its next lookup rebuilds it from the blocks.
+
+    An edit moves every later block, and each move queues two index events that
+    only a lookup clears. A loop of edits without lookups keeps them all: widening
+    the tables of SPEC 502.gcc_r (67,240 edits, 91,039 blocks) queued 4.8 billion.
+    """
+    index = interval._interval_tree
+    index._interval_index = None
+    index._interval_events.clear()
