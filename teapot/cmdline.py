@@ -159,6 +159,8 @@ def main():
             "expression widths that the GTIRB pretty-printer does not consume."
         ),
     )
+    parser.add_argument('--aarch64-value-translation', action='store_true',
+                        help='Prototype: byte value lists; stage (a) requires --disable-checkpoints.')
     add_assumed_islands_option(parser)
     parser.add_argument("--aarch64-narrow-table-islands-input-elf", metavar="ELF",
                         help="The ELF the input GTIRB was lifted from; its sha256 selects the entry of "
@@ -202,6 +204,7 @@ def main():
     options = InstrumentationOptions(
         assume_private_jump_tables=args.assume_private_jump_tables,
         aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
+        aarch64_value_translation=args.aarch64_value_translation,
         enable_dift=not args.disable_dift,
         eager_transient_dift=args.transient_dift == "eager",
         enable_asan=not args.disable_asan,

@@ -155,6 +155,7 @@ class InstrumentationOptions:
     enable_transient_store_guard: bool = False
     enable_transient_store_guard_gated: bool = False
     aarch64_narrow_table_islands: bool = False
+    aarch64_value_translation: bool = False
 
 
 def runtime_imports(arch, runtime_contract, options=None):
@@ -273,6 +274,12 @@ class TeapotPipeline:
         self.mode = validate_options(self.options, self.arch.name, component=self.linked_component is not None)
         if self.mode.architecture is not None:
             self.arch = self.mode.architecture()
+        if self.options.aarch64_value_translation:
+            if self.arch.name != 'aarch64' or self.options.aarch64_narrow_table_islands:
+                raise ValueError('--aarch64-value-translation requires AArch64 without islands')
+            if self.options.enable_checkpoints:
+                raise ValueError('stage (a) value translation requires --disable-checkpoints')
+            object.__setattr__(self.arch, 'value_translation', True)
         self.narrow_table_islands = None
         if self.options.aarch64_narrow_table_islands:
             if self.arch.name != 'aarch64':
