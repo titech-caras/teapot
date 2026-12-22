@@ -112,6 +112,20 @@ class WidenByteJumpTablesTests(unittest.TestCase):
         WidenAArch64ByteJumpTablesPass().end_module(module, [])
         self.assertEqual([b.size for b in entries], [4, 4])
 
+    def test_widening_does_not_queue_every_block_move(self):
+        # Each edit moves all later blocks. Without a lookup in between, the
+        # lazy index kept two events per move (800 GiB on SPEC 502.gcc_r).
+        _, module, _, _, _, data, entries, _, suffix = self.loop_fixture()
+        data.contents += bytes(4 * 200)
+        data.size = len(data.contents)
+        later = [gtirb.DataBlock(offset=5 + 4 * i, size=4, byte_interval=data) for i in range(200)]
+        next(iter(data.byte_blocks_on(data.address)))
+        WidenAArch64ByteJumpTablesPass().end_module(module, [])
+        self.assertEqual([b.size for b in entries], [4, 4])
+        self.assertLess(len(data._interval_tree._interval_events), len(later))
+        for block in (*entries, suffix, *later):
+            self.assertIn(block, set(data.byte_blocks_at(data.address + block.offset)))
+
     def test_unproved_table_does_not_disable_independent_widening(self):
         ir, module, _, _, _, _, proven, _, _ = self.loop_fixture()
         other_ir, other, setup, _, _, data, narrow, _, _ = self.loop_fixture()
