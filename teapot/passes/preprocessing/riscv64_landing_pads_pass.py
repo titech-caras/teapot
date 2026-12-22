@@ -51,7 +51,9 @@ class RISCV64LandingPadsPass(ArchSpecificPassMixin, VisitorPassMixin):
             self.padded_blocks.add(original_block_uuid)
             return
 
-        self.insert_at(
+        # Not self.insert_at: it moves a patch behind a leading AUIPC, and the
+        # restore would then overwrite the t0/t1 that this AUIPC has just set.
+        self.rewriting_ctx.insert_at(
             transient_block, 0, Patch.from_function(
                 self.arch.restore_landing_entry_patch(original_block_uuid)))
         self.padded_blocks.add(original_block_uuid)
