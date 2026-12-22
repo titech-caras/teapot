@@ -48,6 +48,14 @@ class X64DiftPatchesMixin:
                 and all(operands[i].type == CS_OP_REG for i in source_indices)
                 and operands[source_indices[0]].reg == operands[source_indices[1]].reg):
             return True
+        # SBB of a register with itself keeps only the carry flag, which has no
+        # tag, and OR with -1 gives a constant. The 8- and 16-bit forms keep the
+        # register's other bytes.
+        if operands and operands[0].type == CS_OP_REG and operands[0].size >= 4:
+            source = operands[-1]
+            if (mnemonic == 'sbb' and source.type == CS_OP_REG and source.reg == operands[0].reg
+                    or mnemonic == 'or' and source.type == CS_OP_IMM and source.imm in (-1, 0xffffffff)):
+                return True
         return (
             (inst.mnemonic in ("mov", "push") or inst.mnemonic.startswith("cmov"))
             and inst.operands[0].type == CS_OP_IMM
