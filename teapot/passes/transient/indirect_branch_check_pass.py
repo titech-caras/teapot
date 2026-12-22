@@ -147,8 +147,8 @@ class TransientIndirectTargetPolicyPass(TransientIndirectBranchCheckDestPass):
                 # the memory value tag with its address dependencies.
                 asm += arch.effective_address_snippet(target, operand, temp)
                 asm += f'mov {temp}, [{target}]\n'
-                asm += arch.dift_shadow_addr_snippet(target, None, self.dift_layout.xor_mask)
-                asm += f'movzx {tag:32}, byte ptr [{target}]\nmov {target}, {temp}\n'
+                asm += arch.dift_or_mem_tag_snippet(tag, target, self.dift_layout)
+                asm += f'mov {target}, {temp}\n'
                 for reg in sorted(registers, key=lambda r: r.name):
                     asm += arch.dift_or_reg_tag_snippet(tag, temp, reg)
             else:

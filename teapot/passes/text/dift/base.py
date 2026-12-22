@@ -581,7 +581,11 @@ attributes #0 = {{ "no-builtins" }}
                 self.SCRATCHPAD_ELEM_TYPE, byte_addr, self.dift_layout.xor_mask
             ))
             self._store(self.TAG_TYPE, self._or(self.TAG_TYPE, self._load(self.TAG_TYPE, tag),
-                                              self._load(self.TAG_TYPE, memtag_addr, dift_mem=True)), tag)
+                                              self._load_shadow_mem_tag(mem_addr, memtag_addr)), tag)
+
+    def _load_shadow_mem_tag(self, mem_addr, memtag_addr):
+        """The tag byte at memtag_addr, for an access at mem_addr."""
+        return self._load(self.TAG_TYPE, memtag_addr, dift_mem=True)
 
     def _store_shadow_mem_tags(self, tag, mem_addr, offset, size):
         for idx in range(offset, offset + size):

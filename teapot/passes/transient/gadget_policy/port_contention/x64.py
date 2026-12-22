@@ -78,9 +78,7 @@ class X64TransientPortContentionPolicyPass(TransientPortContentionPolicyPassBase
             if mem_read_operand_str:
                 asm += self.arch.effective_address_snippet(
                     r2, mem_read_operand_str, segment_reg)
-                asm += self.arch.dift_shadow_addr_snippet(
-                    r2, None, self.dift_layout.xor_mask)
-                asm += f"or {r1:8l}, [{r2}]\n"
+                asm += self.arch.dift_or_mem_tag_snippet(r1, r2, self.dift_layout)
             if verdict:
                 asm += f"or {r1:8l}, byte ptr scratchpad+{ScratchpadSlots.X64_MEM_POLICY_PREDICATE_TAG}\n"
 

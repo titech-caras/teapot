@@ -93,7 +93,7 @@ class X64DiftOperandHelpers(DiftPassBase):
         """
 
     def _build_rep_tags_patch(self, effects, *, extra_tag_operand=None, report_comparison=False,
-                              propagate_tags=True, partial_accumulator_tag_operand=None):
+                              propagate_tags=True, partial_accumulator_tag_operand=None, transient=False):
         state = ScratchpadSlots.X64_REP_STATE
 
         @patch_constraints(x86_syntax=X86Syntax.INTEL,
@@ -152,8 +152,11 @@ class X64DiftOperandHelpers(DiftPassBase):
                     asm += f"lea {addr}, [{pointer}+{offset}]\n"
                     if segment:
                         asm += f"add {addr}, qword ptr scratchpad+{state+40}\n"
-                    asm += self.arch.dift_shadow_addr_snippet(addr, None, self.dift_layout.xor_mask)
-                    asm += f"or {tag:8l}, byte ptr [{addr}]\n"
+                    if transient:
+                        asm += self.arch.dift_or_mem_tag_snippet(tag, addr, self.dift_layout)
+                    else:
+                        asm += self.arch.dift_shadow_addr_snippet(addr, None, self.dift_layout.xor_mask)
+                        asm += f"or {tag:8l}, byte ptr [{addr}]\n"
 
             if effects.kind in {"movs", "stos"}:
                 # Copy one element at a time in hardware iteration order. A
