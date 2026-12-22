@@ -160,7 +160,8 @@ def main():
         ),
     )
     parser.add_argument('--aarch64-value-translation', action='store_true',
-                        help='Prototype: byte value lists; stage (a) requires --disable-checkpoints.')
+                        help='Prototype: leave byte and halfword jump tables as they are and translate the '
+                             'loaded value through a private list per dispatch, instead of widening the tables.')
     add_assumed_islands_option(parser)
     parser.add_argument("--aarch64-narrow-table-islands-input-elf", metavar="ELF",
                         help="The ELF the input GTIRB was lifted from; its sha256 selects the entry of "

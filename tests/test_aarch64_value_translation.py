@@ -1,97 +1,116 @@
-"""Value maps preserve raw data and refuse unsupported local branch arithmetic."""
+"""Value translation: recognition, target choice, lists, stops, liveness and refusals."""
 import unittest
-from unittest.mock import patch
 
 import gtirb
 from teapot.arch import AArch64Architecture
-from teapot.arch.aarch64.value_translation import AArch64ValueTranslationPass
+from teapot.arch.aarch64.value_translation import ValueTranslation
 from teapot.pipeline import InstrumentationOptions
 from test_live_register_preservation import make_module
 import test_widen_aarch64_byte_jump_tables as fixtures
-from gtirb_rewriting.abi import _ABIS, _ARM64_ELF
+
+BR_X9 = 0xd61f0120
+
+
+def code(words):
+    _, module, block, _, _ = make_module(AArch64Architecture(), gtirb.Module.ISA.ARM64,
+                                         b''.join(w.to_bytes(4, 'little') for w in words))
+    return module, block
+
+
+def lists(module):
+    section = next(s for s in module.sections if s.name == '.teapot_value_lists')
+    return [[expr.symbol1.name for _, expr in sorted(bi.symbolic_expressions.items())] for bi in section.byte_intervals]
 
 
 class ValueTranslationTests(unittest.TestCase):
-    def apply(self, module):
-        # Table-pass-only tests link without Teapot's scratchpad runtime.
-        with patch.dict(_ABIS, {(module.isa, module.file_format): _ARM64_ELF()}):
-            value = AArch64ValueTranslationPass()
-            value.end_module(module, [])
-            return value
-
-    def fixture(self, signed=True):
-        ir, module, _, _, dispatch, data, _, cases, _ = fixtures.WidenByteJumpTablesTests().loop_fixture(partial=True)
+    def fixture(self, *, signed=True, half=False):
+        _, module, _, _, block, data, _, _, _ = fixtures.WidenByteJumpTablesTests().loop_fixture(partial=True)
         if not signed:
-            dispatch.byte_interval.contents[28:32] = (0x8b090969).to_bytes(4, 'little')
-        return module, dispatch, data
+            block.byte_interval.contents[28:32] = (0x8b090969).to_bytes(4, 'little')
+        if half:
+            block.byte_interval.contents[20:24] = (0x78685949).to_bytes(4, 'little')
+            block.byte_interval.contents[28:32] = (0x8b29a969).to_bytes(4, 'little')
+            data.contents[:4] = bytes((0, 0, 1, 0))
+            data.symbolic_expressions.clear()
+        return module, block, data
 
-    def test_raw_table_and_original_load_survive_partial_lift(self):
+    def test_table_and_code_keep_their_bytes(self):
         for signed in (False, True):
             with self.subTest(signed=signed):
-                module, dispatch, data = self.fixture(signed)
-                original_data = bytes(data.contents)
-                original_load = bytes(dispatch.contents[:4])
-                value = self.apply(module)
-                self.assertEqual(bytes(data.contents), original_data)
-                self.assertEqual(bytes(dispatch.contents[:4]), original_load)
+                module, block, data = self.fixture(signed=signed)
+                before = bytes(data.contents), bytes(block.byte_interval.contents)
+                plan = ValueTranslation()
+                plan.plan(module)
+                self.assertEqual((bytes(data.contents), bytes(block.byte_interval.contents)), before)
                 self.assertFalse(data.symbolic_expressions)
-                self.assertEqual(len(value.records), 1)
-                self.assertEqual(value.records[0]['signed'], signed)
-                self.assertEqual(value.records[0]['entries'], 256)
-                self.assertEqual(value.records[0]['list_bytes'], 1024)
-                self.assertGreater(value.records[0]['stop_values'], 0)
+                dispatch, = plan.dispatches
+                self.assertEqual((dispatch.signed, dispatch.width, dispatch.count), (signed, 1, 256))
 
-    def test_bad_local_branch_arithmetic_is_refused(self):
-        # A received pointer plus a constant is not an ordinary pointer BR.
-        words = [0x91001009, 0xd61f0120]  # ADD x9,x0,#4; BR x9
-        _, module, _, _, _ = make_module(AArch64Architecture(), gtirb.Module.ISA.ARM64,
-                                          b''.join(w.to_bytes(4, 'little') for w in words))
-        with self.assertRaisesRegex(ValueError, '0x1004: unrecognized arithmetic'):
-            self.apply(module)
-
-    def test_unchanged_received_and_loaded_pointer_branches(self):
-        for words in ([0xd61f0000], [0xf9400009, 0xd61f0120]):
-            with self.subTest(words=words):
-                _, module, block, _, _ = make_module(AArch64Architecture(), gtirb.Module.ISA.ARM64,
-                    b''.join(w.to_bytes(4, 'little') for w in words))
-                original = bytes(block.contents)
-                value = self.apply(module)
-                self.assertEqual(bytes(block.contents), original)
-                self.assertEqual(value.records, [])
-
-    def test_spilled_pointer_is_a_documented_local_boundary(self):
-        # No interprocedural/memory provenance analysis is part of this mode.
-        words = [0x91001009, 0xf9000be9, 0xf9400be9, 0xd61f0120]
-        _, module, _, _, _ = make_module(AArch64Architecture(), gtirb.Module.ISA.ARM64,
-                                          b''.join(w.to_bytes(4, 'little') for w in words))
-        self.apply(module)
-
-    def test_unknown_values_have_a_per_dispatch_stop(self):
+    def test_list_names_original_addresses_and_one_stop(self):
         module, _, _ = self.fixture()
-        value = self.apply(module)
-        table = next(s for s in module.sections if s.name.startswith('.teapot.values.'))
-        interval, = table.byte_intervals
-        self.assertEqual(len(interval.contents), 1024)
-        self.assertEqual(len(interval.symbolic_expressions), 256)
-        unknown = interval.symbolic_expressions[4 * 100].symbol1
-        self.assertTrue(unknown.name.startswith('.L__teapot_value_stop_'))
-        message = bytes(unknown.referent.byte_interval.contents[36:])
-        self.assertIn(value.records[0]['dispatch'].encode(), message)
+        plan = ValueTranslation()
+        plan.plan(module)
+        dispatch, = plan.dispatches
+        entries, = lists(module)
+        for value, name in enumerate(entries):
+            at = dispatch.targets.get(value)
+            if at is None:
+                self.assertEqual(name, f'.L__teapot_value_stop_{dispatch.address:x}')
+            else:
+                self.assertEqual(at, dispatch.base + 4 * (value - 256 if value > 127 else value))
+                self.assertEqual(next(module.symbols_named(name)).referent.address, at)
+        self.assertTrue(set(dispatch.targets) < set(range(256)))
 
-    def test_halfword_is_explicitly_pending_in_step_a(self):
-        module, dispatch, _ = self.fixture()
-        dispatch.byte_interval.contents[20:24] = (0x78685949).to_bytes(4, 'little')
-        dispatch.byte_interval.contents[28:32] = (0x8b29a969).to_bytes(4, 'little')
-        with self.assertRaisesRegex(ValueError, 'halfword.*pending'):
-            self.apply(module)
+    def test_every_target_gets_an_edge_and_the_masks_go_if_it_reads_more(self):
+        for at_targets, kept in ((1 << 9, True), (3 << 9, False)):
+            with self.subTest(at_targets=at_targets):
+                module, block, _ = self.fixture()
+                module.ir.cfg.discard(next(e for e in block.outgoing_edges if e.target.address == 0x1028))
+                masks = {gtirb.Offset(b, at): 1 << 9 if b is block else at_targets
+                         for b in module.code_blocks for at in range(0, b.size, 4)}
+                module.aux_data['liveRegisterSets'] = gtirb.AuxData(masks, 'mapping<Offset,uint64_t>')
+                plan = ValueTranslation()
+                plan.plan(module)
+                dispatch, = plan.dispatches
+                reached = {e.target.address for e in dispatch.block.outgoing_edges if not e.label.direct}
+                self.assertLessEqual(set(dispatch.targets.values()), reached)
+                self.assertEqual(bool(module.aux_data['liveRegisterSets'].data), kept)
 
-    def test_option_off_retains_the_existing_pass(self):
-        from teapot.passes.preprocessing.widen_aarch64_byte_jump_tables_pass import WidenAArch64ByteJumpTablesPass
+    def test_halfword_list_covers_the_known_range_only(self):
+        module, _, _ = self.fixture(half=True)
+        plan = ValueTranslation()
+        plan.plan(module)
+        dispatch, = plan.dispatches
+        entries, = lists(module)
+        near = [(at - dispatch.base) // 4 for at in dispatch.targets.values()]
+        self.assertEqual((dispatch.low, dispatch.count), (min(near), max(near) - min(near) + 1))
+        self.assertEqual(len(entries), dispatch.count + 1)
+        self.assertIn('stop', entries[-1])
+
+    def test_refusals_name_the_site(self):
+        for words, message in (
+                ([0x91001009, BR_X9], '0x1004: BR target computed at 0x1000'),  # ADD X9, X0, #4
+                ([0xd2800009, BR_X9], '0x1004: BR target computed at 0x1000'),  # MOV X9, #0
+                ([0x91001008, 0x9a881009, BR_X9], '0x1008: BR target computed at 0x1000')):  # CSEL X9, X0, X8, NE
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                ValueTranslation().plan(code(words)[0])
+
+    def test_received_and_loaded_pointers_are_accepted(self):
+        for words in ([0xd61f0000], [0xf9400009, BR_X9], [0xaa0003e9, BR_X9], [0x9a811009, BR_X9]):
+            with self.subTest(words=words):
+                module, block = code(words)
+                plan = ValueTranslation()
+                plan.plan(module)
+                self.assertEqual(plan.dispatches, [])
+
+    def test_a_pointer_changed_and_spilled_is_a_known_limit(self):
+        # ADD X9, X0, #4; STR X9, [SP, #16]; LDR X9, [SP, #16]; BR X9
+        ValueTranslation().plan(code([0x91001009, 0xf9000be9, 0xf9400be9, BR_X9])[0])
+
+    def test_option_is_off_by_default(self):
         self.assertFalse(InstrumentationOptions().aarch64_value_translation)
-        arch = AArch64Architecture()
-        self.assertIsInstance(arch.normalize_passes(None, None)[-1], WidenAArch64ByteJumpTablesPass)
-        object.__setattr__(arch, 'value_translation', True)
-        self.assertIsInstance(arch.normalize_passes(None, None)[-1], AArch64ValueTranslationPass)
+        names = [type(p).__name__ for p in AArch64Architecture().normalize_passes(None, None)]
+        self.assertIn('WidenAArch64ByteJumpTablesPass', names)
 
 
 if __name__ == '__main__':
