@@ -2,8 +2,14 @@
 import unittest
 
 import gtirb
+from gtirb_capstone.instructions import GtirbInstructionDecoder
+from gtirb_functions import Function
+from gtirb_rewriting import RewritingContext
+from gtirb_rewriting.abi import _ABIS
 from teapot.arch import AArch64Architecture
-from teapot.arch.aarch64.value_translation import ValueTranslation
+from teapot.arch.aarch64.operands import aarch64_register_number
+from teapot.arch.aarch64.value_translation import ValueLookupPass, ValueTranslation
+from teapot.liveness import LiveRegisterManager
 from teapot.pipeline import InstrumentationOptions
 from test_live_register_preservation import make_module
 import test_widen_aarch64_byte_jump_tables as fixtures
@@ -107,6 +113,56 @@ class ValueTranslationTests(unittest.TestCase):
     def test_a_pointer_changed_and_spilled_is_a_known_limit(self):
         # ADD X9, X0, #4; STR X9, [SP, #16]; LDR X9, [SP, #16]; BR X9
         ValueTranslation().plan(code([0x91001009, 0xf9000be9, 0xf9400be9, BR_X9])[0])
+
+    def test_the_target_survives_until_the_branch(self):
+        # Clang: ADR X16; LDRB W17; ADD X16, X16, X17, LSL #2; BR X16. With the rewriter's own spills, X16 and X17
+        # came back after the lookup, and the branch went to the base whatever the value was.
+        for half in (False, True):
+            for value, result in ((17, 16), (16, 17), (16, 16), (17, 17), (9, 16), (9, 17)):
+                for live_set in ('few', 'all but the flags', 'all'):
+                    with self.subTest(half=half, value=value, result=result, live=live_set):
+                        module, block, _ = self.fixture(signed=False, half=half)
+                        base = 11 if value == result else result
+                        words = [(0x78685940 if half else 0x38684940) | value, 0x10000060 | base,
+                                 (0x8b20a800 if half else 0x8b000800) | value << 16 | base << 5 | result,
+                                 0xd61f0000 | result << 5]
+                        block.byte_interval.contents[20:36] = b''.join(w.to_bytes(4, 'little') for w in words)
+                        registers = module.aux_data['liveRegisterNames'].data
+                        live = [r for r in registers if (r in (f'x{base}', f'x{value}', 'x10', 'x8') if live_set == 'few'
+                                                         else live_set == 'all' or r != 'nzcv')]
+                        mask = sum(1 << registers.index(r) for r in live)
+                        module.aux_data['liveRegisterSets'].data.update(
+                            {gtirb.Offset(b, at): mask for b in module.code_blocks for at in range(0, b.size, 4)})
+                        gtirb.Symbol('scratchpad', payload=0, module=module)
+                        plan = ValueTranslation()
+                        plan.plan(module)
+                        plan.emit(module)
+                        functions = Function.build_functions(module)
+                        abi = AArch64Architecture().register_abi(_ABIS)
+                        context = RewritingContext(module, functions)
+                        ValueLookupPass(plan, lambda b: b, LiveRegisterManager(module, abi)).begin_module(
+                            module, functions, context)
+                        context.apply()
+                        dispatch, = plan.dispatches
+                        code = [i for b in sorted((b for b in module.code_blocks if b.byte_interval is block.byte_interval),
+                                                  key=lambda b: b.offset)
+                                for i in GtirbInstructionDecoder(module.isa).get_instructions(b)]
+                        load = next(n for n, i in enumerate(code) if i.mnemonic == 'ldrsw')
+                        branch = next(n for n, i in enumerate(code) if i.mnemonic == 'br')
+                        saved, given_back = set(), set()
+                        for n, inst in enumerate(code[:branch]):
+                            if inst.mnemonic == 'str' and n < load:
+                                saved.add(inst.op_str.split(',')[0])
+                            written = {aarch64_register_number(inst.reg_name(r)) for r in inst.regs_access()[1]}
+                            if n > load + 1:
+                                self.assertNotIn(result, written, f'{inst.mnemonic} {inst.op_str}')
+                                if inst.mnemonic == 'ldr':
+                                    given_back.add(inst.op_str.split(',')[0])
+                        target = code[load + 1]
+                        self.assertEqual((target.mnemonic, target.op_str.split(', ')[0]), ('add', f'x{result}'))
+                        self.assertEqual(saved, given_back)
+                        self.assertEqual(bool(saved), live_set != 'few')
+                        self.assertEqual([i.mnemonic for i in code[:branch]].count('msr'), half and live_set == 'all')
 
     def test_option_is_off_by_default(self):
         self.assertFalse(InstrumentationOptions().aarch64_value_translation)

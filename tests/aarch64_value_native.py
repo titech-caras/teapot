@@ -14,16 +14,12 @@ import gtirb
 from elftools.elf.elffile import ELFFile
 from gtirb_functions import Function
 from gtirb_rewriting import RewritingContext
-from gtirb_rewriting.abi import _ABIS, _ARM64_ELF
-from teapot.arch.abi import ConservativeRegisterAllocationMixin
+from gtirb_rewriting.abi import _ABIS
+from teapot.arch.aarch64.abi import _ARM64_ELF
 from teapot.arch.aarch64.value_translation import ValueLookupPass, ValueTranslation
 
 FIXTURES = Path(__file__).parent / 'fixtures/aarch64_values'
 COMPILERS = dict(clang=['clang', '--target=aarch64-linux-gnu'], gcc=['aarch64-linux-gnu-gcc'])
-
-
-class TableOnlyABI(ConservativeRegisterAllocationMixin, _ARM64_ELF):
-    """Teapot's register choice with spills on the stack: these programs link without its runtime."""
 
 
 def command(argv, work, name):
@@ -34,7 +30,8 @@ def command(argv, work, name):
 
 
 def run(binary, *arguments):
-    p = subprocess.run(['qemu-aarch64', '-L', '/usr/aarch64-linux-gnu', str(binary), *map(str, arguments)],
+    # The lookup borrows registers on Teapot's shadow stack, 8 MiB below SP.
+    p = subprocess.run(['qemu-aarch64', '-s', '33554432', '-L', '/usr/aarch64-linux-gnu', str(binary), *map(str, arguments)],
                        capture_output=True, timeout=60)
     return p.returncode, p.stdout, p.stderr
 
@@ -48,7 +45,7 @@ def rewrite(work):
     ir = gtirb.IR.load_protobuf(work / 'input.gtirb')
     module = ir.modules[0]
     plan = ValueTranslation()
-    with patch.dict(_ABIS, {(module.isa, module.file_format): TableOnlyABI()}):
+    with patch.dict(_ABIS, {(module.isa, module.file_format): _ARM64_ELF()}):
         plan.plan(module)
         plan.emit(module)
         functions = Function.build_functions(module)
@@ -69,7 +66,8 @@ def review_driver(case):
     undefined = dict(a='n >= 20 && n <= 40', d='n >= 18 && n <= 31', g='n >= 18 && n <= 31').get(case, '0')
     if case in 'ad':
         undefined += ' || (!n && c < 2)'  # index 0 aborts: a run of its own
-    body = f'''#define main review_original_main
+    body = f'''char scratchpad[1 << 20]; // of Teapot's runtime, for the rewriter's spills
+#define main review_original_main
 #include "{FIXTURES / (case + ".c")}"
 #undef main
 int main(int c, char **v) {{
@@ -92,9 +90,10 @@ int main(int c, char **v) {{
     return body + ' return 0;\n}\n'
 
 
-def table_source(width, signed, count):
+def table_source(width, signed, count, value=10, base=11, result=12):
     """A dispatch over `count` entries, all different, forwards and backwards; then a labelled datum whose
-    value names code of the function that no table entry names."""
+    value names code of the function that no table entry names. Behind the jump every other register and the
+    flags must be as before; the registers of the dispatch are given by number."""
     low = -(count // 2) if signed else 0
     order = [(i * 7) % count for i in range(count)] if count % 7 else list(range(count))
     slots = []
@@ -104,21 +103,37 @@ def table_source(width, signed, count):
         slots.append(f'b .Lcase_{slot}')
     entries = '\n'.join(f'.{"byte" if width == 1 else "hword"} {o + low}' for o in order)
     load, scale, extend = ('ldrb', '', 'b') if width == 1 else ('ldrh', ' #1', 'h')
-    extension = f'w10, sxt{extend} #2' if signed else 'x10, lsl #2'
-    bodies = '\n'.join(f'.Lcase_{n}:\nmov w0, #{n}\nret' for n in range(count + 1))
+    extension = f'w{value}, sxt{extend} #2' if signed else f'x{value}, lsl #2'
+    others = [n for n in range(1, 18) if n not in (9, value, base, result)]
+    fill = '\n'.join(f' mov x{n}, #{1000 + n}' for n in others)
+    compare = '\n'.join(f' cmp x{n}, #{1000 + n}\n b.ne .Lchanged' for n in others)
+    bodies = '\n'.join(f'.Lcase_{n}:\nmov w0, #{n}\nb .Lcheck' for n in range(count + 1))
     return f'''.text
 .p2align 2
 .global dispatch
 .type dispatch,%function
 dispatch:
+{fill}
+ mov x9, #0x60000000
+ msr nzcv, x9
  adrp x9, table
  add x9, x9, :lo12:table
- {load} w10, [x9, w0, uxtw{scale}]
- adr x11, .Lbase
- add x12, x11, {extension}
- br x12
+ {load} w{value}, [x9, w0, uxtw{scale}]
+ adr x{base}, .Lbase
+ add x{result}, x{base}, {extension}
+ br x{result}
 {chr(10).join(slots)}
 {bodies}
+.Lcheck:
+ mrs x9, nzcv
+ lsr x9, x9, #28
+ cmp x9, #6
+ b.ne .Lchanged
+{compare}
+ ret
+.Lchanged:
+ mov w0, #-1
+ ret
 .size dispatch, .-dispatch
 .section .rodata
 .balign 2
@@ -142,11 +157,12 @@ def review_case(case, cc, work):
     return ()
 
 
-def table_case(width, signed, count, work):
-    source, expected = table_source(width, signed, count)
+def table_case(width, signed, count, work, registers=()):
+    source, expected = table_source(width, signed, count, *registers)
     (work / 'dispatch.S').write_text(source)
     (work / 'main.c').write_text(f'''#include <stdio.h>
 #include <stdlib.h>
+char scratchpad[1 << 20]; // of Teapot's runtime, for the rewriter's spills
 extern int dispatch(unsigned);
 int main(int c, char **v) {{
  if (c > 1) return printf("%d\\n", dispatch(atoi(v[1]))) < 0;
@@ -164,6 +180,10 @@ CASES.update({f'{name}-{"signed" if signed else "unsigned"}-{count}':
               (lambda work, w=width, s=signed, c=count: table_case(w, s, c, work))
               for name, width, counts in (('byte', 1, (240, 20)), ('half', 2, (4000, 300)))
               for signed in (False, True) for count in counts})
+# Through X16 and X17, as Clang jumps: value, base, result.
+CASES.update({f'{name}-x{r[0]}-x{r[1]}-x{r[2]}': (lambda work, w=width, r=r: table_case(w, False, 20, work, r))
+              for name, width in (('byte', 1), ('half', 2)) for r in ((17, 16, 16), (16, 17, 17), (17, 16, 17), (16, 17, 16),
+                                                                      (10, 11, 16), (10, 11, 17), (16, 11, 12), (17, 11, 17))})
 
 
 # The lift holds only the tail of this table, and its start is not visible: GCC keeps the address in x8 across a call.
