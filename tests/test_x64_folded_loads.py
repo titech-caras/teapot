@@ -69,7 +69,7 @@ class FoldedLoadPortTests(unittest.TestCase):
     def port_asm(self, encoding, read_predicate_tag):
         policy, inst = policy_and_instruction(self.arch, encoding)
         port = self.arch.create_transient_port_contention_policy_pass(
-            policy.reg_manager, None, None, dift_layout=SimpleNamespace(xor_mask=0))
+            policy.reg_manager, None, None, dift_layout=SimpleNamespace(xor_mask=0, tag_windows=()))
         port.read_predicate_tag = read_predicate_tag
         with mock.patch.object(type(self.arch), "mem_operand_to_str", side_effect=memory_string):
             patch, _ = port.build_patch(None, inst, 0)

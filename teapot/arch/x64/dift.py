@@ -1,6 +1,8 @@
 from gtirb_rewriting import Register
 from capstone import CS_OP_IMM, CS_OP_REG
 
+from teapot.datacls.dift_layout import TAG_WINDOW_SHIFT
+
 
 class X64DiftPatchesMixin:
     @staticmethod
@@ -46,6 +48,14 @@ class X64DiftPatchesMixin:
                 and all(operands[i].type == CS_OP_REG for i in source_indices)
                 and operands[source_indices[0]].reg == operands[source_indices[1]].reg):
             return True
+        # SBB of a register with itself keeps only the carry flag, which has no
+        # tag, and OR with -1 gives a constant. The 8- and 16-bit forms keep the
+        # register's other bytes.
+        if operands and operands[0].type == CS_OP_REG and operands[0].size >= 4:
+            source = operands[-1]
+            if (mnemonic == 'sbb' and source.type == CS_OP_REG and source.reg == operands[0].reg
+                    or mnemonic == 'or' and source.type == CS_OP_IMM and source.imm in (-1, 0xffffffff)):
+                return True
         return (
             (inst.mnemonic in ("mov", "push") or inst.mnemonic.startswith("cmov"))
             and inst.operands[0].type == CS_OP_IMM
@@ -66,3 +76,25 @@ class X64DiftPatchesMixin:
     @staticmethod
     def dift_shadow_addr_snippet(addr_reg: Register, tmp_reg, xor_mask: int) -> str:
         return "".join(f"btc {addr_reg}, {bit}\n" for bit in range(64) if xor_mask & (1 << bit))
+
+    def dift_or_mem_tag_snippet(self, tag_reg: Register, addr_reg: Register, layout) -> str:
+        """OR the memory tag of the application address in addr_reg into tag_reg; clobbers addr_reg.
+
+        For the speculative copy: an address in tag memory has tag 0, see
+        TransientDiftReplayMixin._load_shadow_mem_tag.
+        """
+        asm = f"ror {addr_reg}, {TAG_WINDOW_SHIFT}\n"
+        for first, last in layout.tag_windows:
+            asm += f"""
+                cmp {addr_reg:32}, {first}
+                jb 7f
+                cmp {addr_reg:32}, {last}
+                jb 8f
+            7:
+            """
+        return asm + f"""
+            rol {addr_reg}, {TAG_WINDOW_SHIFT}
+            {self.dift_shadow_addr_snippet(addr_reg, None, layout.xor_mask)}
+            or {tag_reg:8l}, byte ptr [{addr_reg}]
+        8:
+        """
