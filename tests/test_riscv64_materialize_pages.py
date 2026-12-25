@@ -128,31 +128,70 @@ class RiscvMaterializePagesTests(unittest.TestCase):
             moved = self.link(root, 'moved', (root / 'out.S').read_text(), '0x23458')
             self.assertEqual(subprocess.run([QEMU, str(moved)]).returncode, 0)
 
-    def test_converter_checks_ignored_low_sections(self):
+    def check_ignored(self, source, cases):
+        """cases: (completed address, None if admitted or the reason) for one ignored access of the lifted page"""
         from tools.sharedlib import convert as converter
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            ir = self.lift(root)
-            module = ir.modules[0]
+            module = self.lift(root, source).modules[0]
             [(high, target)] = module.aux_data['riscvMaterializedPcrelPages'].data.items()
-            expressions = {bi.address + off: e for bi in module.byte_intervals
-                           if bi.address is not None for off, e in bi.symbolic_expressions.items()}
-            hi = expressions[high]
+            hi = next(bi.symbolic_expressions[high - bi.address] for bi in module.byte_intervals
+                      if bi.address is not None and high - bi.address in bi.symbolic_expressions)
             page = hi.symbol.referent.address + hi.offset
+            code = next(iter(module.code_blocks_on(high))).byte_interval
+            words = {code.address + o: int.from_bytes(code.contents[o:o + 4], 'little') for o in range(0, code.size, 4)}
+            # The low halves: ld with the page's displacement (.option norvc).
+            lows = [a for a, w in words.items() if w & 0x707f == 0x3003 and w >> 20 == (target - page) & 0xfff]
             keys = root / 'keys.json'
             keys.write_text(json.dumps(['a' * 64]))
             item = dict(path='/fixture', sha256='a' * 64, machine='EM_RISCV')
             with patch.dict(os.environ, TEAPOT_RV_SPILL_GUESS_KEYS=str(keys)):
-                for other, accepted in ((target + 1, True), (high, False), (0, False)):
+                for other, reason in cases(high, target):
                     warning = (f'WARNING: materialized RISC-V AUIPC page at 0x{high:x}: '
                                f'target 0x{target:x} (tier 0), page 0x{page:x} = target; '
-                               f'lows 0x{high + 8:x}; ignored 0x{high + 12:x}->0x{other:x}; replaces: test;')
+                               f'lows{"".join(f" 0x{low:x}" for low in lows)}; ignored 0x{high + 4:x}->0x{other:x}; '
+                               'replaces: test; target certain by 0x1;')
                     with self.subTest(other=other):
-                        if accepted:
+                        if reason is None:
                             converter.validate_materialized_page_warning(module, item, warning)
                         else:
-                            with self.assertRaisesRegex(converter.Unsupported, 'outside the target section'):
+                            with self.assertRaisesRegex(converter.Unsupported, reason):
                                 converter.validate_materialized_page_warning(module, item, warning)
+
+    def test_converter_admits_a_foreign_access_of_a_certain_page(self):
+        # The low half on the straight line behind the AUIPC fixes the page's one displacement.
+        self.check_ignored(SOURCE, lambda high, target: (
+            (target + 1, None), (0, None), (0x30000, None),
+            (0x10000, 'named address outside the target section')))
+
+    def test_converter_needs_a_certain_page(self):
+        # Every low half sits behind a branch: the text of the warning proves nothing.
+        self.check_ignored(SOURCE.replace('ld s1,', 'beqz sp,1f\n1: ld s1,'), lambda high, target: (
+            (target + 1, None), (0, 'outside the target section')))
+
+    def test_the_page_must_survive_until_the_low_half(self):
+        # The instruction between the AUIPC and its low half is replaced in the lifted bytes.
+        from tools.sharedlib.convert import certain_page_target
+        with tempfile.TemporaryDirectory() as directory:
+            module = self.lift(Path(directory)).modules[0]
+            [(high, target)] = module.aux_data['riscvMaterializedPcrelPages'].data.items()
+            interval = next(iter(module.code_blocks_on(high))).byte_interval
+            offset, low = high - interval.address + 4, high + 8
+            for word, certain in ((0x00a13423, True),    # sd a0,8(sp): reads the page
+                                  (0x00000013, True),    # nop
+                                  (0x00050593, True),    # mv a1,a0
+                                  (0x00813503, False),   # ld a0,8(sp)
+                                  (0x00050513, False),   # mv a0,a0
+                                  (0x00010463, False),   # beqz sp,.+8
+                                  (0x008000ef, False),   # jal .+8
+                                  (0x00100073, False)):  # ebreak
+                with self.subTest(word=hex(word)):
+                    code = bytearray(interval.contents)
+                    code[offset:offset + 4] = word.to_bytes(4, 'little')
+                    interval.contents = bytes(code)
+                    self.assertEqual(certain_page_target(module, high, target, [low]), certain)
+                    self.assertFalse(certain_page_target(module, high, target + 8, [low]))
+                    self.assertFalse(certain_page_target(module, high, target, [low + 4]))
 
     def test_missing_refusal_row_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

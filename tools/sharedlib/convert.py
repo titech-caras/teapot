@@ -1403,6 +1403,42 @@ def validate_spill_guess_warning(module, item, message):
                 input_sha256=item['sha256'], high=high, members=rows, diagnostic=message)
 
 
+def certain_page_target(module, high, target, lows):
+    """Does a listed low half use the page on the straight line behind the AUIPC, before anything writes its register?
+
+    Then its displacement, and so the target, is certain. Read from the lifted
+    bytes only, never from the text of the warning.
+    """
+    from capstone import CS_ARCH_RISCV, CS_MODE_RISCV64, CS_MODE_RISCVC, CS_OP_IMM, CS_OP_MEM, CS_OP_REG, Cs
+    blocks = list(module.code_blocks_on(high))
+    if len(blocks) != 1:
+        return False
+    interval = blocks[0].byte_interval
+    code = bytes(interval.contents[high - interval.address:][:4096])
+    word = int.from_bytes(code[:4], 'little')
+    if len(code) < 4 or word & 127 != 0x17:
+        return False
+    displacement = target - (high + (word & 0xfffff000) - ((word & 0x80000000) << 1))
+    decoder = Cs(CS_ARCH_RISCV, CS_MODE_RISCV64 | CS_MODE_RISCVC)
+    decoder.detail = True
+    page = next(decoder.disasm(code[:4], high)).op_str.split(',')[0]
+    for inst in decoder.disasm(code[4:], high + 4):
+        operands = inst.operands
+        registers = [inst.reg_name(op.reg) if op.type == CS_OP_REG else None for op in operands]
+        if inst.address in lows:
+            if any(op.mem.base and inst.reg_name(op.mem.base) == page and op.mem.disp == displacement
+                   for op in operands if op.type == CS_OP_MEM):
+                return True
+            if (inst.mnemonic == 'addi' and len(operands) == 3 and registers[1] == page
+                    and operands[2].type == CS_OP_IMM and operands[2].imm == displacement != 0):
+                return True
+        # Only a store reads its first operand; every other register write names it there.
+        written = registers[:1] == [page] and not re.fullmatch(r'(c\.)?f?s[bhwd](sp)?', inst.mnemonic)
+        if written or re.match(r'(c\.)?(j|b|ret|call|tail|e(call|break)|unimp|[msu]ret|wfi)', inst.mnemonic):
+            return False
+    return False
+
+
 def validate_materialized_page_warning(module, item, message):
     """Private board gate for the frontend page-materialization opt-in."""
     keyfile = os.environ.get('TEAPOT_RV_SPILL_GUESS_KEYS')
@@ -1429,8 +1465,11 @@ def validate_materialized_page_warning(module, item, message):
             or (not got and hi.symbol.referent.address + hi.offset != int(match[4], 16)) or anchored
             or any(ea in expressions for ea in lows)):
         reject('FRONTEND_DIAGNOSTIC', item['path'], 'page materialization expression mismatch')
-    # Older frontends only logged these candidates. Enforce the review condition
-    # at the converter too, so an enabled digest cannot admit an unsafe old lift.
+    # An ignored access adds another displacement. Within the target section the
+    # relocated page serves it, too. Outside it, the access must belong to another
+    # value: the target must be certain, because a linked AUIPC has one displacement,
+    # and nothing may name the completed address. Enforced here as well as in the
+    # frontend, so that an enabled digest cannot admit an unsafe old lift.
     if match[6]:
         ignored = re.fullmatch(r'; ignored((?: 0x[0-9a-f]+->0x[0-9a-f]+)+)', match[6])
         if ignored is None:
@@ -1440,10 +1479,15 @@ def validate_materialized_page_warning(module, item, message):
                     if interval.address is not None
                     and interval.address <= address < interval.address + interval.size}
         target_sections = sections_on(target)
-        for other in re.findall(r'->0x([0-9a-f]+)', ignored[1]):
-            if not target_sections.intersection(sections_on(int(other, 16))):
-                reject('FRONTEND_DIAGNOSTIC', item['path'],
-                       'ignored low completes an address outside the target section')
+        outside = {other for other in (int(x, 16) for x in re.findall(r'->0x([0-9a-f]+)', ignored[1]))
+                   if not target_sections.intersection(sections_on(other))}
+        if outside and not certain_page_target(module, high, target, lows):
+            reject('FRONTEND_DIAGNOSTIC', item['path'],
+                   'ignored low completes an address outside the target section')
+        if any(symbol.referent is not None and getattr(symbol.referent, 'address', None) in outside
+               and not symbol.at_end for symbol in module.symbols):
+            reject('FRONTEND_DIAGNOSTIC', item['path'],
+                   'ignored low completes a named address outside the target section')
     return dict(category='riscv-page-materialization', evidence='unproven heuristic',
                 input_sha256=item['sha256'], high=high, target=target, lows=lows, diagnostic=message)
 
