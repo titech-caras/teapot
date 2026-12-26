@@ -130,23 +130,28 @@ class ClassificationTests(unittest.TestCase):
         # Capstone lists the base of a one-lane load among the written registers. A failing
         # load would have set it to 0 and labelled it as loaded.
         arch = AArch64Architecture()
-        for text, code, size, writeback in (
-                ("ld1 {v0.h}[3], [x11]", 0x0d405960, 2, 0),
-                ("ld2 {v0.s, v1.s}[1], [x11]", 0x0d609160, 8, 0),
-                ("ld3 {v0.b-v2.b}[5], [x11]", 0x0d403560, 3, 0),
-                ("ld4 {v0.d-v3.d}[1], [x11]", 0x4d60a560, 32, 0),
-                ("ld1r {v0.4s}, [x11]", 0x4d40c960, 4, 0),
-                ("ld2 {v0.4s, v1.4s}, [x11]", 0x4c408960, 32, 0),
-                ("ld1 {v0.h}[3], [x11], #2", 0x0ddf5960, 2, 2),
-                ("ld4 {v0.b-v3.b}[5], [x11], #4", 0x0dff3560, 4, 4),
-                ("ld1r {v0.4s}, [x11], #4", 0x4ddfc960, 4, 4)):
+        v0, whole = 0x80, 0  # dest0, extra: whole registers, or 0x80 | log2(bytes) << 4 | lane
+        for text, code, size, writeback, index, part, extra in (
+                ("ld1 {v0.h}[3], [x11]", 0x0d405960, 2, 0, 0xff, 0, 0x93),
+                ("ld2 {v0.s, v1.s}[1], [x11]", 0x0d609160, 8, 0, 0xff, 1, 0xa1),
+                ("ld3 {v0.b-v2.b}[5], [x11]", 0x0d403560, 3, 0, 0xff, 2, 0x85),
+                ("ld4 {v0.d-v3.d}[1], [x11]", 0x4d60a560, 32, 0, 0xff, 3, 0xb1),
+                ("ld1r {v0.4s}, [x11]", 0x4d40c960, 4, 0, 0xff, 0, whole),
+                ("ld2 {v0.4s, v1.4s}, [x11]", 0x4c408960, 32, 0, 0xff, 1, whole),
+                ("ld1 {v0.h}[3], [x11], #2", 0x0ddf5960, 2, 2, 0xff, 0, 0x93),
+                ("ld4 {v0.b-v3.b}[5], [x11], #4", 0x0dff3560, 4, 4, 0xff, 3, 0x85),
+                ("ld1r {v0.4s}, [x11], #4", 0x4ddfc960, 4, 4, 0xff, 0, whole),
+                ("ld1 {v0.s}[1], [x11], x2", 0x0dc29160, 4, 0, 2, 0, 0xa1)):
             _, block, abi, inst = decode(arch, gtirb.Module.ISA.ARM64, aarch64_decoder(),
                                          code.to_bytes(4, "little").hex())
             site = classify(arch, abi, inst, block, 0)
             with self.subTest(text):
                 self.assertEqual(
                     (site.kind, site.base, site.size, site.writeback, site.dest0, site.dest1),
-                    (KIND_LOAD, 11, size, writeback, 0xff, 0xff))
+                    (KIND_LOAD, 11, size, writeback, v0, 0xff))
+                # A register index with scale 0 is added to the base after the access; it is no address label.
+                self.assertEqual((site.index, site.scale, site.part, site.extra, site.addr0, site.addr1),
+                                 (index, 0, part, extra, 11, 0xff))
                 self.assertIsNone(gen_action(arch, abi, inst))
 
     def test_ldg_completes_as_a_tag_match(self):

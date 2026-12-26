@@ -195,6 +195,46 @@ same: li t6, 1
 .section .note.GNU-stack,"",@progbits
 '''
 A, S = 1, 2     # TAG_ATTACKER, TAG_SECRET
+ONES = 2 ** 64 - 1
+
+
+def functions(isa, bodies):
+    """One function per body; each ends in a block of its own that rolls back."""
+    tail = {"x64": "jmp 2f\n2: lfence\nret", "aarch64": "b 2f\n2: dsb sy\nret"}[isa]
+    calls = {"x64": "sub rsp, 8\n{}add rsp, 8\nret\n",
+             "aarch64": "stp x29, x30, [sp, #-16]!\n{}ldp x29, x30, [sp], #16\nret\n"}[isa].format(
+        "".join(f"{'call' if isa == 'x64' else 'bl'} {name}\n" for name in bodies))
+    texts = {"fixture_main": calls, **{name: f"{body}\n{tail}\n" for name, (body, _) in bodies.items()}}
+    return (".intel_syntax noprefix\n" if isa == "x64" else "") + ".text\n" + "".join(
+        f".globl {name}\n.type {name},@function\n{name}: {text}.size {name},.-{name}\n"
+        for name, text in texts.items()) + '.section .note.GNU-stack,"",@progbits\n'
+
+
+# What a failing load leaves in its registers: body, {word behind the good pointer: value}. The bad pointer is 0x10.
+VALUES = {
+    "x64": {
+        "low_byte": ("mov r11, -1\nmov r11b, [rdi]\nmov [rsi+16], r11", {2: ONES - 0xff}),
+        "high_byte": ("mov rax, -1\nmov ah, [rdi]\nmov [rsi+16], rax", {2: ONES - 0xff00}),
+        "low_word": ("mov r11, -1\nmov r11w, [rdi]\nmov [rsi+16], r11", {2: ONES - 0xffff}),
+        "zero_extended": ("mov r11, -1\nmovzx r11d, byte ptr [rdi]\nmov [rsi+16], r11", {2: 0}),
+        "not_moved": ("mov r11, -1\nxor eax, eax\ncmovne r11, [rdi]\nmov [rsi+16], r11", {2: ONES}),
+        "not_moved_32": ("mov r11, -1\nxor eax, eax\ncmovne r11d, [rdi]\nmov [rsi+16], r11", {2: ONES >> 32}),
+        "not_moved_16": ("mov r11, -1\nxor eax, eax\ncmovne r11w, [rdi]\nmov [rsi+16], r11", {2: ONES}),
+        "moved": ("mov r11, -1\nxor eax, eax\ncmove r11, [rdi]\nmov [rsi+16], r11", {2: 0}),
+        "moved_16": ("mov r11, -1\nxor eax, eax\ncmove r11w, [rdi]\nmov [rsi+16], r11", {2: ONES - 0xffff})},
+    "aarch64": {
+        "lane": ("movi v0.16b, #255\nld1 {v0.h}[3], [x0]\nstr q0, [x1, #16]", {2: ONES >> 16, 3: ONES}),
+        "lanes": ("movi v31.16b, #255\nmovi v0.16b, #255\nld2 {v31.s, v0.s}[1], [x0]\nstp q31, q0, [x1, #16]",
+                  {2: ONES >> 32, 3: ONES, 4: ONES >> 32, 5: ONES}),
+        "list": ("movi v0.16b, #255\nmovi v1.16b, #255\nld2 {v0.16b, v1.16b}, [x0]\nstp q0, q1, [x1, #16]",
+                 {2: 0, 3: 0, 4: 0, 5: 0}),
+        "replicated": ("movi v0.16b, #255\nld1r {v0.4s}, [x0]\nstr q0, [x1, #16]", {2: 0, 3: 0}),
+        "scalar": ("movi v0.16b, #255\nldr s0, [x0]\nstr q0, [x1, #16]", {2: 0, 3: 0}),
+        "pair": ("movi v0.16b, #255\nmovi v9.16b, #255\nldp d0, d9, [x0], #16\nstp q0, q9, [x1, #16]\n"
+                 "str x0, [x1, #48]", {2: 0, 3: 0, 4: 0, 5: 0, 6: 0x20}),
+        "added": ("mov x3, #24\nld1 {v0.16b}, [x0], x3\nstr x0, [x1, #16]", {2: 0x28}),
+        "stored": ("mov x3, #24\nst1 {v0.16b}, [x0], x3\nstr x0, [x1, #16]", {2: 0x28}),
+        "stored_before": ("str x3, [x0, #8]!\nstr x0, [x1, #16]", {2: 0x18})}}
 # isa: compiler, emulator, source, bad/good/zero argument ids, {function: {register id: (name, label)}}
 CASES = {
     "x64": ("gcc", None, X64, (5, 4, 3), {
@@ -236,7 +276,7 @@ scratchpad_t scratchpad;
 struct teapot_shadow_range teapot_shadow_registry[TEAPOT_SHADOW_REGISTRY_CAPACITY];
 uint64_t teapot_shadow_registry_count, teapot_shadow_mapping_ready;
 extern const char __start_teapot_fault_continue[];
-extern uint64_t teapot_fc_continued_loads;
+extern uint64_t teapot_fc_continued_loads, teapot_fc_continued_stores;
 static sigjmp_buf done;
 static unsigned long loads;
 /* The first instruction that must roll back ends the function under test. */
@@ -257,17 +297,18 @@ static void handler(int sig, siginfo_t *info, void *uc) {
 #undef FUNCTION
 static unsigned char stack[65536] __attribute__((aligned(16)));
 static void body(void) {
-    static long good = 7;
+    static long good[8] __attribute__((aligned(64)));
     char *shadow = (char *)((0x10 ^ (uintptr_t)DIFT_XOR_MASK) & ~(uintptr_t)4095);
     if (mmap(shadow, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != shadow) exit(6);
     memset(shadow, 4, 4096);    /* the bad address 0x10 and its neighbours: TAG_ATTACKER_INDIRECT */
 #define FUNCTION(name) \
     memset(dift_reg_tags, 0, sizeof(dift_reg_tags)); memset(dift_reg_queued_tags, 0, sizeof(dift_reg_queued_tags)); \
     memset(dift_reg_queue_pending, 0, sizeof(dift_reg_queue_pending)); dift_reg_tags[BAD_ID] = TAG_ATTACKER; \
-    memory_history_top = memory_history; loads = teapot_fc_continued_loads; \
-    if (!sigsetjmp(done, 1)) name##__teapot__(0x10, (long)&good, 0); \
-    printf(#name " %lu", (unsigned long)(teapot_fc_continued_loads - loads)); \
+    memory_history_top = memory_history; loads = teapot_fc_continued_loads + teapot_fc_continued_stores; good[0] = 7; \
+    if (!sigsetjmp(done, 1)) name##__teapot__(0x10, (long)good, 0); \
+    printf(#name " %lu", (unsigned long)(teapot_fc_continued_loads + teapot_fc_continued_stores - loads)); \
     for (unsigned i = 0; i < 33; i++) printf(" %u", dift_reg_tags[i]); \
+    printf(" %u", dift_reg_queue_pending[0]); for (unsigned i = 0; i < 8; i++) printf(" %lu", good[i]); \
     printf("\n"); fflush(stdout);
 #include "functions.h"
     exit(0);
@@ -324,8 +365,10 @@ class LabelOrderTests(unittest.TestCase):
         runtime = int(re.search(r"#define TEAPOT_FC_VERSION (\d+)", header.read_text())[1])
         self.assertEqual((fault_continue.VERSION, contract_record.FAULT_CONTINUE_VERSION), (runtime, runtime))
 
-    def _check(self, isa, **options):
+    def _check(self, isa, values=None, **options):
         compiler, emulator, source, (bad, _, _), expected = CASES[isa]
+        if values:
+            source, expected = functions(isa, values), values
         emulator = emulator and next((e for e in (emulator + "-static", emulator) if shutil.which(e)), None)
         if CASES[isa][1] and not emulator:
             self.skipTest(f"{CASES[isa][1]} unavailable")
@@ -376,13 +419,25 @@ class LabelOrderTests(unittest.TestCase):
                 f"-DDIFT_XOR_MASK={mask:#x}ULL", "-DTEAPOT_SHADOW_MAPPING_ENFORCEMENT=1",
                 "-DTEAPOT_X64_VECTOR_MODE=0", "-DENABLE_FAULT_CONTINUE", f"-I{RUNTIME / 'include'}", "-I.",
                 "harness.c", "symbols.c", str(RUNTIME / "src/fault_continue.c"), "out.o", "-o", "check")
+            # QEMU returns from a signal with the SVE record's vectors, Linux with the FPSIMD record's,
+            # which the handler writes: take a CPU without SVE.
+            command = [emulator, *(["-cpu", "cortex-a57"] if isa == "aarch64" else [])] if emulator else []
+            if keep := os.environ.get("TEAPOT_LABEL_PROGRAMS"):  # to run them on a board
+                shutil.copy(root / "check", Path(keep) / f"{isa}{'-values' if values else ''}")
             rows = {line.split()[0]: [int(x) for x in line.split()[1:]]
-                    for line in run(*([emulator] if emulator else []), "./check").splitlines()}
+                    for line in run(*command, "./check").splitlines()}
         wrong = []
         for function, registers in expected.items():
             count, *labels = rows[function]
-            # The fixture must really have continued its bad load, or the labels say nothing.
+            pending, *words = labels[33:]
+            # The fixture must really have continued its bad access, or the rest says nothing.
             self.assertEqual(count, 1, (function, rows[function]))
+            self.assertEqual(pending, 0, (function, "a label waits for a later load"))
+            if values:
+                for number, value in registers[1].items():
+                    if words[number] != value:
+                        wrong.append(f"{function}: word {number}: {words[number]:#x}, not {value:#x}")
+                continue
             for number, (name, label) in registers.items():
                 if labels[number] != label:
                     wrong.append(f"{function}: {name}: label {labels[number]}, not {label}")
@@ -396,6 +451,12 @@ class LabelOrderTests(unittest.TestCase):
 
     def test_riscv64(self):
         self._check("riscv64")
+
+    def test_x64_values(self):
+        self._check("x64", VALUES["x64"])
+
+    def test_aarch64_values(self):
+        self._check("aarch64", VALUES["aarch64"])
 
     def test_x64_eager(self):
         self._check("x64", eager_transient_dift=True)

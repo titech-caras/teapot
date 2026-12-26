@@ -36,7 +36,7 @@ SITE_ENTRY_SIZE = 32
 GEN_ENTRY_SIZE = 16
 # struct teapot_fc_site after its two PCs: displacement, kind, flags, base,
 # index, scale, addr0, addr1, dest0, dest1, size (offsets 8..21), writeback (22);
-# then the replay's slot (24).
+# then the replay's slot (24), and what of the destination the load writes: part, extra (28, 29).
 SITE_FIELDS = struct.Struct("<i10Bh")
 SECTION = "teapot_fault_continue"
 TABLE_SYMBOL = ".L__teapot_fault_continue"
@@ -83,6 +83,8 @@ class Site:
     displacement_expression: object = None
     number: int = 0        # input instruction number (copy order)
     slot: int = 0          # scratchpad byte offset of its replay's captured address (0: none)
+    part: int = 0          # struct teapot_fc_site: x64 partial registers, AArch64 vector lists and lanes,
+    extra: int = 0         # x64 conditional moves
 
 
 def _ordered_blocks(section):
@@ -284,6 +286,22 @@ def _destinations(arch, abi, inst, address_registers):
     return result
 
 
+def _vector_destinations(inst, size):
+    """An AArch64 load into vector registers: (destinations, part, extra) of its record, or None."""
+    from capstone import CS_OP_REG
+    from teapot.arch.aarch64.operands import aarch64_is_simd_structure_mnemonic
+    operands = [op for op in inst.operands if op.type == CS_OP_REG and inst.reg_name(op.reg)[0] in "bhsdqv"]
+    numbers = [int(inst.reg_name(op.reg)[1:]) for op in operands]
+    if not numbers:
+        return None
+    if not aarch64_is_simd_structure_mnemonic(inst.mnemonic):  # one register, or a pair
+        return ([(number | VECTOR, True) for number in numbers] + [(DEST_NONE, False)])[:2], 0, 0
+    lane = operands[0].vector_index
+    width = (size // len(numbers)).bit_length() - 1
+    return ([(numbers[0] | VECTOR, True), (DEST_NONE, False)], len(numbers) - 1,
+            0x80 | width << 4 | lane if lane >= 0 else 0)
+
+
 def _dynamic_address(arch, abi, inst, mem, block, inst_offset):
     """Whether the address comes from registers: Teapot's own load-check exemptions."""
     if arch.name == "riscv64":
@@ -339,13 +357,25 @@ def classify(arch, abi, inst, block, inst_offset):
         _destinations(arch, abi, inst, writeback_base)
     if dests is None:
         return None
-    (dest0, dest0_vector), (dest1, dest1_vector) = dests
     tags = [ident for ident in (base, index) if ident != 0xff]
+    part = extra = 0
+    if arch.name == "x64" and kind == KIND_LOAD and inst.operands[0].type != mem.type:
+        operand = inst.operands[0]
+        part = 3 if inst.reg_name(operand.reg) in {"ah", "bh", "ch", "dh"} else {1: 1, 2: 2}.get(operand.size, 0)
+        if arch.conditional_move_suffix(inst) is not None:
+            extra = 0x10 | inst.opcode[1] & 15
+    elif arch.name == "aarch64":
+        if kind == KIND_LOAD:
+            dests, part, extra = _vector_destinations(inst, size) or (dests, 0, 0)
+        if writeback_base and inst.operands[-1].type != mem.type and inst.reg_name(inst.operands[-1].reg):
+            # `ld1 {v0.16b}, [x1], x2`: the record's index with scale 0 is added to the base, not to the address.
+            index, scale = _dift_id(arch, abi, _reg_name(inst, inst.operands[-1].reg)), 0
+    (dest0, dest0_vector), (dest1, dest1_vector) = dests
     return Site(block=block, access_offset=inst.address - block.address,
                 after_offset=inst.address - block.address + inst.size, kind=kind, size=size,
                 base=base, index=index, scale=scale, displacement=displacement,
                 checked=checked, writeback=writeback, extend=extend, dest0=dest0, dest1=dest1,
-                dest0_vector=dest0_vector, dest1_vector=dest1_vector,
+                dest0_vector=dest0_vector, dest1_vector=dest1_vector, part=part, extra=extra,
                 addr0=tags[0] if tags else 0xff, addr1=tags[1] if len(tags) > 1 else 0xff)
 
 
@@ -578,7 +608,7 @@ def add_fault_continue_table(module, section, decoder, arch, abi, *, secret_indi
         flags = 0
         if site.checked:
             flags |= CHECKED
-        if site.writeback:
+        if site.writeback or (site.index != 0xff and not site.scale):
             flags |= WRITEBACK
         if site.dest0_vector:
             flags |= DEST0_VECTOR
@@ -592,7 +622,7 @@ def add_fault_continue_table(module, section, decoder, arch, abi, *, secret_indi
         SITE_FIELDS.pack_into(contents, begin + 8, site.displacement, site.kind, flags,
                               site.base, site.index, site.scale, site.addr0, site.addr1,
                               site.dest0, site.dest1, site.size, site.writeback)
-        struct.pack_into("<I", contents, begin + 24, site.slot)
+        struct.pack_into("<IBB", contents, begin + 24, site.slot, site.part, site.extra)
         if site.displacement_expression is not None:
             expression = site.displacement_expression
             interval.symbolic_expressions[begin + 8] = gtirb.SymAddrConst(expression.offset, expression.symbol)
