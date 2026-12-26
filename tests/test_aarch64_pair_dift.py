@@ -27,7 +27,7 @@ class AArch64PairDiftTests(unittest.TestCase):
         arch = AArch64Architecture()
         decoder = aarch64_decoder()
         manager = SimpleNamespace(abi=arch.abi)
-        layout = SimpleNamespace(xor_mask=0)
+        layout = SimpleNamespace(xor_mask=0, tag_windows=())
         common = transient_replay_pass(arch,
             manager, None, None, dift_layout=layout, insert_memlog=False)
         text = AArch64TextDiftPropagationLLVMPass(

@@ -102,7 +102,7 @@ class X64TransientRepPass(X64DiftOperandHelpers):
                 effects, extra_tag_operand=f"byte ptr scratchpad+{state+56}",
                 report_comparison=comparison and self.enable_port_policy,
                 propagate_tags=propagate_tags,
-                partial_accumulator_tag_operand=f"byte ptr scratchpad+{state+64}")
+                partial_accumulator_tag_operand=f"byte ptr scratchpad+{state+64}", transient=True)
         scratch_count = max(
             [1, 3 if self.insert_memlog and effects.kind in {"movs", "stos"} else 0,
              tag_patch.constraints.scratch_registers if tag_patch else 0] +

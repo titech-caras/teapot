@@ -159,6 +159,9 @@ def main():
             "expression widths that the GTIRB pretty-printer does not consume."
         ),
     )
+    parser.add_argument('--aarch64-value-translation', action='store_true',
+                        help='Prototype: leave byte and halfword jump tables as they are and translate the '
+                             'loaded value through a private list per dispatch, instead of widening the tables.')
     add_assumed_islands_option(parser)
     parser.add_argument("--aarch64-narrow-table-islands-input-elf", metavar="ELF",
                         help="The ELF the input GTIRB was lifted from; its sha256 selects the entry of "
@@ -199,9 +202,15 @@ def main():
     if args.aarch64_narrow_table_islands and any(m.isa == gtirb.Module.ISA.ARM64 for m in ir.modules):
         # Original ELF addresses bound to the untouched input, before any pass moves code or data.
         anchors = WaiverAnchors(ir.modules[0], waivers)
+    value_translation = None
+    if args.aarch64_value_translation:
+        from teapot.arch.aarch64.value_translation import ValueTranslation
+        value_translation = ValueTranslation()
+        value_translation.plan(ir.modules[0])
     options = InstrumentationOptions(
         assume_private_jump_tables=args.assume_private_jump_tables,
         aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
+        aarch64_value_translation=args.aarch64_value_translation,
         enable_dift=not args.disable_dift,
         eager_transient_dift=args.transient_dift == "eager",
         enable_asan=not args.disable_asan,
@@ -233,7 +242,8 @@ def main():
     refusals = (RuntimeContractError, RuntimeNameError, RiscvProfileError)
     try:
         pipeline = TeapotPipeline(ir, args.dift_layout, options, runtime_contract=runtime_contract,
-                                  riscv_profile=args.riscv_profile, narrow_table_candidates=anchors)
+                                  riscv_profile=args.riscv_profile, narrow_table_candidates=anchors,
+                                  value_translation=value_translation)
         pipeline.run()
     except refusals as error:
         sys.exit(f"teapot: {error}")

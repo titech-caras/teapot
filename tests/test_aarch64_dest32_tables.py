@@ -1,12 +1,19 @@
 """LLVM's uncompressed AArch64 jump tables (adr xB, . ; ldrsw ; add ; br) that the lift leaves raw are
 recovered before any pass, or the rewrite is refused (Defect A of the 12-09 build pilot: the rewritten
 BR landed at anchor + stale offset and entered the transient copy at depth 0)."""
+import shutil
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 import gtirb
 from gtirb_functions import Function
 
 from teapot.arch import AArch64Architecture
+from gtirb_rewriting import Assembler, X86Syntax
+
+from teapot.arch.aarch64 import dest32_tables as dest32
 from teapot.arch.aarch64.dest32_tables import UnrecoverableJumpTable, recover_dest32_tables
 from teapot.passes.common.canary_slot_analysis import CanarySlotAnalysis, UnsupportedCanarySlot
 from teapot.utils.decoder import CachedGtirbInstructionDecoder
@@ -102,7 +109,7 @@ class Dest32TableTests(unittest.TestCase):
         for edge in list(setup.incoming_edges):
             ir.cfg.discard(edge)
         ir.cfg.add(gtirb.Edge(guard, setup, label(FALL)))
-        with self.assertRaisesRegex(UnrecoverableJumpTable, "index is redefined after its bound check"):
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "bound check does not cover an arrival at 0x1000"):
             self.recover(module)
 
     def test_short_table_block_refuses(self):
@@ -162,6 +169,238 @@ class Dest32TableTests(unittest.TestCase):
         self.assertEqual(recover_dest32_tables(module, decoder), 1)
         self.assertEqual(analyze(), [(0, 5, "sp", 0x28, True), (5, 2, "sp", 0x28, False),
                                      (5, 3, "sp", 0x28, True), (6, 0, "sp", 0x28, False)])
+
+
+HI, LS = 8, 9
+
+
+class Dest32PathTests(unittest.TestCase):
+    """The table address and the bound are proven over the function's CFG, not only in the parent block.
+
+    Each fixture is a byte-code interpreter loop, the shape of the 12-19 Exp 2 refusals (inflate, compare_opcodes,
+    session_mem_recv, http_parser_execute) and of tests/fixtures/dest32/interp.c: the dispatch follows its
+    bound check, the cases branch back to the loop head, and the ADRP/ADD pair is set up before the loop."""
+
+    def build(self, spec, edges, table=None, table_reg=24, index_reg=8, pieces=None):
+        """``spec``: one list per block of asm text, ("adr", reg) for the anchor, ("bl",), ("b", block) or
+        ("b.cond", cond, block). ``table``: the cases (block indices); the table is one data block, or
+        ``pieces`` blocks of these sizes. Returns (module, blocks, table data blocks, anchor symbol)."""
+        ir, module, first, _, _ = make_module(AArch64Architecture(), gtirb.Module.ISA.ARM64, b"\0" * 4)
+        interval = first.byte_interval
+
+        def assemble(text):
+            assembler = Assembler(module)
+            assembler.assemble(text, X86Syntax.INTEL)
+            return bytes(assembler.finalize().text_section.data)
+
+        sizes = [sum(4 if isinstance(part, tuple) else len(assemble(part)) for part in parts) for parts in spec]
+        starts = [0x1000 + sum(sizes[:i]) for i in range(len(spec))]
+        contents, blocks, expressions = bytearray(), [], []
+        for index, parts in enumerate(spec):
+            block = first if index == 0 else gtirb.CodeBlock(byte_interval=interval)
+            block.offset, block.size = len(contents), sizes[index]
+            blocks.append(block)
+            for part in parts:
+                here = 0x1000 + len(contents)
+                if isinstance(part, str):
+                    code = assemble(part)
+                    for position in range(0, len(code), 4):
+                        word = int.from_bytes(code[position:position + 4], "little")
+                        if word & 0x9f000000 == 0x90000000 or (word & 0xfffffc00 == 0x91000000 and
+                                                               (word >> 5) & 31 == word & 31):
+                            expressions.append((len(contents) + position, word))
+                    contents += code
+                elif part[0] == "adr":
+                    contents += (0x10000000 | part[1]).to_bytes(4, "little")
+                elif part[0] == "bl":
+                    contents += (0x94000000).to_bytes(4, "little")
+                elif part[0] == "b":
+                    contents += (0x14000000 | ((starts[part[1]] - here) >> 2) & 0x3ffffff).to_bytes(4, "little")
+                else:
+                    word = 0x54000000 | (((starts[part[2]] - here) >> 2) & 0x7ffff) << 5 | part[1]
+                    contents += word.to_bytes(4, "little")
+        interval.contents = contents
+        interval.size = len(contents)
+        function = next(iter(module.aux_data["functionBlocks"].data))
+        module.aux_data["functionBlocks"].data[function] = set(blocks)
+        for source, target, kind, conditional, direct in edges:
+            destination = gtirb.ProxyBlock(module=module) if target is None else blocks[target]
+            ir.cfg.add(gtirb.Edge(blocks[source], destination, gtirb.Edge.Label(kind, conditional, direct)))
+        rodata = gtirb.Section(name=".rodata", module=module,
+                               flags={gtirb.Section.Flag.Readable, gtirb.Section.Flag.Loaded,
+                                      gtirb.Section.Flag.Initialized})
+        dispatch = next(b for b in blocks if b.size and int.from_bytes(
+            contents[b.offset:b.offset + 4], "little") & 0xffffffe0 == 0x10000000)
+        anchor = gtirb.Symbol(".L_anchor", payload=dispatch, module=module)
+        interval.symbolic_expressions[dispatch.offset] = gtirb.SymAddrConst(0, anchor)
+        data = gtirb.ByteInterval(address=0x8000, section=rodata, contents=b"".join(
+            (blocks[i].address - dispatch.address).to_bytes(4, "little", signed=True) for i in table))
+        pieces = pieces or [len(table) * 4]
+        tables = [gtirb.DataBlock(offset=sum(pieces[:i]), size=size, byte_interval=data)
+                  for i, size in enumerate(pieces)]
+        symbol = gtirb.Symbol(".L_8000", payload=tables[0], module=module)
+        # Every ADRP / ADD Xd, Xd, #0 in the fixture forms the table address.
+        for offset, word in expressions:
+            interval.symbolic_expressions[offset] = gtirb.SymAddrConst(
+                0, symbol, set() if word & 0x9f000000 == 0x90000000 else {LO12})
+        module.aux_data["symbolicExpressionSizes"] = gtirb.AuxData({}, "mapping<Offset,uint64_t>")
+        return module, blocks, tables, anchor
+
+    def recover(self, module):
+        return recover_dest32_tables(module, CachedGtirbInstructionDecoder(module.isa))
+
+    # 0 setup: adrp x24/add x24 (table), before the loop
+    # 1 head: load the opcode, cmp w8, #2; b.hi 5
+    # 2 dispatch: adr x9, . ; ldrsw x10, [x24, x8, lsl #2] ; add x9, x9, x10 ; br x9
+    # 3 case 0: add w0, w0, #1 ; b 1
+    # 4 case 1: bl ext (x24 is callee-saved) -> 5 ... ; 5: case 2 / default: ret
+    def loop(self, **arguments):
+        return self.build(*self.loop_spec(**arguments))
+
+    def loop_spec(self, case0="add w0, w0, #1", reg=24, after_call=None):
+        spec = [[f"adrp x{reg}, 0\nadd x{reg}, x{reg}, #0\nmov w0, wzr"],
+                ["ldrb w8, [x19, x20]\nadd x20, x20, #1\ncmp w8, #2", ("b.cond", HI, 6)],
+                [("adr", 9), f"ldrsw x10, [x{reg}, x8, lsl #2]\nadd x9, x9, x10\nbr x9"],
+                [case0, ("b", 1)],
+                [("bl",)],
+                [after_call or "nop", ("b", 1)],
+                ["ret"]]
+        edges = [(0, 1, FALL, False, True), (1, 2, FALL, True, True), (1, 6, BRANCH, True, True),
+                 (2, None, BRANCH, False, False), (3, 1, BRANCH, False, True), (4, None, CALL, False, True),
+                 (4, 5, FALL, False, True), (5, 1, BRANCH, False, True), (6, None, RETURN, False, False)]
+        return spec, edges, (3, 4, 6)
+
+    def test_hoisted_table_address_reaches_through_the_loop(self):
+        module, blocks, (table,), anchor = self.loop()
+        self.assertEqual(self.recover(module), 1)
+        entries = [table.byte_interval.symbolic_expressions[p] for p in (0, 4, 8)]
+        self.assertEqual([e.symbol1.referent for e in entries], [blocks[3], blocks[4], blocks[6]])
+        self.assertTrue(all(e.symbol2 is anchor for e in entries))
+        self.assertEqual({e.target for e in blocks[2].outgoing_edges}, {blocks[3], blocks[4], blocks[6]})
+
+    def test_a_case_that_clobbers_the_table_register_refuses(self):
+        module, _, _, _ = self.loop(case0="mov x24, x0")
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "not the same ADRP/ADD :lo12: pair on every path"):
+            self.recover(module)
+
+    def test_a_call_clobbers_a_caller_saved_table_register(self):
+        module, _, _, _ = self.loop(reg=16)
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "not the same ADRP/ADD :lo12: pair on every path"):
+            self.recover(module)
+
+    def test_rematerialized_after_the_call_is_recovered(self):
+        module, _, _, _ = self.loop(reg=16, after_call="adrp x16, 0\nadd x16, x16, #0")
+        self.assertEqual(self.recover(module), 1)
+
+    def test_an_address_taken_loop_head_refuses(self):
+        module, blocks, _, _ = self.loop()
+        pointers = gtirb.ByteInterval(address=0x9000, contents=bytes(8), section=next(
+            s for s in module.sections if s.name == ".rodata"))
+        pointers.symbolic_expressions[0] = gtirb.SymAddrConst(0, gtirb.Symbol(".L_head", payload=blocks[1],
+                                                                              module=module))
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "not the same ADRP/ADD"):
+            self.recover(module)
+
+    def test_unresolved_indirect_jump_in_the_function_refuses(self):
+        """Case 0 jumps through a register the lift did not resolve: it may enter the loop anywhere."""
+        spec, edges, table = self.loop_spec()
+        spec[3] = ["br x0"]
+        edges = [e for e in edges if e[0] != 3] + [(3, None, BRANCH, False, False)]
+        module, _, _, _ = self.build(spec, edges, table)
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "unresolved indirect jump at 0x102c"):
+            self.recover(module)
+
+    def page_fixture(self, offset):
+        """x25 holds the page of .L_9010 from before the loop; case 0 loads through it with a number the lift
+        left raw (it could not tie the LDR to its ADRP across the raw dispatch)."""
+        spec, edges, table = self.loop_spec()
+        spec[0] = ["adrp x24, 0\nadd x24, x24, #0\nadrp x25, 0\nmov w0, wzr"]
+        spec[3] = [f"ldr x8, [x25, #{offset}]", ("b", 1)]
+        module, blocks, tables, _ = self.build(spec, edges, table)
+        data = gtirb.ByteInterval(address=0x9000, contents=bytes(0x20), section=tables[0].byte_interval.section)
+        target = gtirb.Symbol(".L_9010", payload=gtirb.DataBlock(offset=0x10, size=8, byte_interval=data),
+                              module=module)
+        blocks[0].byte_interval.symbolic_expressions[blocks[0].offset + 8] = gtirb.SymAddrConst(0, target)
+        return module, blocks
+
+    def test_raw_lo12_operand_reached_through_a_case_is_bound(self):
+        module, blocks = self.page_fixture(0x10)
+        self.assertEqual(self.recover(module), 1)
+        expression = blocks[3].byte_interval.symbolic_expressions[blocks[3].offset]
+        self.assertEqual((expression.symbol.name, expression.offset, expression.attributes), (".L_9010", 0, {LO12}))
+
+    def test_raw_page_operand_that_is_not_the_pages_lo12_refuses(self):
+        module, _ = self.page_fixture(0x18)
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "is not bound to its ADRP and cannot be bound"):
+            self.recover(module)
+
+    def index(self, copy):
+        # 0 guard: cmp w28, #2; b.hi 4   1 parent: <copy>; adrp/add x13   2 dispatch on x11   3 case   4 default
+        spec = [["mov w0, wzr\ncmp w28, #2", ("b.cond", HI, 4)],
+                [f"{copy}\nadrp x13, 0\nadd x13, x13, #0"],
+                [("adr", 14), "ldrsw x15, [x13, x11, lsl #2]\nadd x14, x14, x15\nbr x14"],
+                ["ret"], ["ret"]]
+        edges = [(0, 1, FALL, True, True), (0, 4, BRANCH, True, True), (1, 2, FALL, False, True),
+                 (2, None, BRANCH, False, False), (3, None, RETURN, False, False), (4, None, RETURN, False, False)]
+        return self.build(spec, edges, table=(3, 3, 4))
+
+    def test_bound_carried_through_a_register_move(self):
+        module, _, _, _ = self.index("mov w11, w28")
+        self.assertEqual(self.recover(module), 1)
+
+    def test_bound_not_carried_through_arithmetic(self):
+        module, _, _, _ = self.index("add w11, w28, #1")
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "index is redefined after its bound check"):
+            self.recover(module)
+
+    def test_a_64_bit_move_of_a_32_bit_check_does_not_cover_the_upper_half(self):
+        module, _, _, _ = self.index("mov x11, x28")
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "32-bit bound check does not cover"):
+            self.recover(module)
+
+    def test_unnamed_lift_pieces_of_the_table_are_merged(self):
+        module, blocks, (first, second), _ = self.build(*self.loop_spec(), pieces=[3, 9])
+        self.assertEqual(self.recover(module), 1)
+        self.assertEqual((first.size, list(first.byte_interval.blocks)), (12, [first]))
+
+    def test_a_named_object_inside_the_table_refuses(self):
+        module, blocks, (first, second), _ = self.build(*self.loop_spec(), pieces=[3, 9])
+        gtirb.Symbol(".L_8003", payload=second, module=module)
+        with self.assertRaisesRegex(UnrecoverableJumpTable, "another object starts inside the table"):
+            self.recover(module)
+
+
+class Dest32ClangFixtureTests(unittest.TestCase):
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("clang", "ddisasm")), "clang and ddisasm required")
+    def test_clang_interpreter_loop(self):
+        """fixtures/dest32_interp.c, compiled by Clang 18 for AArch64: a switch in a loop whose table address is
+        set up before the loop (not in the dispatch's parent) and whose index is zero-extended after its bound
+        check (`mov w8, w8`); ddb8655 refused it."""
+        with tempfile.TemporaryDirectory() as root:
+            library, lift = Path(root) / "libinterp.so", Path(root) / "libinterp.gtirb"
+            for command in (["clang", "--target=aarch64-linux-gnu", "-O3", "-fPIC", "-shared", "-nostdlib",
+                             str(Path(__file__).parent / "fixtures/dest32_interp.c"), "-o", str(library)],
+                            ["ddisasm", str(library), "--ir", str(lift), "-j", "1"]):
+                subprocess.run(command, check=True, capture_output=True)
+            module = gtirb.IR.load_protobuf(str(lift)).modules[0]
+            decoder = CachedGtirbInstructionDecoder(module.isa)
+            dispatch = next(b for b in module.code_blocks if b.size and dest32._anchor_shape(
+                tuple(decoder.get_instructions(b))))
+            # The ddb8655 rule looked for the ADRP/ADD in the parent block only: here it is not there.
+            table_reg = (dest32._word(list(decoder.get_instructions(dispatch))[1]) >> 5) & 31
+            parent = dest32._single_fallthrough_parent(dispatch)
+            self.assertFalse(parent and any(dest32._writes(i, table_reg) for i in decoder.get_instructions(parent)))
+            raw = {data: bytes(data.contents) for data in module.data_blocks}
+            self.assertEqual(recover_dest32_tables(module, decoder), 1)
+            expressions = [(interval, offset, expression) for interval in module.byte_intervals
+                           for offset, expression in interval.symbolic_expressions.items()
+                           if isinstance(expression, gtirb.SymAddrAddr) and expression.symbol2.referent is dispatch]
+            self.assertEqual(len(expressions), 17)
+            for interval, offset, expression in expressions:
+                data = next(d for d in raw if d.byte_interval is interval and d.offset <= offset < d.offset + d.size)
+                position = offset - data.offset
+                original = int.from_bytes(raw[data][position:position + 4], "little", signed=True)
+                self.assertEqual(expression.symbol1.referent.address, dispatch.address + original)
 
 
 if __name__ == "__main__":

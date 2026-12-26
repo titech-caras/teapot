@@ -348,6 +348,11 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         # Bind this component's waiver entry (original ELF addresses, already in its cache key) and every block's
         # original address to the untouched lift, before the converter or any pass moves code or data.
         anchors = WaiverAnchors(module, key_data.get('context', {}).get('aarch64_narrow_table_waivers'))
+    value_translation = None
+    if args.instrumentation_options.aarch64_value_translation:
+        from teapot.arch.aarch64.value_translation import ValueTranslation
+        value_translation = ValueTranslation()
+        value_translation.plan(module)
     pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
     frontend_diagnostics = validate_component_frontend(converter, module, item, lifted,
         (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
@@ -411,7 +416,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     context = LinkedComponent(component_id, selected_symbols, own_exports)
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract,
-                              narrow_table_candidates=anchors,
+                              narrow_table_candidates=anchors, value_translation=value_translation,
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
     started = time.monotonic()
     pipeline.run()
@@ -660,6 +665,8 @@ def main():
     add_assumed_islands_option(parser)
     parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
+    parser.add_argument('--aarch64-value-translation', action='store_true',
+                        help='Leave AArch64 byte and halfword switch tables as they are; translate the loaded value.')
     parser.add_argument("--assume-private-jump-tables", action="store_true",
                         help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
     parser.add_argument("--riscv64-compared-end-pointers", metavar="INPUT_SHA256", action="append", default=[],
@@ -724,6 +731,7 @@ def main():
     args.instrumentation_options = InstrumentationOptions(
         assume_private_jump_tables=args.assume_private_jump_tables,
         aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
+        aarch64_value_translation=args.aarch64_value_translation,
         aarch64_tag_storage=mode['tag_storage'], target_identification=args.target_identification,
         enable_fault_continue=args.fault_continue,
         enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect,
@@ -756,7 +764,7 @@ def main():
                **tool_key,
                "runtime_contract": contract_identity(args.contract),
                "options": {k:v for k,v in asdict(args.instrumentation_options).items()
-                           if k != "aarch64_narrow_table_islands" or v}, "ROB_LEN": ROB_LEN,
+                           if k not in ("aarch64_narrow_table_islands", "aarch64_value_translation") or v}, "ROB_LEN": ROB_LEN,
                "mode": args.mode,
                "target_identification": args.target_identification,
                "liveness_contract": "standalone-ddisasm-abi-v1",
