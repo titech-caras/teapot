@@ -31,7 +31,7 @@ FROM scratch AS pprinter-src
 ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-pprinter.git#f90fc0baee88a35148e874a2245e73aa54c9b988 /
 
 FROM scratch AS ddisasm-src
-ADD --keep-git-dir=true https://github.com/lin-toto/ddisasm.git#ec9215ac4bb37a2c27463dca76c4ecef65d7b8bb /
+ADD --keep-git-dir=true https://github.com/lin-toto/ddisasm.git#96fc1956f5b5e4d63a8e84871d14345a6cfd5d16 /
 
 FROM scratch AS rewriting-src
 ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-rewriting.git#ad3cf2a9e4f519508120b03a68319f6442aa7693 /
@@ -133,7 +133,7 @@ RUN cmake -S /src/ddisasm -B /build/ddisasm -G Ninja \
     -DCMAKE_INSTALL_RPATH=/opt/teapot-frontend/lib \
     -DCAPSTONE=/opt/teapot-frontend/lib/libcapstone.so \
     -DCSTOOL=/opt/teapot-frontend/bin/cstool \
-    -DDDISASM_BUILD_REVISION=ec9215ac4bb37a2c27463dca76c4ecef65d7b8bb \
+    -DDDISASM_BUILD_REVISION=96fc1956f5b5e4d63a8e84871d14345a6cfd5d16 \
     -DDDISASM_ENABLE_TESTS=OFF -DDDISASM_GENERATE_MANY=ON \
     -DDDISASM_X86_64=ON -DDDISASM_ARM_64=ON \
     -DDDISASM_RISCV_32=ON -DDDISASM_RISCV_64=ON \
