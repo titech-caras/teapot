@@ -258,6 +258,10 @@ def _address(arch, abi, inst, mem):
 
 
 def _destinations(arch, abi, inst, address_registers):
+    if arch.name == "aarch64" and inst.mnemonic.lower().startswith(("ld1", "ld2", "ld3", "ld4")):
+        # SIMD structure loads fill vector registers only, which the record leaves out as for every AArch64
+        # vector load. Capstone also lists the base of a one-lane form (`ld1 {v0.h}[3], [x1]`) as written.
+        return [(DEST_NONE, False), (DEST_NONE, False)]
     names = []
     for reg in sorted(arch.access_registers(abi, inst, 1), key=lambda r: r.name):
         name = reg.name
