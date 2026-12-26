@@ -1,4 +1,6 @@
 """Canonicalize one-use ADR(P) anchors of loader-relocated GOT loads."""
+import re
+
 import gtirb
 from capstone import CS_GRP_CALL, CS_GRP_INT, CS_GRP_JUMP, CS_GRP_RET, CS_OP_MEM, CS_OP_REG
 from gtirb_rewriting import Pass, Patch
@@ -10,6 +12,16 @@ from teapot.utils.symbol_references import reference_name
 
 GOT_RELOCATIONS = "teapotAArch64GotRelocations"
 GOT_SCHEMA = "mapping<Offset,tuple<uint64_t,string,int64_t,bool,uint64_t>>"
+# Ordinary program sections a RELATIVE target may lie in. gtirb-pprinter's
+# complete policy omits .interp, .plt*, .got* and .eh_frame*, and Teapot skips
+# .init/.fini; a :got: reference to a symbol there prints as 0. Loader-owned
+# sections (.dynamic, .dyn*, .rela*, .hash, .gnu.version*, .note*) and any
+# other section are refused as well.
+RELATIVE_TARGET_SECTIONS = frozenset({
+    ".text", ".rodata", ".data", ".data.rel.ro", ".bss", ".sdata", ".sbss", ".init_array", ".fini_array"})
+# A name the patch assembler parses as exactly one symbol: not "sample+0",
+# not "." (the location counter), no "@" version suffix, no leading ".".
+PLAIN_SYMBOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
 def record_got_relocations(module, item):
@@ -61,12 +73,53 @@ class NormalizeAArch64GotAnchorsPass(Pass):
         return (isinstance(symbol.referent, gtirb.DataBlock) and not symbol.at_end
                 and symbol.referent.section.name in (".got", ".got.plt"))
 
+    @staticmethod
+    def _binds_in_module(symbol, entry):
+        """A defined non-TLS GLOBAL/WEAK symbol of HIDDEN/PROTECTED visibility.
+
+        The printer then emits .globl/.hidden for it, so :got:symbol keeps the
+        symbol. A LOCAL symbol gets no such header and GNU as rewrites :got:
+        against it to section+offset, which both linkers bind to the section
+        start. A DEFAULT symbol is refused even in an executable: DDisasm's PIE
+        inference also matches a DSO with PT_INTERP and no SONAME, where
+        relinking :got:symbol would emit a preemptible GLOB_DAT.
+        """
+        return (entry is not None and entry[4] != 0 and entry[1] in ("OBJECT", "FUNC", "NOTYPE")
+                and isinstance(symbol.referent, (gtirb.DataBlock, gtirb.CodeBlock)) and not symbol.at_end
+                and entry[2] in ("GLOBAL", "WEAK") and entry[3] in ("HIDDEN", "PROTECTED"))
+
+    @staticmethod
+    def _boundary_addresses(module):
+        """Addresses an addend cannot attribute to one object.
+
+        Where one section ends and another starts, and where any symbol sits
+        at the end of its block (DDisasm's end-of-section markers), an addend
+        may mean the end of one object or the start of the next. Anything the
+        relink places between them separates the two.
+        """
+        sections = [section for section in module.sections if section.address is not None]
+        starts = {section.address for section in sections}
+        ends = {section.address + section.size for section in sections if section.size}
+        at_end = {symbol.referent.address + symbol.referent.size for symbol in module.symbols
+                  if symbol.at_end and isinstance(symbol.referent, gtirb.ByteBlock)
+                  and symbol.referent.address is not None}
+        return (starts & ends) | at_end
+
     def begin_module(self, module, functions, rewriting_ctx):
         self.normalized = 0
         facts = module.aux_data.get(GOT_RELOCATIONS)
         forwarding = module.aux_data.get("symbolForwarding")
         info = module.aux_data.get("elfSymbolInfo")
+        # The printer omits every symbol named like an ELF version.
+        versions = module.aux_data.get("elfSymbolVersions")
+        version_names = set()
+        if versions:
+            definitions, needed, _ = versions.data
+            version_names.update(name for names, _ in definitions.values() for name in names)
+            version_names.update(name for library in needed.values() for name in library.values())
+        boundaries = None
         plans = {}
+        relative_slots = {}
         for block in sorted(module.code_blocks, key=lambda b: b.address or 0):
             instructions = list(self.decoder.get_instructions(block))
             for index, load in enumerate(instructions):
@@ -129,31 +182,85 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                 if evidence is None:
                     self._fail("A64_GOT_RELOCATION_MISSING", load, "loader GOT relocation evidence required")
                 kind, name, addend, imported, defined_address = evidence
-                if kind not in (257, 1025):
-                    self._fail("A64_GOT_RELOCATION_TYPE", load, "requires ABS64 or GLOB_DAT")
-                if addend:
-                    self._fail("A64_GOT_RELOCATION_ADDEND", load, "canonical GOT load cannot preserve nonzero addend")
-                if not imported and not (kind == 1025 and defined_address):
-                    self._fail("A64_GOT_RELOCATION_NOT_IMPORT", load,
-                               "requires an import or a defined object GLOB_DAT")
-                target = forwarding.data.get(slot) if forwarding else None
-                if target is None:
-                    self._fail("A64_GOT_FORWARDING_MISSING", load, "GOT slot must forward to its loader symbol")
-                entry = info.data.get(target) if info else None
-                stored = interval.symbolic_expressions.get(offset.displacement)
-                if (target.name != name or entry is None
-                        or not isinstance(stored, gtirb.SymAddrConst) or stored.symbol is not target
-                        or stored.offset != 0 or stored.attributes):
-                    self._fail("A64_GOT_FORWARDING_MISMATCH", load, "slot and loader symbol disagree")
-                if imported:
-                    if not isinstance(target.referent, gtirb.ProxyBlock) or entry[4] != 0:
-                        self._fail("A64_GOT_FORWARDING_MISMATCH", load, "expected an undefined loader symbol")
-                elif (not isinstance(target.referent, gtirb.DataBlock) or target.at_end
-                      or symbol_address(target) != defined_address or entry[1] != "OBJECT"
-                      or entry[2] not in ("GLOBAL", "WEAK") or entry[3] != "DEFAULT"
-                      or entry[4] == 0):
-                    self._fail("A64_GOT_FORWARDING_MISMATCH", load,
-                               "expected the defined loader object at its original address")
+                if kind == 1027:  # R_AARCH64_RELATIVE: load bias + relocation addend.
+                    # ELF's symbol-zero record is not an imported target. The
+                    # slot must name the exact symbol at that addend, and that
+                    # symbol must bind in this module, or relinking :got: would
+                    # emit GLOB_DAT. Never infer a target from a nearby symbol.
+                    if name or defined_address:
+                        self._fail("A64_GOT_RELATIVE_LOADER_SYMBOL", load,
+                                   "RELATIVE relocation must not name a loader symbol")
+                    stored = interval.symbolic_expressions.get(offset.displacement)
+                    if stored is None:
+                        # Undefined, LOCAL or preemptible aliases are not candidates.
+                        candidates = [symbol for symbol, entry in (info.data.items() if info else ())
+                                      if self._binds_in_module(symbol, entry)
+                                      and symbol_address(symbol) == addend]
+                        if len(candidates) != 1:
+                            self._fail("A64_GOT_RELATIVE_TARGET_ADDRESS", load,
+                                       "relocation addend must identify exactly one defined symbol "
+                                       "that binds in this module")
+                        stored = gtirb.SymAddrConst(0, candidates[0])
+                        relative_slots[interval, offset.displacement] = stored
+                    if (not isinstance(stored, gtirb.SymAddrConst)
+                            or stored.offset != 0 or stored.attributes):
+                        self._fail("A64_GOT_RELATIVE_EXPRESSION", load,
+                                   "requires an exact symbol slot expression")
+                    target = stored.symbol
+                    if not self._binds_in_module(target, info.data.get(target) if info else None):
+                        self._fail("A64_GOT_RELATIVE_BINDING", load,
+                                   "requires a defined non-TLS GLOBAL/WEAK HIDDEN/PROTECTED symbol")
+                    # The printer names a forwarded symbol (a GOT cell) by its
+                    # forwarding target, so :got: would bind that symbol instead.
+                    forwarded = forwarding.data.get(target) if forwarding else None
+                    if forwarded is not None and forwarded is not target:
+                        self._fail("A64_GOT_RELATIVE_FORWARDED", load, "target forwards to another symbol")
+                    if target.referent.section.name not in RELATIVE_TARGET_SECTIONS:
+                        self._fail("A64_GOT_RELATIVE_SECTION", load,
+                                   "target must lie in " + ", ".join(sorted(RELATIVE_TARGET_SECTIONS)))
+                    # The patch text names the target, so that name must parse
+                    # as one symbol, be printed, and denote no other object.
+                    if (not PLAIN_SYMBOL_NAME.fullmatch(target.name) or target.name in version_names
+                            or any(other.referent is not target.referent
+                                   for other in module.symbols_named(target.name))):
+                        self._fail("A64_GOT_RELATIVE_NAME", load,
+                                   "target name must be a plain, non-version symbol name no other object shares")
+                    if symbol_address(target) != addend:
+                        self._fail("A64_GOT_RELATIVE_TARGET_ADDRESS", load,
+                                   "symbol address must equal the relocation addend")
+                    # The addend alone cannot tell the end of one object from
+                    # the start of the next (REVIEW-2 P2): refuse it at either.
+                    if boundaries is None:
+                        boundaries = self._boundary_addresses(module)
+                    if addend in boundaries:
+                        self._fail("A64_GOT_RELATIVE_BOUNDARY", load,
+                                   "addend is a section boundary or the end of a symbol's block")
+                else:
+                    if kind not in (257, 1025):
+                        self._fail("A64_GOT_RELOCATION_TYPE", load, "requires ABS64 or GLOB_DAT")
+                    if addend:
+                        self._fail("A64_GOT_RELOCATION_ADDEND", load, "canonical GOT load cannot preserve nonzero addend")
+                    if not imported and not (kind == 1025 and defined_address):
+                        self._fail("A64_GOT_RELOCATION_NOT_IMPORT", load,
+                                   "requires an import or a defined object GLOB_DAT")
+                    target = forwarding.data.get(slot) if forwarding else None
+                    if target is None:
+                        self._fail("A64_GOT_FORWARDING_MISSING", load, "GOT slot must forward to its loader symbol")
+                    entry = info.data.get(target) if info else None
+                    stored = interval.symbolic_expressions.get(offset.displacement)
+                    if (target.name != name or entry is None
+                            or not isinstance(stored, gtirb.SymAddrConst) or stored.symbol is not target
+                            or stored.offset != 0 or stored.attributes):
+                        self._fail("A64_GOT_FORWARDING_MISMATCH", load, "slot and loader symbol disagree")
+                    if imported:
+                        if not isinstance(target.referent, gtirb.ProxyBlock) or entry[4] != 0:
+                            self._fail("A64_GOT_FORWARDING_MISMATCH", load, "expected an undefined loader symbol")
+                    elif (not isinstance(target.referent, gtirb.DataBlock) or target.at_end
+                          or symbol_address(target) != defined_address or entry[1] != "OBJECT"
+                          or entry[2] not in ("GLOBAL", "WEAK") or entry[3] != "DEFAULT"
+                          or entry[4] == 0):
+                        self._fail("A64_GOT_FORWARDING_MISMATCH", load,
+                                   "expected the defined loader object at its original address")
                 target_name = reference_name(target, {gtirb.SymbolicExpression.Attribute.GOT})
                 base_name = anchor.reg_name(anchor.operands[0].reg)
                 value_name = load.reg_name(load.operands[0].reg)
@@ -163,7 +270,9 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                 if key in plans and plans[key][1] != plan:
                     self._fail("A64_GOT_OVERLAPPING_VIEWS", anchor, "conflicting anchor/load views")
                 plans[key] = block, plan
-        # Validate the entire module before scheduling any replacement.
+        # Validate the entire module before changing data or scheduling code.
+        for (interval, displacement), expression in relative_slots.items():
+            interval.symbolic_expressions[displacement] = expression
         for block, plan in plans.values():
             for address, assembly in plan:
                 rewriting_ctx.replace_at(block, address - block.address, 4,
