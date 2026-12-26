@@ -112,6 +112,11 @@ class ValueTranslation:
                 parents = [e.source for e in block.incoming_edges
                            if e.label is not None and e.label.type in (_Type.Branch, _Type.Fallthrough)
                            and e.source in self._members.get(block, ())]
+                if not parents and block not in self._entries:
+                    # Dead code after a call that never returns: only that call could still lead here.
+                    parents = [p for p in block.byte_interval.byte_blocks_on(block.address - 1)
+                               if p in self._members.get(block, ()) and p.address + p.size == block.address
+                               and self._body(p) and self._body(p)[-1].group(CS_GRP_CALL)]
                 if block in self._entries or not parents:
                     found.add(None)
                 pending.extend((p, len(self._body(p)), reg) for p in parents)

@@ -110,6 +110,15 @@ class ValueTranslationTests(unittest.TestCase):
                 plan.plan(module)
                 self.assertEqual(plan.dispatches, [])
 
+    def test_dead_code_after_a_call_keeps_the_registers_of_the_caller(self):
+        # ADD X19, X0, #4; BL (never returns, so the lift has no fallthrough edge); BR X19
+        module, block = code([0x91001013, 0x94000000, 0xd61f0260])
+        block.size = 8
+        rest = gtirb.CodeBlock(offset=block.offset + 8, size=4, byte_interval=block.byte_interval)
+        next(g for g in module.aux_data['functionBlocks'].data.values() if block in g).add(rest)
+        with self.assertRaisesRegex(ValueError, '0x1008: BR target computed at 0x1000'):
+            ValueTranslation().plan(module)
+
     def test_a_pointer_changed_and_spilled_is_a_known_limit(self):
         # ADD X9, X0, #4; STR X9, [SP, #16]; LDR X9, [SP, #16]; BR X9
         ValueTranslation().plan(code([0x91001009, 0xf9000be9, 0xf9400be9, BR_X9])[0])
