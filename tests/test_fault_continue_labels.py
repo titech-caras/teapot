@@ -28,6 +28,8 @@ RUNTIME = Path(os.environ.get("LIBCHECKPOINT", Path(__file__).resolve().parents[
 #        in the same block would be forwarded inside the replay and hide a wrong order.
 #  ends: p = *bad ends its block; the next one copies p, overwrites it, loads through the good pointer.
 #  both: a pair load (AArch64): both registers are loaded.
+#  lane: a load of one vector lane (AArch64): the pointer is not loaded and stays 0x10. With any
+#        other value the second load fails as well, and two loads are counted.
 X64 = r'''
 .intel_syntax noprefix
 .text
@@ -69,6 +71,7 @@ fixture_main: stp x29, x30, [sp, #-16]!
     bl pair
     bl ends
     bl both
+    bl lane
     ldp x29, x30, [sp], #16
     ret
 .size fixture_main,.-fixture_main
@@ -103,6 +106,17 @@ both: mov x14, x0
 2:  dsb sy
     ret
 .size both,.-both
+.globl lane
+.type lane,@function
+lane: ld1 {v0.h}[3], [x0]
+    mov x11, x0
+    sub x12, x0, #16
+    lsl x12, x12, #40
+    ldr x9, [x1, x12]
+    b 2f
+2:  dsb sy
+    ret
+.size lane,.-lane
 .section .note.GNU-stack,"",@progbits
 '''
 RISCV64 = r'''
@@ -152,7 +166,8 @@ CASES = {
         "pair": {10: ("copy of the old pointer", A), 0: ("loaded value", A | S), 11: ("its use", A | S)},
         "ends": {10: ("use in the next block", A | S), 9: ("overwritten", 0), 11: ("other load", 0)},
         "both": {14: ("copy of the old pointer", A), 9: ("first register", A | S),
-                 0: ("second register", A | S), 10: ("its use", A | S)}}),
+                 0: ("second register", A | S), 10: ("its use", A | S)},
+        "lane": {0: ("the pointer", A), 11: ("its copy", A)}}),
     "riscv64": ("riscv64-linux-gnu-gcc", "qemu-riscv64", RISCV64, (10, 11, 12), {
         "pair": {29: ("copy of the old pointer", A), 10: ("loaded value", A | S), 30: ("its use", A | S)},
         "ends": {29: ("use in the next block", A | S), 28: ("overwritten", 0), 30: ("other load", 0)}}),
