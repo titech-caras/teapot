@@ -129,16 +129,11 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                 if evidence is None:
                     self._fail("A64_GOT_RELOCATION_MISSING", load, "loader GOT relocation evidence required")
                 kind, name, addend, imported, defined_address = evidence
-                if kind not in (257, 1025, 1027):
-                    self._fail("A64_GOT_RELOCATION_TYPE", load, "requires ABS64, GLOB_DAT or RELATIVE")
-                # A RELATIVE slot holds the address of an object of this file: the address is the addend, and
-                # the relocation has the null symbol (no name; its section index reads as undefined).
-                relative = kind == 1027
-                if relative and (name or not imported or defined_address or not addend):
-                    self._fail("A64_GOT_RELOCATION_ADDEND", load, "unexpected RELATIVE relocation record")
-                if addend and not relative:
+                if kind not in (257, 1025):
+                    self._fail("A64_GOT_RELOCATION_TYPE", load, "requires ABS64 or GLOB_DAT")
+                if addend:
                     self._fail("A64_GOT_RELOCATION_ADDEND", load, "canonical GOT load cannot preserve nonzero addend")
-                if not imported and not relative and not (kind == 1025 and defined_address):
+                if not imported and not (kind == 1025 and defined_address):
                     self._fail("A64_GOT_RELOCATION_NOT_IMPORT", load,
                                "requires an import or a defined object GLOB_DAT")
                 target = forwarding.data.get(slot) if forwarding else None
@@ -146,20 +141,11 @@ class NormalizeAArch64GotAnchorsPass(Pass):
                     self._fail("A64_GOT_FORWARDING_MISSING", load, "GOT slot must forward to its loader symbol")
                 entry = info.data.get(target) if info else None
                 stored = interval.symbolic_expressions.get(offset.displacement)
-                if ((target.name != name and not relative) or entry is None
+                if (target.name != name or entry is None
                         or not isinstance(stored, gtirb.SymAddrConst) or stored.symbol is not target
                         or stored.offset != 0 or stored.attributes):
                     self._fail("A64_GOT_FORWARDING_MISMATCH", load, "slot and loader symbol disagree")
-                if relative:
-                    # The same target must follow from the relocation, the slot's content and the forwarding;
-                    # a symbol that another module can replace would have had GLOB_DAT.
-                    if (not isinstance(target.referent, gtirb.DataBlock) or target.at_end
-                            or symbol_address(target) != addend or entry[1] != "OBJECT"
-                            or not (entry[2] == "LOCAL" or entry[3] in ("HIDDEN", "INTERNAL"))
-                            or entry[4] == 0):
-                        self._fail("A64_GOT_FORWARDING_MISMATCH", load,
-                                   "expected a local or hidden object at the RELATIVE addend")
-                elif imported:
+                if imported:
                     if not isinstance(target.referent, gtirb.ProxyBlock) or entry[4] != 0:
                         self._fail("A64_GOT_FORWARDING_MISMATCH", load, "expected an undefined loader symbol")
                 elif (not isinstance(target.referent, gtirb.DataBlock) or target.at_end
