@@ -40,7 +40,7 @@ RECORD_HEADER_SIZE = FAULT_SITES_OFFSET + 8
 
 FAULT_CONTINUE_MAGIC = 0x43465054  # "TPFC"
 FAULT_CONTINUE_KIND = 3
-FAULT_CONTINUE_VERSION = 2
+FAULT_CONTINUE_VERSION = 3  # the runtime's TEAPOT_FC_VERSION, as fault_continue.VERSION
 FAULT_CONTINUE_HEADER = struct.Struct("<IHHIIIIQ")  # magic, version, kind, header, count, flags, reserved, table
 _FAULT_CONTINUE_OPTIONS = ("enable_fault_continue", "enable_fault_continue_secret_indirect",
                            "enable_transient_store_guard", "enable_transient_store_guard_gated")

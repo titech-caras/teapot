@@ -56,6 +56,9 @@ class TransientDiftReplayMixin:
     # replay writes the label there instead of the store's shadow, and a continued load's slot at a
     # zeroed dummy, so its replay reads memory label 0 instead of the faulting address's shadow.
     fault_continue_slots = None
+    # The input instructions whose own effect is replayed BEFORE them (they end their block, or
+    # --eager-transient-dift): a continued load's label must then not wait for a replay.
+    fault_continue_replayed = None
     _fc_operands = ()   # the memory operands the instruction being built reads or writes (_build_dift_patch)
 
     def _load_scratchpad_addr(self, capture_operands, block, inst, inst_offset, mem_operand, *,
@@ -327,6 +330,12 @@ class TransientDiftReplayMixin:
             TextDiftLLVMBase.visit_inst(self, inst, inst_idx, inst_offset,
                                        block, function, live_registers)
         if self.immediate or inst_idx == len(self._current_instructions) - 1:
+            if self.fault_continue_replayed is not None and any(
+                    effect.instruction == inst_idx for effect in self.effects):
+                from teapot.preprocess.fault_continue import input_number
+                number = input_number(block, inst_offset)
+                if number is not None:
+                    self.fault_continue_replayed.add(number)
             self._flush_dift(block, function, inst_idx, inst_offset)
 
     def _build_dift_patch(self, block, inst, inst_offset, regs_read, regs_write, **kwargs):

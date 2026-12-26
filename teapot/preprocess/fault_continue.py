@@ -30,12 +30,13 @@ from gtirb_rewriting._modify import make_modify_cache, split_block
 from teapot.preprocess.copy_section import SHF_ALLOC, SHT_PROGBITS, set_elf_section_properties
 
 MAGIC = 0x43465054  # "TPFC"
-VERSION = 2
+VERSION = 3
 HEADER_SIZE = 32
 SITE_ENTRY_SIZE = 32
 GEN_ENTRY_SIZE = 16
 # struct teapot_fc_site after its two PCs: displacement, kind, flags, base,
-# index, scale, addr0, addr1, dest0, dest1, size (offsets 8..21), writeback (22).
+# index, scale, addr0, addr1, dest0, dest1, size (offsets 8..21), writeback (22);
+# then the replay's slot (24) and whether that replay runs before the access (28).
 SITE_FIELDS = struct.Struct("<i10Bh")
 SECTION = "teapot_fault_continue"
 TABLE_SYMBOL = ".L__teapot_fault_continue"
@@ -82,6 +83,7 @@ class Site:
     displacement_expression: object = None
     number: int = 0        # input instruction number (copy order)
     slot: int = 0          # scratchpad byte offset of its replay's captured address (0: none)
+    replayed: bool = False # its replay runs before the access, not after it (the access ends its block)
 
 
 def _ordered_blocks(section):
@@ -521,15 +523,21 @@ def _anchor_points(module, points):
     return symbols
 
 
-def add_fault_continue_table(module, section, decoder, arch, abi, *, secret_indirect=False, slots=None):
+def add_fault_continue_table(module, section, decoder, arch, abi, *, secret_indirect=False, slots=None,
+                             replayed=()):
     """Build the section and return (table symbol, sites, gens), or None if no sites.
 
     slots ({input number: scratchpad offset}, from the transient DIFT replay) gives each site the
     slot of its captured address: a dropped store's label is dropped too, and a continued load's
-    replay reads memory label 0."""
+    replay reads memory label 0.
+
+    replayed (input numbers, from the same replay) are the accesses whose replay runs before them:
+    the runtime gives such a load its label directly and queues it for every other load."""
     sites, gens = collect_sites(module, section, decoder, arch, abi)
     for site in sites:
         site.slot = (slots or {}).get(site.number, 0)
+        # No slot: no replay of its own (Teapot follows no labels in this function), nothing to wait for.
+        site.replayed = site.number in replayed or not site.slot
     unmark_inputs(module)
     if not sites:
         return None
@@ -590,7 +598,7 @@ def add_fault_continue_table(module, section, decoder, arch, abi, *, secret_indi
         SITE_FIELDS.pack_into(contents, begin + 8, site.displacement, site.kind, flags,
                               site.base, site.index, site.scale, site.addr0, site.addr1,
                               site.dest0, site.dest1, site.size, site.writeback)
-        struct.pack_into("<I", contents, begin + 24, site.slot)
+        struct.pack_into("<IB", contents, begin + 24, site.slot, site.replayed)
         if site.displacement_expression is not None:
             expression = site.displacement_expression
             interval.symbolic_expressions[begin + 8] = gtirb.SymAddrConst(expression.offset, expression.symbol)
