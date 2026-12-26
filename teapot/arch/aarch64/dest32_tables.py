@@ -640,11 +640,12 @@ class _Recovery:
         (by induction over the jumps it takes)."""
         for dispatch, table, count in self.recovered:
             # Any other jump the lift could not resolve may enter the function anywhere, except an indirect
-            # tail call: its block frees the frame (`add sp, sp, #N` or `ldp x29, x30, [sp], #N`) first.
+            # tail call: its block frees the frame (`add sp, sp, #N` or `ldp x29, x30, [sp], #N`, N not 0) first.
             for block in self.members(self.function_of.get(dispatch)):
                 if (any(e.label.type == gtirb.Edge.Type.Branch and not e.label.direct and
                         isinstance(e.target, gtirb.ProxyBlock) for e in block.outgoing_edges) and
-                        not any(_word(i) & 0xff8003ff == 0x910003ff or _word(i) & 0xffc003e0 == 0xa8c003e0
+                        not any(_word(i) & 0xff8003ff == 0x910003ff and _word(i) & 0x3ffc00 or
+                                _word(i) & 0xffc003e0 == 0xa8c003e0 and _word(i) & 0x3f8000
                                 for i in self.decoded(block)[:-1])):
                     self.refuse(dispatch, f"the function has an unresolved indirect jump at {block.address:#x}")
             shape = self.dispatch(dispatch)

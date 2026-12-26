@@ -310,6 +310,20 @@ class Dest32PathTests(unittest.TestCase):
         with self.assertRaisesRegex(UnrecoverableJumpTable, "unresolved indirect jump at 0x102c"):
             self.recover(module)
 
+    def test_only_a_block_that_frees_its_frame_is_a_tail_call(self):
+        for release, tail_call in (("add sp, sp, #0x20", True), ("ldp x29, x30, [sp], #0x20", True),
+                                   ("add sp, sp, #0", False), ("ldp x29, x30, [sp], #0", False)):
+            spec, edges, table = self.loop_spec()
+            spec[3] = [release + "\nbr x0"]
+            edges = [e for e in edges if e[0] != 3] + [(3, None, BRANCH, False, False)]
+            module, _, _, _ = self.build(spec, edges, table)
+            with self.subTest(release):
+                if tail_call:
+                    self.recover(module)
+                else:
+                    with self.assertRaisesRegex(UnrecoverableJumpTable, "unresolved indirect jump"):
+                        self.recover(module)
+
     def page_fixture(self, offset):
         """x25 holds the page of .L_9010 from before the loop; case 0 loads through it with a number the lift
         left raw (it could not tie the LDR to its ADRP across the raw dispatch)."""
