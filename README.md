@@ -247,6 +247,10 @@ sysroot is left unchanged.
   frontend to obtain this check; an absent table is not an empty checked table.
   Unwinding through the temporary spill window is not supported. This does not
   fix raw printer-only GP relayout or add Teapot RV32 support.
+- DDisasm's `--riscv-spill-materialize-sha256 INPUT_SHA256` lets it choose the target of RV64 AUIPC pages that
+  are spilled or outlive their block; Teapot then prints the page as a relocated value. The option alone is no
+  proof that a target is right: use it only together with the exact check of the lift against the relocations
+  of a reference link.
 - Inserted code names the program's symbols in assembly text, which the
   rewriter resolves by name. Where symbols that resolve differently share a
   name (each translation unit's `.LC0`, its statics; or one place with another
