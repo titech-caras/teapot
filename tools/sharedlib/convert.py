@@ -1361,6 +1361,137 @@ def preserved_plain_word(module, item, address, size, value):
     return original == expected == bytes(interval.contents[offset:offset + size])
 
 
+def validate_spill_guess_warning(module, item, message):
+    """Private board gate: digest-scoped admission, with expression cross-checks."""
+    keyfile = os.environ.get('TEAPOT_RV_SPILL_GUESS_KEYS')
+    if not keyfile or item['sha256'] not in json.loads(Path(keyfile).read_text()):
+        reject('FRONTEND_POLICY', item['path'], 'spill guess digest is not enabled')
+    match = re.fullmatch(r'WARNING: guessed RISC-V spill pairing at 0x([0-9a-f]+)((?:; [^\n]+)+)', message)
+    if not match or item['machine'] != 'EM_RISCV':
+        reject('FRONTEND_DIAGNOSTIC', item['path'], 'malformed spill guess warning')
+    high = int(match[1], 16)
+    rows = []
+    for part in match[2].split('; ')[1:]:
+        row = re.fullmatch(r'slot CFA([+-][0-9]+), low 0x([0-9a-f]+) -> 0x([0-9a-f]+), overridden: ([^;\n]+)', part)
+        if not row:
+            reject('FRONTEND_DIAGNOSTIC', item['path'], 'malformed spill guess member')
+        rows.append(dict(slot=int(row[1]), low=int(row[2],16), target=int(row[3],16), reason=row[4]))
+    expressions = {interval.address + offset: expression for interval in module.byte_intervals
+                   if interval.address is not None for offset, expression in interval.symbolic_expressions.items()}
+    attrs = gtirb.SymbolicExpression.Attribute
+    def address(symbol):
+        return symbol.referent.address if symbol.referent is not None else symbol.value
+    def expression_at(ea, attribute):
+        found = [expressions[ea + offset] for offset in range(4) if ea + offset in expressions]
+        if (len(found) != 1 or not isinstance(found[0], gtirb.SymAddrConst)
+                or not {attrs.PCREL, attribute} <= found[0].attributes):
+            reject('FRONTEND_DIAGNOSTIC', item['path'], 'spill guess expression mismatch')
+        return found[0]
+    hi = expression_at(high, attrs.HI)
+    lows = {row['low'] for row in rows}
+    for row in rows:
+        lo = expression_at(row['low'], attrs.LO)
+        if (address(hi.symbol) + hi.offset != row['target']
+                or address(lo.symbol) != high or lo.offset != 0):
+            reject('FRONTEND_DIAGNOSTIC', item['path'], 'spill guess target mismatch')
+    anchored = {ea for ea, expression in expressions.items()
+                if isinstance(expression, gtirb.SymAddrConst) and attrs.LO in expression.attributes
+                and address(expression.symbol) == high}
+    if not lows or anchored != lows:
+        reject('FRONTEND_DIAGNOSTIC', item['path'], 'spill guess low-half inventory mismatch')
+    return dict(category='riscv-spill-pairing-guess', evidence='unproven heuristic',
+                input_sha256=item['sha256'], high=high, members=rows, diagnostic=message)
+
+
+def certain_page_target(module, high, target, lows):
+    """Does a listed low half use the page on the straight line behind the AUIPC, before anything writes its register?
+
+    Then its displacement, and so the target, is certain. Read from the lifted
+    bytes only, never from the text of the warning.
+    """
+    from capstone import CS_ARCH_RISCV, CS_MODE_RISCV64, CS_MODE_RISCVC, CS_OP_IMM, CS_OP_MEM, CS_OP_REG, Cs
+    blocks = list(module.code_blocks_on(high))
+    if len(blocks) != 1:
+        return False
+    interval = blocks[0].byte_interval
+    code = bytes(interval.contents[high - interval.address:][:4096])
+    word = int.from_bytes(code[:4], 'little')
+    if len(code) < 4 or word & 127 != 0x17:
+        return False
+    displacement = target - (high + (word & 0xfffff000) - ((word & 0x80000000) << 1))
+    decoder = Cs(CS_ARCH_RISCV, CS_MODE_RISCV64 | CS_MODE_RISCVC)
+    decoder.detail = True
+    page = next(decoder.disasm(code[:4], high)).op_str.split(',')[0]
+    for inst in decoder.disasm(code[4:], high + 4):
+        operands = inst.operands
+        registers = [inst.reg_name(op.reg) if op.type == CS_OP_REG else None for op in operands]
+        if inst.address in lows:
+            if any(op.mem.base and inst.reg_name(op.mem.base) == page and op.mem.disp == displacement
+                   for op in operands if op.type == CS_OP_MEM):
+                return True
+            if (inst.mnemonic == 'addi' and len(operands) == 3 and registers[1] == page
+                    and operands[2].type == CS_OP_IMM and operands[2].imm == displacement != 0):
+                return True
+        # Only a store reads its first operand; every other register write names it there.
+        written = registers[:1] == [page] and not re.fullmatch(r'(c\.)?f?s[bhwd](sp)?', inst.mnemonic)
+        if written or re.match(r'(c\.)?(j|b|ret|call|tail|e(call|break)|unimp|[msu]ret|wfi)', inst.mnemonic):
+            return False
+    return False
+
+
+def validate_materialized_page_warning(module, item, message):
+    """Private board gate for the frontend page-materialization opt-in."""
+    keyfile = os.environ.get('TEAPOT_RV_SPILL_GUESS_KEYS')
+    if not keyfile or item['sha256'] not in json.loads(Path(keyfile).read_text()):
+        reject('FRONTEND_POLICY', item['path'], 'page materialization digest is not enabled')
+    match = re.fullmatch(r'WARNING: materialized RISC-V AUIPC page at 0x([0-9a-f]+): target 0x([0-9a-f]+) '
+                         r'\(tier ([0-9])\), page 0x([0-9a-f]+) = \S+; lows((?: 0x[0-9a-f]+)+)(; ignored[^;]*)?; '
+                         r'replaces:.*', message)
+    pages = module.aux_data.get('riscvMaterializedPcrelPages')
+    if not match or item['machine'] != 'EM_RISCV' or pages is None:
+        reject('FRONTEND_DIAGNOSTIC', item['path'], 'malformed page materialization warning')
+    high, target = int(match[1], 16), int(match[2], 16)
+    lows = [int(low, 16) for low in match[5].split()]
+    attrs = gtirb.SymbolicExpression.Attribute
+    expressions = {interval.address + offset: expression for interval in module.byte_intervals
+                   if interval.address is not None for offset, expression in interval.symbolic_expressions.items()}
+    hi = expressions.get(high)
+    anchored = [ea for ea, expression in expressions.items()
+                if isinstance(expression, gtirb.SymAddrConst) and attrs.LO in expression.attributes
+                and expression.symbol.referent is not None and expression.symbol.referent.address == high]
+    got = isinstance(hi, gtirb.SymAddrConst) and hi.attributes == {attrs.GOT}
+    if (pages.data.get(high) != target or not isinstance(hi, gtirb.SymAddrConst)
+            or not (got or hi.attributes == {attrs.PCREL, attrs.HI})
+            or (not got and hi.symbol.referent.address + hi.offset != int(match[4], 16)) or anchored
+            or any(ea in expressions for ea in lows)):
+        reject('FRONTEND_DIAGNOSTIC', item['path'], 'page materialization expression mismatch')
+    # An ignored access adds another displacement. Within the target section the
+    # relocated page serves it, too. Outside it, the access must belong to another
+    # value: the target must be certain, because a linked AUIPC has one displacement,
+    # and nothing may name the completed address. Enforced here as well as in the
+    # frontend, so that an enabled digest cannot admit an unsafe old lift.
+    if match[6]:
+        ignored = re.fullmatch(r'; ignored((?: 0x[0-9a-f]+->0x[0-9a-f]+)+)', match[6])
+        if ignored is None:
+            reject('FRONTEND_DIAGNOSTIC', item['path'], 'malformed ignored page lows')
+        def sections_on(address):
+            return {section for section in module.sections for interval in section.byte_intervals
+                    if interval.address is not None
+                    and interval.address <= address < interval.address + interval.size}
+        target_sections = sections_on(target)
+        outside = {other for other in (int(x, 16) for x in re.findall(r'->0x([0-9a-f]+)', ignored[1]))
+                   if not target_sections.intersection(sections_on(other))}
+        if outside and not certain_page_target(module, high, target, lows):
+            reject('FRONTEND_DIAGNOSTIC', item['path'],
+                   'ignored low completes an address outside the target section')
+        if any(symbol.referent is not None and getattr(symbol.referent, 'address', None) in outside
+               and not symbol.at_end for symbol in module.symbols):
+            reject('FRONTEND_DIAGNOSTIC', item['path'],
+                   'ignored low completes a named address outside the target section')
+    return dict(category='riscv-page-materialization', evidence='unproven heuristic',
+                input_sha256=item['sha256'], high=high, target=target, lows=lows, diagnostic=message)
+
+
 def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_data_pointers=False):
     """Distinguish failed candidate decodes of proven data from lost instructions.
 
@@ -1392,6 +1523,12 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
         if 'WARNING' not in line:
             continue
         message = line[line.index('WARNING'):].strip()
+        if message.startswith('WARNING: guessed RISC-V spill pairing '):
+            accepted.append(validate_spill_guess_warning(module, item, message))
+            continue
+        if message.startswith('WARNING: materialized RISC-V AUIPC page '):
+            accepted.append(validate_materialized_page_warning(module, item, message))
+            continue
         if line.startswith('WARNING: unresolved RISC-V AUIPC pair '):
             if auipc_proofs is None:
                 auipc_proofs = gcc_rv_auipc_proofs(module, item, diagnostics)

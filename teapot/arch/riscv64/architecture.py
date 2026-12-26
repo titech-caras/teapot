@@ -41,7 +41,12 @@ class RISCV64Architecture(
         from teapot.passes.preprocessing.normalize_riscv64_gp_references_pass import (
             NormalizeRISCV64GPReferencesPass,
         )
-        return [NormalizeRISCV64GPReferencesPass(decoder, reg_manager, self)]
+        from teapot.passes.preprocessing.riscv64_materialize_pages_pass import (
+            RISCV64MaterializePagesPass,
+        )
+        # First: the GP pass refuses any materialized page this pass leaves.
+        return [RISCV64MaterializePagesPass(decoder, self),
+                NormalizeRISCV64GPReferencesPass(decoder, reg_manager, self)]
 
     def transient_pad_passes(self, transient_section, decoder, state):
         from teapot.passes.preprocessing.riscv64_local_pcrel_pass import RISCV64LocalPcrelPass
