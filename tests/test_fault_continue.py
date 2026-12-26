@@ -266,7 +266,7 @@ struct teapot_shadow_range teapot_shadow_registry[TEAPOT_SHADOW_REGISTRY_CAPACIT
 uint64_t teapot_shadow_registry_count, teapot_shadow_mapping_ready;
 
 static unsigned char area[512];
-static int initialized, replayed;
+static int initialized, no_replay;
 
 static void relative(int32_t *field, uintptr_t value) {
     *field = (int32_t)(value - (uintptr_t)field);
@@ -283,7 +283,7 @@ static struct teapot_fc_site *setup(uintptr_t access, uintptr_t after, int kind,
     s->kind = kind; s->flags = TEAPOT_FC_ADDR0|TEAPOT_FC_ADDR1|TEAPOT_FC_CHECKED;
     s->base = 1; s->index = 2; s->scale = 1; s->addr0 = 1; s->addr1 = 2;
     s->dest0 = 0; s->dest1 = TEAPOT_FC_DEST_NONE; s->size = 16; s->slot = 64;
-    s->replayed = replayed;
+    if (no_replay) s->slot = 0;
     struct teapot_fc_gen *g = (void *)(area + 64);
     relative(&g->begin_pc, gen_begin); relative(&g->end_pc, gen_end); g->site = 0;
     g->flags = gen_flags;
@@ -375,13 +375,13 @@ int main(void) {
     assert(zero != 0 && zero % 128 == 0);
     for (int i = 0; i < 128; i++)
         assert(((const unsigned char *)zero)[i] == 0);
-    /* A load that ends its block: the replay has run, so the label is written
-     * at once and nothing is left in the queue for a later block. */
-    replayed = 1;
+    /* A load without a replay (labels are not followed in its function): the
+     * label is written at once and nothing is left in the queue. */
+    no_replay = 1;
     assert(fault(TEAPOT_FC_KIND_LOAD, 0, access, SEGV_MAPERR, &uc));
     assert(dift_reg_tags[0] == (TAG_ATTACKER | TAG_SECRET) && dift_reg_queued_tags[0] == 0);
     assert(dift_reg_queue_pending[0] == 0);
-    replayed = 0;
+    no_replay = 0;
     /* Store at its access: dropped with both of its log entries, the older kept. */
     assert(fault(TEAPOT_FC_KIND_STORE, 0, access, SEGV_ACCERR, &uc));
     assert(uc.uc_mcontext.gregs[REG_RIP] == (greg_t)after);

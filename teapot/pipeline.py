@@ -224,7 +224,6 @@ class TeapotPipeline:
         self.fault_training_threshold = fault_training_threshold
         # --fault-continue: {input number: capture slot of a store's address} (lazy_dift).
         self.fault_continue_slots = {}
-        self.fault_continue_replayed = set()
         # The libcheckpoint archive this rewrite will be linked with, as
         # teapot.runtime_contract.load_runtime_contract read it.
         self.runtime_contract = runtime_contract
@@ -473,7 +472,7 @@ class TeapotPipeline:
             result = add_fault_continue_table(
                 self.module, self.transient_section, self.decoder, self.arch, self.abi,
                 secret_indirect=self.options.enable_fault_continue_secret_indirect,
-                slots=self.fault_continue_slots, replayed=self.fault_continue_replayed)
+                slots=self.fault_continue_slots)
             if result is not None:
                 fault_continue_table, site_count, gen_count = result
                 print(f"[teapot] fault-continue sites: {site_count} ({gen_count} instrumentation)",
@@ -980,7 +979,6 @@ class TeapotPipeline:
                 immediate=self.options.eager_transient_dift)
             if self.options.enable_fault_continue:
                 replay.fault_continue_slots = self.fault_continue_slots
-                replay.fault_continue_replayed = self.fault_continue_replayed
             pass_manager.add(replay)
         else:
             for policy in (memory_policy, port_policy, *extra_policies):

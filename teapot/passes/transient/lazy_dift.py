@@ -56,9 +56,6 @@ class TransientDiftReplayMixin:
     # replay writes the label there instead of the store's shadow, and a continued load's slot at a
     # zeroed dummy, so its replay reads memory label 0 instead of the faulting address's shadow.
     fault_continue_slots = None
-    # The input instructions whose own effect is replayed BEFORE them (they end their block, or
-    # --eager-transient-dift): a continued load's label must then not wait for a replay.
-    fault_continue_replayed = None
     _fc_operands = ()   # the memory operands the instruction being built reads or writes (_build_dift_patch)
 
     def _load_scratchpad_addr(self, capture_operands, block, inst, inst_offset, mem_operand, *,
@@ -330,12 +327,13 @@ class TransientDiftReplayMixin:
             TextDiftLLVMBase.visit_inst(self, inst, inst_idx, inst_offset,
                                        block, function, live_registers)
         if self.immediate or inst_idx == len(self._current_instructions) - 1:
-            if self.fault_continue_replayed is not None and any(
-                    effect.instruction == inst_idx for effect in self.effects):
-                from teapot.preprocess.fault_continue import input_number
-                number = input_number(block, inst_offset)
-                if number is not None:
-                    self.fault_continue_replayed.add(number)
+            if (self.fault_continue_slots is not None and self.effects
+                    and self.effects[-1].instruction == inst_idx and not self.effects[-1].memory
+                    and self.arch.memory_operand(inst) is not None
+                    and not self.arch.is_control_transfer_instruction(inst)):
+                # The handler of a failing load decides what its replay reads (memory label 0), so the
+                # replay of a load that ends its block follows it here, before the block ends.
+                inst_idx, inst_offset = inst_idx + 1, inst_offset + inst.size
             self._flush_dift(block, function, inst_idx, inst_offset)
 
     def _build_dift_patch(self, block, inst, inst_offset, regs_read, regs_write, **kwargs):

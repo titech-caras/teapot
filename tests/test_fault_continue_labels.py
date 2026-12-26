@@ -1,8 +1,9 @@
 """The label of a continued load, end to end: instrumented fixtures, the real signal handler.
 
 A faulting transient load completes with 0, and its DIFT label is written while the replay of
-its batch may still be pending.  That replay also holds instructions in front of the load, which
-read the destination's OLD label; a load that ends its block has its replay behind it.  Each
+its batch is still pending.  That replay also holds instructions in front of the load, which
+read the destination's OLD label.  The bad address itself has a label in shadow memory, which no
+result may contain: the load read nothing.  Each
 function below is called straight in its transient copy with a bad pointer (attacker label),
 runs to an instruction that rolls back, and leaves its labels in dift_reg_tags.
 """
@@ -27,6 +28,7 @@ RUNTIME = Path(os.environ.get("LIBCHECKPOINT", Path(__file__).resolve().parents[
 #  pair: copy = p; p = *p; use = p; and the block ends later.  p comes from the caller: a label made
 #        in the same block would be forwarded inside the replay and hide a wrong order.
 #  ends: p = *bad ends its block; the next one copies p, overwrites it, loads through the good pointer.
+#  same: p = *p ends its block. The label of the address must be the one from before the load.
 #  both: a pair load (AArch64): both registers are loaded.
 #  lane: a load of one vector lane (AArch64): the pointer is not loaded and stays 0x10. With any
 #        other value the second load fails as well, and two loads are counted.
@@ -37,6 +39,7 @@ X64 = r'''
 .type fixture_main,@function
 fixture_main: call pair
     call ends
+    call same
     ret
 .size fixture_main,.-fixture_main
 .globl pair
@@ -61,6 +64,17 @@ ends: mov r10d, 1
     lfence
     ret
 .size ends,.-ends
+.globl same
+.type same,@function
+same: mov r10d, 1
+    mov rdi, [rdi]
+2:  mov rcx, rdi
+    jmp 3f
+3:  dec r10d
+    jne 2b
+    lfence
+    ret
+.size same,.-same
 .section .note.GNU-stack,"",@progbits
 '''
 AARCH64 = r'''
@@ -70,6 +84,7 @@ AARCH64 = r'''
 fixture_main: stp x29, x30, [sp, #-16]!
     bl pair
     bl ends
+    bl same
     bl both
     bl lane
     ldp x29, x30, [sp], #16
@@ -97,6 +112,17 @@ ends: mov w12, #1
     dsb sy
     ret
 .size ends,.-ends
+.globl same
+.type same,@function
+same: mov w12, #1
+    ldr x0, [x0]
+2:  mov x10, x0
+    b 3f
+3:  subs w12, w12, #1
+    b.ne 2b
+    dsb sy
+    ret
+.size same,.-same
 .globl both
 .type both,@function
 both: mov x14, x0
@@ -128,6 +154,7 @@ fixture_main: addi sp, sp, -16
     sd ra, 8(sp)
     call pair
     call ends
+    call same
     ld ra, 8(sp)
     addi sp, sp, 16
     ret
@@ -154,6 +181,17 @@ ends: li t6, 1
     fence
     ret
 .size ends,.-ends
+.globl same
+.type same,@function
+same: li t6, 1
+    ld a0, 0(a0)
+2:  mv t4, a0
+    j 3f
+3:  addi t6, t6, -1
+    bnez t6, 2b
+    fence
+    ret
+.size same,.-same
 .section .note.GNU-stack,"",@progbits
 '''
 A, S = 1, 2     # TAG_ATTACKER, TAG_SECRET
@@ -161,16 +199,19 @@ A, S = 1, 2     # TAG_ATTACKER, TAG_SECRET
 CASES = {
     "x64": ("gcc", None, X64, (5, 4, 3), {
         "pair": {2: ("copy of the old pointer", A), 5: ("loaded value", A | S), 8: ("its use", A | S)},
-        "ends": {2: ("use in the next block", A | S), 0: ("overwritten", 0), 8: ("other load", 0)}}),
+        "ends": {2: ("use in the next block", A | S), 0: ("overwritten", 0), 8: ("other load", 0)},
+        "same": {5: ("loaded value", A | S), 2: ("its copy", A | S)}}),
     "aarch64": ("aarch64-linux-gnu-gcc", "qemu-aarch64", AARCH64, (0, 1, 2), {
         "pair": {10: ("copy of the old pointer", A), 0: ("loaded value", A | S), 11: ("its use", A | S)},
         "ends": {10: ("use in the next block", A | S), 9: ("overwritten", 0), 11: ("other load", 0)},
+        "same": {0: ("loaded value", A | S), 10: ("its copy", A | S)},
         "both": {14: ("copy of the old pointer", A), 9: ("first register", A | S),
                  0: ("second register", A | S), 10: ("its use", A | S)},
         "lane": {0: ("the pointer", A), 11: ("its copy", A)}}),
     "riscv64": ("riscv64-linux-gnu-gcc", "qemu-riscv64", RISCV64, (10, 11, 12), {
         "pair": {29: ("copy of the old pointer", A), 10: ("loaded value", A | S), 30: ("its use", A | S)},
-        "ends": {29: ("use in the next block", A | S), 28: ("overwritten", 0), 30: ("other load", 0)}}),
+        "ends": {29: ("use in the next block", A | S), 28: ("overwritten", 0), 30: ("other load", 0)},
+        "same": {10: ("loaded value", A | S), 29: ("its copy", A | S)}}),
 }
 HARNESS = r'''
 #define _GNU_SOURCE
@@ -217,6 +258,9 @@ static void handler(int sig, siginfo_t *info, void *uc) {
 static unsigned char stack[65536] __attribute__((aligned(16)));
 static void body(void) {
     static long good = 7;
+    char *shadow = (char *)((0x10 ^ (uintptr_t)DIFT_XOR_MASK) & ~(uintptr_t)4095);
+    if (mmap(shadow, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != shadow) exit(6);
+    memset(shadow, 4, 4096);    /* the bad address 0x10 and its neighbours: TAG_ATTACKER_INDIRECT */
 #define FUNCTION(name) \
     memset(dift_reg_tags, 0, sizeof(dift_reg_tags)); memset(dift_reg_queued_tags, 0, sizeof(dift_reg_queued_tags)); \
     memset(dift_reg_queue_pending, 0, sizeof(dift_reg_queue_pending)); dift_reg_tags[BAD_ID] = TAG_ATTACKER; \
