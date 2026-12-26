@@ -53,6 +53,18 @@ class ValueTranslationTests(unittest.TestCase):
                 dispatch, = plan.dispatches
                 self.assertEqual((dispatch.signed, dispatch.width, dispatch.count), (signed, 1, 256))
 
+    def test_a_field_that_no_translated_dispatch_reads_stays(self):
+        module, block, data = self.fixture()
+        other = next(module.symbols_named('loop_case1'))  # the translated dispatch counts from loop_case0
+        data.symbolic_expressions[2] = unowned = gtirb.SymAddrAddr(4, 0, other, other)
+        sizes = module.aux_data['symbolicExpressionSizes'].data
+        sizes[gtirb.Offset(data, 2)] = 1
+        plan = ValueTranslation()
+        plan.plan(module)
+        self.assertEqual(len(plan.dispatches), 1)
+        self.assertEqual(data.symbolic_expressions, {2: unowned})
+        self.assertEqual(sizes[gtirb.Offset(data, 2)], 1)
+
     def test_list_names_original_addresses_and_one_stop(self):
         module, _, _ = self.fixture()
         plan = ValueTranslation()

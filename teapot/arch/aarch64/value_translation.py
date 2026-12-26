@@ -209,13 +209,16 @@ class ValueTranslation:
         That can be too far, which only adds pads.
         """
         sizes = module.aux_data['symbolicExpressionSizes'].data
+        translated = {(d.base, d.width) for d in self.dispatches}
         fields = defaultdict(set)
         for interval in module.byte_intervals:
             for pos, expr in list(interval.symbolic_expressions.items()):
                 width = sizes.get(gtirb.Offset(interval, pos))
-                if isinstance(expr, gtirb.SymAddrAddr) and expr.scale == 4 and width in (1, 2):
+                if (isinstance(expr, gtirb.SymAddrAddr) and expr.scale == 4
+                        and (symbol_address(expr.symbol2), width) in translated):
                     fields[symbol_address(expr.symbol2), width].add(interval.address + pos)
-                    # Only the lift's reading of the bytes goes; the bytes are original.
+                    # Only the lift's reading of the bytes goes; the bytes are original. A field that no
+                    # translated dispatch reads stays: its value must follow the code.
                     del interval.symbolic_expressions[pos], sizes[gtirb.Offset(interval, pos)]
         starts = self.debug_starts = {d.add: self._table_starts(d) for d in self.dispatches}
         labels = sorted(set().union(*starts.values()) | {
