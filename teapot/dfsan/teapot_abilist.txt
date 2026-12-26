@@ -15,6 +15,9 @@ fun:fgets=custom
 fun:getc=custom
 fun:fgetc=custom
 fun:getchar=custom
+fun:__read_chk=custom
+fun:__fread_chk=custom
+fun:__fgets_chk=custom
 
 # DFSan's own allocator clears and moves the shadow; Teapot's wrappers do it.
 fun:malloc=custom
@@ -26,6 +29,16 @@ fun:atoi=custom
 fun:__memcpy_chk=custom
 fun:__memset_chk=custom
 fun:__strncat_chk=custom
+fun:__memmove_chk=custom
+fun:__strcpy_chk=custom
+fun:__strncpy_chk=custom
+fun:__strcat_chk=custom
+fun:__stpcpy_chk=custom
+fun:__wmemmove_chk=custom
+fun:stpcpy=custom
+fun:strndup=custom
+fun:strlcat=custom
+fun:wmemmove=custom
 fun:inflate=custom
 fun:inflateInit_=custom
 fun:inflateInit2_=custom

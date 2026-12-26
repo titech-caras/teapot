@@ -112,6 +112,14 @@ class RuntimeExportTests(unittest.TestCase):
         # A symbol without a size has a trailing space in GNU nm's real output.
         self.assertEqual(parse_nm("a.a[b.S.o]: hidden T c \na.a[c.o]: weak W 0 8\n"), {"hidden", "weak"})
 
+    def test_only_the_wrapped_glibc_functions_may_be_interposed(self):
+        for name in ("__fread_chk@GLIBC_2.7", "__strncpy_chk@GLIBC_2.3.4", "strlcat@GLIBC_2.38"):
+            check_exports(parse_nm(f"a.a[b.o]: {name} T 0 8\n"), load_manifest())
+            self.assertNotIn(name.split("@")[0], runtime_owned_names())  # programs import it
+        for name in ("__fread_chk@OTHER_2.7", "fread@GLIBC_2.2.5", "__fread_chk@", "strncpy@GLIBC_2.2.5"):
+            with self.subTest(name=name), self.assertRaises(RuntimeExportError):
+                parse_nm(f"a.a[b.o]: {name} T 0 8\n")
+
     def test_each_fault_export_missing_from_manifest_is_a_failure(self):
         manifest = load_manifest()
         for name in runtime_owned_names():

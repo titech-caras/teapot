@@ -17,6 +17,11 @@ CAPTURE_FORMAT = "gnu-nm-posix-defined-global-v1"
 SYMBOL = re.compile(r"[A-Za-z_.$][A-Za-z0-9_.$]*\Z")
 ANCHOR = re.compile(r"__libcheckpoint_contract_v2_[0-9a-f]{16}(?:_hashed)?\Z")
 FAMILIES = ["contract-anchor-v2"]
+# glibc's fortified input functions and unwrapped copies, which the runtime takes
+# over under their versioned names. Programs import them, so these names are not
+# reserved.
+INTERPOSED = re.compile(r"(?:__(?:fgets|fread|read|memmove|strcpy|strncpy|strcat|stpcpy|wmemmove)_chk|"
+                        r"stpcpy|strndup|strlcat|wmemmove)@GLIBC_[0-9.]+\Z")
 NM_LINE = re.compile(r"(.+\[[^\[\]\r\n]+\]): (\S+) ([A-Za-z?]) ([0-9a-fA-F]+)(?: ([0-9a-fA-F]+))? *\Z")
 # GNU nm: global definitions, including weak objects/functions, unique globals
 # and IFUNCs. Undefined U/w/v, local symbols and unknown types are never accepted.
@@ -65,7 +70,8 @@ def parse_nm(output):
     symbols = set()
     for line in output.splitlines():
         match = NM_LINE.fullmatch(line)
-        if match is None or match[3] not in DEFINED_GLOBAL_TYPES or not SYMBOL.fullmatch(match[2]):
+        if match is None or match[3] not in DEFINED_GLOBAL_TYPES or not (
+                SYMBOL.fullmatch(match[2]) or INTERPOSED.fullmatch(match[2])):
             raise RuntimeExportError(f"unsupported defined-global nm record: {line!r}")
         symbols.add(match[2])
     if not symbols:
@@ -95,7 +101,8 @@ def check_exports(symbols, manifest):
     # The fingerprint varies with user-selected ABI/layout configuration. The
     # only permitted family is this exact known anchor shape; Teapot reserves
     # the namespace independently with its existing generated-name rule.
-    missing = sorted(name for name in symbols if name not in manifest["symbols"] and not ANCHOR.fullmatch(name))
+    missing = sorted(name for name in symbols if name not in manifest["symbols"] and
+                     not ANCHOR.fullmatch(name) and not INTERPOSED.fullmatch(name))
     if missing:
         raise RuntimeExportError("runtime exports missing from reserved manifest: " + ", ".join(missing))
 
