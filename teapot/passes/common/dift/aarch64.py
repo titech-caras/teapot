@@ -3,6 +3,7 @@ from typing import Set, Tuple
 from capstone import CS_OP_MEM, CS_OP_REG
 from gtirb_rewriting.assembly import Register
 
+from teapot.arch.aarch64.operands import aarch64_base_register_writeback, aarch64_is_simd_structure_mnemonic
 from teapot.passes.common.dift.base import DiftMemoryElement, DiftPassBase
 
 
@@ -16,6 +17,11 @@ class AArch64DiftOperandHelpers(DiftPassBase):
         if mem_operand is None:
             return ()
         mnemonic = inst.mnemonic.lower()
+        if self._vector_transfer(inst):
+            # The data are in vector registers, which have no tag. Without an update of the base the
+            # aggregate rule is right: it finds no register to write, and a store's only tag is the address's.
+            return ((DiftMemoryElement(None, 0, self.arch.mem_operand_size(inst, mem_operand)),)
+                    if aarch64_base_register_writeback(inst) else ())
         pair = mnemonic.startswith(self._PAIR_LOAD_PREFIXES + self._PAIR_STORE_PREFIXES)
         if not pair and not (inst.writeback and mnemonic.startswith(("ldr", "str"))):
             return ()
@@ -49,3 +55,19 @@ class AArch64DiftOperandHelpers(DiftPassBase):
                 break
 
         return tuple(accesses) if len(accesses) == count else ()
+
+    def _vector_transfer(self, inst) -> bool:
+        """A structure form, or a pair of vector registers (one vector register is an ordinary element)."""
+        mnemonic = inst.mnemonic.lower()
+        return aarch64_is_simd_structure_mnemonic(mnemonic) or (
+            mnemonic.startswith(self._PAIR_LOAD_PREFIXES + self._PAIR_STORE_PREFIXES)
+            and inst.reg_name(inst.operands[0].reg)[0] in "sdq")
+
+    def _base_increment_registers(self, inst) -> Set[Register]:
+        # `ld1 {v0.16b}, [x1], x2`: the register behind the memory operand is added to the base.
+        operands = inst.operands
+        if (not aarch64_is_simd_structure_mnemonic(inst.mnemonic) or not aarch64_base_register_writeback(inst)
+                or operands[-1].type != CS_OP_REG):
+            return set()
+        register = self.arch.register_from_name(self.reg_manager.abi, inst.reg_name(operands[-1].reg))
+        return self._filter_ignored_registers({register} - {None})
