@@ -487,6 +487,11 @@ attributes #0 = {{ "no-builtins" }}
                         self._load(self.TAG_TYPE, tag), mem_addr, element.offset, element.size)
 
             loaded_registers = {element.register for element in read_elements}
+            increments = self._base_increment_registers(inst)
+            if increments:
+                self._store(self.TAG_TYPE, address_tag, tag)
+                self._or_register_tags_into_tag(tag, increments)
+                address_tag = self._load(self.TAG_TYPE, tag)
             for reg in self._ordered_registers(regs_write - loaded_registers):
                 self._store(self.TAG_TYPE, address_tag, self._build_gep(
                     self.TAG_TYPE, "dift_reg_tags", self.arch.dift_register_id(reg),

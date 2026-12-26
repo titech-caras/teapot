@@ -64,6 +64,11 @@ _ATOMIC_RMW_MNEMONIC_PREFIXES = (
 )
 
 
+def aarch64_is_simd_structure_mnemonic(mnemonic: str) -> bool:
+    """``ld1`` to ``ld4``, ``ld1r`` to ``ld4r`` and ``st1`` to ``st4``."""
+    return mnemonic.lower().startswith(("ld1", "ld2", "ld3", "ld4", "st1", "st2", "st3", "st4"))
+
+
 def aarch64_base_register_writeback(inst) -> bool:
     """Whether a pre- or post-indexed access updates its memory operand's base register.
 
@@ -216,11 +221,7 @@ class AArch64OperandMixin:
     @staticmethod
     def aarch64_structure_mem_operand_size(inst: CsInsn) -> int:
         mnemonic = inst.mnemonic.lower()
-        structure_prefixes = (
-            "ld1", "ld2", "ld3", "ld4",
-            "st1", "st2", "st3", "st4",
-        )
-        if not mnemonic.startswith(structure_prefixes):
+        if not aarch64_is_simd_structure_mnemonic(mnemonic):
             return 0
 
         replicate_load = mnemonic.startswith(("ld1r", "ld2r", "ld3r", "ld4r"))

@@ -89,3 +89,7 @@ class DiftPassBase(ArchSpecificPassMixin, InstVisitorPassMixin):
     def _memory_elements(self, inst, registers: Set[Register], mem_operand) -> Tuple[DiftMemoryElement, ...]:
         """Independent transfers, or empty for the aggregate instruction rule."""
         return ()
+
+    def _base_increment_registers(self, inst) -> Set[Register]:
+        """Registers that independent transfers add to the base; the address does not contain them."""
+        return set()

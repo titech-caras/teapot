@@ -5,7 +5,9 @@ from capstone import CS_OP_MEM, CS_OP_REG
 from teapot.arch.aarch64.operands import (
     aarch64_atomic_read_operand_indices,
     aarch64_atomic_written_operand_indices,
+    aarch64_base_register_writeback,
     aarch64_is_atomic_rmw_mnemonic,
+    aarch64_is_simd_structure_mnemonic,
     aarch64_register_alias,
     aarch64_x_register_name,
 )
@@ -31,6 +33,11 @@ class AArch64RegisterMixin:
                 return self._fallback_atomic_read_registers(abi, inst)
             if acc_type == 1:
                 return self._fallback_atomic_written_registers(abi, inst)
+        # It also lists the base of a one-lane load (`ld1 {v0.h}[3], [x1]`) as written. The data
+        # of the SIMD structure forms go to vector registers; only a post-index updates the base.
+        if (acc_type == 1 and aarch64_is_simd_structure_mnemonic(inst.mnemonic)
+                and not aarch64_base_register_writeback(inst)):
+            return set()
         return super().access_registers(abi, inst, acc_type)
 
     @staticmethod
