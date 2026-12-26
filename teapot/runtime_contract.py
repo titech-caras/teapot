@@ -68,7 +68,9 @@ CAPABILITIES = ("nested", "aarch64_bti_pac", "dift_runtime", "x64_vector_full", 
 # required only when the new mode key is present; all fault ABI checks remain.
 SHADOW_MAPPING_ABI = {"shadow_registry.capacity": 64, "shadow_registry.entry_size": 24,
                       "shadow_registry.start_offset": 0, "shadow_registry.end_offset": 8,
-                      "shadow_registry.rw_offset": 16, "memlog.capacity": 1048576}
+                      "shadow_registry.rw_offset": 16, "memlog.capacity": 1048576,
+                      # runtime_contract.h: which side labels library calls. An older runtime lacks the field.
+                      "dift.library_label_rules": 2}
 # The capability each x64 vector state needs: a runtime with a forced, smaller
 # TEAPOT_X64_VECTOR_STATE ignores the state the rewrite asks for.
 _X64_VECTOR_CAPABILITY = {"auto": "x64_vector_full", "full": "x64_vector_full", "avx": "x64_vector_avx",
