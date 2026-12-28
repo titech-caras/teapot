@@ -8,7 +8,7 @@ import unittest
 from elftools.elf.elffile import ELFFile
 from elftools.dwarf.callframe import FDE
 
-from tools.sharedlib import convert
+from teapot.components import convert
 
 
 class ExecutableExceptionsTests(unittest.TestCase):

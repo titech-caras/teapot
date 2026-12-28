@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from elftools.elf.elffile import ELFFile
-from experiments.reusable_libraries.rewrite_components import component_layout
+from teapot.components.driver import component_layout
 
 
 ASSEMBLER = shutil.which('aarch64-linux-gnu-as')

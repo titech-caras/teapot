@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from tools.sharedlib import convert
+from teapot.components import convert
 
 
 class NonlocalJumpTests(unittest.TestCase):

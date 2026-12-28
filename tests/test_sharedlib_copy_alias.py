@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from elftools.elf.elffile import ELFFile
-from tools.sharedlib import convert
+from teapot.components import convert
 
 class CopyAliasTest(unittest.TestCase):
     def test_environ_copy_alias_survives_link_and_loader(self):

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import gtirb
 
-from tools.sharedlib import convert as converter
+from teapot.components import convert as converter
 
 
 class UnusedSymbolDiagnosticsTests(unittest.TestCase):

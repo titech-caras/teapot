@@ -11,7 +11,7 @@ it: name it as a symbol of that data plus a delta, as GCC does.
 
 The skipped sections are a property of the print command, so the component
 driver, which owns that command, applies this before the rewrite
-(experiments/reusable_libraries/rewrite_components.py) and refuses a component
+(teapot/components/driver.py) and refuses a component
 that still has such a reference after it.
 """
 import gtirb
@@ -190,7 +190,7 @@ def skipped_anchor_sites(module, decoder, arch):
 def owning_block(module, address, base, uses, facts, compared_end_pointers=False):
     """The data block of the lowest access through a base whose accesses are all in one printed data section.
 
-    Opt-in rule (compared_end_pointers; rewrite_components --riscv64-compared-end-pointers, default
+    Opt-in rule (compared_end_pointers; teapot.components --riscv64-compared-end-pointers, default
     off): a base with no access that is only ever compared, as a loop end (GCC libarchive: one past
     `acl_posix_perm_map`, the last .rodata object), is owned by the one printed data block ending exactly at it that
     a PC-relative HI names in the base's function or in the code walked while the base is live."""

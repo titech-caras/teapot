@@ -3,7 +3,7 @@ from pathlib import Path
 
 import gtirb
 
-from tools.sharedlib import convert as converter
+from teapot.components import convert as converter
 
 
 def lift_record(directory, item, policy=False, diagnostics='', module=None):

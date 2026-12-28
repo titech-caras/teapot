@@ -18,7 +18,7 @@
 | `--no-fault-continue` | | By default, a load that faults on a wrong path gives 0 and the path goes on; a store that faults is dropped. With this option, a fault ends the wrong path. |
 | `--fault-continue-secret-indirect` | off | The 0 of a load that faults gets label 8 if the address came from a value with label 4. |
 | `--no-transient-store-guard` | | By default, a wrong path ends before it writes into the runtime's own data. This option leaves out the check of every store. |
-| `--target-identification software\|aarch64-bti-pac` | `software` | How targets of indirect jumps are recognized on wrong paths. `aarch64-bti-pac` uses the CPU's BTI and PAC, see [BTI.md](../experiments/hardware_targets/BTI.md). |
+| `--target-identification software\|aarch64-bti-pac` | `software` | How targets of indirect jumps are recognized on wrong paths. `aarch64-bti-pac` uses the CPU's BTI and PAC, see [bti-pac.md](bti-pac.md). |
 | `--adaptive-fault-precheck` | off | Loads that often fault on wrong paths get a check in front, which is faster than the fault, see [adaptive-prechecks.md](adaptive-prechecks.md). A fault then ends the wrong path. |
 
 ## Output

@@ -11,7 +11,7 @@ from elftools.dwarf.callframe import FDE
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
-from tools.sharedlib import convert
+from teapot.components import convert
 
 AS, LD = 'riscv64-linux-gnu-as', 'riscv64-linux-gnu-ld'
 

@@ -16,7 +16,7 @@ from gtirb_rewriting import PassManager
 from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import (
     NormalizeAArch64GotAnchorsPass, record_got_relocations,
 )
-from tools.sharedlib.convert import inspect
+from teapot.components.convert import inspect
 
 TOOLS = ("aarch64-linux-gnu-gcc", "ddisasm", "gtirb-pprinter", "qemu-aarch64", "ld.lld")
 

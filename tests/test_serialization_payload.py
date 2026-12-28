@@ -120,7 +120,7 @@ class SymbolStreamTests(unittest.TestCase):
    for stream in (False,True):
     ir=symbol_fixture();work=Path(td)/str(stream);work.mkdir()
     compact,se=save_pprinter_input(ir,work/'test.gtirb',max_estimated_bytes=0,max_protobuf_bytes=0,stream_symbols=stream)
-    r=subprocess.run([sys.executable,str(tree/'tools/sharedlib/pprinter_payload.py'),'--ir',str(compact),'--',str(checker),str(compact)],capture_output=True,text=True)
+    r=subprocess.run([sys.executable,str(tree/'teapot/components/printer_payload.py'),'--ir',str(compact),'--',str(checker),str(compact)],capture_output=True,text=True)
     self.assertEqual(r.returncode,0,r.stderr);outputs.append(r.stdout)
   self.assertEqual(outputs[0],outputs[1]);self.assertEqual(outputs[0].count(' ref '),4);self.assertIn('absolute 0 value 4660',outputs[0]);self.assertIn('a_end 1 ref 4112',outputs[0])
 

@@ -1,6 +1,6 @@
 # A program together with its libraries
 
-Teapot simulates and checks only code that it has rewritten. `rewrite_components.py` rewrites a program and the shared libraries that you select, each into its own object file, and prepares one link of all of them. Then reports come from the libraries, too, wrong paths continue across calls between the parts, and labels follow the input into the libraries.
+Teapot simulates and checks only code that it has rewritten. `python3 -m teapot.components` rewrites a program and the shared libraries that you select, each into its own object file, and prepares one link of all of them. Then reports come from the libraries, too, wrong paths continue across calls between the parts, and labels follow the input into the libraries.
 
 Each rewritten part is kept in a cache. The next program that uses the same libraries only needs its own rewrite.
 
@@ -8,7 +8,7 @@ The result is one non-PIE executable. A rewritten library cannot be loaded on it
 
 ## Example (x86-64)
 
-This continues the example of the [README](../../README.md), in the container: `TEAPOT` is set, and `/tmp/demo` holds `runtime` and `input`. Here the gadget is in a library:
+This continues the example of the [README](../README.md), in the container: `TEAPOT` is set, and `/tmp/demo` holds `runtime` and `input`. Here the gadget is in a library:
 
 <!-- run: x64 -->
 ```shell
@@ -42,15 +42,14 @@ Rewrite both, link the parts, check the link and run the program:
 
 <!-- run: x64 -->
 ```shell
-python3 $TEAPOT/experiments/reusable_libraries/rewrite_components.py \
+python3 -m teapot.components \
     --executable app --select libtable.so \
     --external /lib/x86_64-linux-gnu/libc.so.6 --external /lib64/ld-linux-x86-64.so.2 \
     --runtime-contract runtime/libcheckpoint.contract.json --cache cache --out parts \
     --ddisasm ddisasm --pprinter gtirb-pprinter \
-    --teapot $TEAPOT --converter $TEAPOT/tools/sharedlib/convert.py \
     --rewriting $(python3 -c 'import gtirb_rewriting; print(gtirb_rewriting.__path__[0])')
 gcc -fuse-ld=lld -no-pie -nostartfiles -Wl,-T,parts/layout.ld -o app.inst parts/*.o -Lruntime -lcheckpoint -lasan
-PYTHONPATH=$TEAPOT python3 -m tools.sharedlib.validate_linked --inputs parts/inputs.json app.inst
+python3 -m teapot.components.validate_linked --inputs parts/inputs.json app.inst
 ./app.inst input
 ```
 
@@ -70,7 +69,7 @@ The addresses belong to `look__teapot__`, the copy of the library function for w
 - `validate_linked` prints nothing if the link is right. Run it in the folder in which you ran the driver.
 - A second program with the same `--cache` prints `"cache_hits": 1`: the library comes from the cache.
 
-The program must not be position-independent (`-no-pie`), and neither the program nor the selected libraries may be stripped. [What is accepted](../../tools/sharedlib/README.md#what-is-accepted) has the complete list; a refusal prints a name from there, the file and the reason.
+The program must not be position-independent (`-no-pie`), and neither the program nor the selected libraries may be stripped. [What is accepted](components-checks.md#what-is-accepted) has the complete list; a refusal prints a name from there, the file and the reason.
 
 ## Options
 
@@ -92,25 +91,25 @@ These options are off by default, because each accepts something that the driver
 
 ### Architecture and runtime
 
-The contract file says for which architecture, address layout, tag storage and RISC-V profile the runtime was built and whether it is the one for nested speculation; the driver follows it. The program must fit it. [docs/architectures.md](../../docs/architectures.md) has the CMake options of each runtime.
+The contract file says for which architecture, address layout, tag storage and RISC-V profile the runtime was built and whether it is the one for nested speculation; the driver follows it. The program must fit it. [architectures.md](architectures.md) has the CMake options of each runtime.
 
-For another architecture, `--cc` names its GCC and `--external` its libraries, for example `/usr/aarch64-linux-gnu/lib/libc.so.6` and `/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1`. The link needs the options of [docs/architectures.md](../../docs/architectures.md), with `layout.ld` as the script: `-Wl,--emit-relocs` on AArch64, `-Wl,--no-relax` on RISC-V. If `components.json` has `required_linker_flags`, pass each of them with `-Xlinker` in front; they also keep names of the program visible that other libraries look up. On AArch64, `validate_linked` includes `transfer_audit` and removes the relocations afterwards.
+For another architecture, `--cc` names its GCC and `--external` its libraries, for example `/usr/aarch64-linux-gnu/lib/libc.so.6` and `/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1`. The link needs the options of [architectures.md](architectures.md), with `layout.ld` as the script: `-Wl,--emit-relocs` on AArch64, `-Wl,--no-relax` on RISC-V. If `components.json` has `required_linker_flags`, pass each of them with `-Xlinker` in front; they also keep names of the program visible that other libraries look up. On AArch64, `validate_linked` includes `transfer_audit` and removes the relocations afterwards.
 
-`--target-identification aarch64-bti-pac` is described in [BTI.md](../hardware_targets/BTI.md).
+`--target-identification aarch64-bti-pac` is described in [bti-pac.md](bti-pac.md).
 
 ### Rewriting
 
-`--nested-density`, `--no-fault-continue`, `--fault-continue-secret-indirect` and `--no-transient-store-guard` mean the same as in [docs/options.md](../../docs/options.md) and hold for all parts. Adaptive prechecks, source lines and `--disable` are not available.
+`--nested-density`, `--no-fault-continue`, `--fault-continue-secret-indirect` and `--no-transient-store-guard` mean the same as in [options.md](options.md) and hold for all parts. Adaptive prechecks, source lines and `--disable` are not available.
 
 `--riscv64-compared-end-pointers` answers the refusal `RV64_SKIPPED_ANCHOR … compared only`: an address that points into a section that is not printed, and that is only compared, is taken as the end of the data block in front of it, as in a loop over an array.
 
 ### Others
 
-`--jobs N` (1 to 8, default 2) is the number of threads of DDisasm. `--teapot`, `--rewriting`, `--converter`, `--ddisasm` and `--pprinter` name the tools; their contents are part of the cache key. The driver always uses the Teapot of its own checkout and refuses another path.
+`--jobs N` (1 to 8, default 2) is the number of threads of DDisasm. `--ddisasm`, `--pprinter` and `--cc` name the tools; their contents are part of the cache key. `--rewriting` says where gtirb-rewriting has to come from; the driver refuses to start if Python found it in another place.
 
 ## Fuzzing
 
-Build the runtime for fuzzing, rewrite with its contract and add honggfuzz's archives to the link as in [docs/fuzzing.md](../../docs/fuzzing.md). `validate_linked` fails for such a program, unless the archives are exactly the ones whose checksums it knows (`--fuzzer-archive`); check a link with the normal runtime instead. All parts share one numbering of the coverage points.
+Build the runtime for fuzzing, rewrite with its contract and add honggfuzz's archives to the link as in [fuzzing.md](fuzzing.md). `validate_linked` fails for such a program, unless the archives are exactly the ones whose checksums it knows (`--fuzzer-archive`); check a link with the normal runtime instead. All parts share one numbering of the coverage points.
 
 ## The cache
 
@@ -120,6 +119,6 @@ An entry holds the disassembly, the rewritten GTIRB, the assembly, the object fi
 
 ## Limits
 
-- The limits of [Teapot itself](../../docs/internals.md#limits-of-the-analysis), and those of [the accepted files](../../tools/sharedlib/README.md#what-is-accepted): the most important ones are no C++ exceptions, no IFUNCs and no exported thread-local variables in selected libraries. The program may use C++ exceptions if libstdc++ and libgcc stay external.
+- The limits of [Teapot itself](internals.md#limits-of-the-analysis), and those of [the accepted files](components-checks.md#what-is-accepted): the most important ones are no C++ exceptions, no IFUNCs and no exported thread-local variables in selected libraries. The program may use C++ exceptions if libstdc++ and libgcc stay external.
 - Constructors of selected libraries run before those of the program, in the order of their dependencies.
 - With nested speculation, each part numbers its branches from zero. Branches with the same number in different parts are sampled at the same positions.

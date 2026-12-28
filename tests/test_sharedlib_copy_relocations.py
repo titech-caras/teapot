@@ -8,7 +8,7 @@ import unittest
 
 import gtirb
 
-from tools.sharedlib import convert as converter
+from teapot.components import convert as converter
 
 
 class ExternalCopyRelocationTests(unittest.TestCase):

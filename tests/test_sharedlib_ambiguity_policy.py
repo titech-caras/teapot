@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import gtirb
 
-from tools.sharedlib import convert as converter
-from experiments.reusable_libraries import rewrite_components as driver
+from teapot.components import convert as converter
+from teapot.components import driver
 from frontend_diagnostic_support import lift_record, component_frontend_fields
 
 

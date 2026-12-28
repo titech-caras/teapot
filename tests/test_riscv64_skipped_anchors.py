@@ -113,7 +113,7 @@ class RISCV64SkippedAnchorTests(unittest.TestCase):
 
             from teapot.arch.riscv64.skipped_anchors import (
                 PRINTER_SKIPPED_SECTIONS, rebind_skipped_anchors, remaining_skipped_highs)
-            from tools.sharedlib.validate_linked import validate_linked_riscv_anchors
+            from teapot.components.validate_linked import validate_linked_riscv_anchors
             ir = gtirb.IR.load_protobuf(str(root / "lift.gtirb"))
             module = ir.modules[0]
             # Unrebound, the component-time check finds the HI the printer would print as 0.
@@ -154,7 +154,7 @@ class RISCV64SkippedAnchorTests(unittest.TestCase):
 
     def test_compared_only_end_pointer_is_rebound_and_runs(self):
         from teapot.arch.riscv64.skipped_anchors import rebind_skipped_anchors
-        from tools.sharedlib.validate_linked import validate_linked_riscv_anchors
+        from teapot.components.validate_linked import validate_linked_riscv_anchors
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary, ir, module = self.lift(root, HIDDEN_SOURCE.format(escape="", after=""))

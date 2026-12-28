@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Binary-only component rewriting with validated, content-addressed reuse.
 
 An experimental link driver, not support for executing independently loaded
@@ -10,7 +9,6 @@ import argparse
 from dataclasses import asdict
 import fcntl
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -18,12 +16,6 @@ import subprocess
 import sys
 import tempfile
 import time
-
-# The repository root holds the teapot, experiments and tools packages imported below. Put it
-# first on the path, so the script imports its own checkout and runs by its file path from any
-# directory.
-_ROOT = str(Path(__file__).resolve().parents[2])
-sys.path[:] = [_ROOT] + [entry for entry in sys.path if entry != _ROOT]
 
 import gtirb
 import gtirb_rewriting
@@ -42,7 +34,11 @@ from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
 from teapot import cli_options
 from teapot.riscv_profile import (
     DEFAULT, PURE, PURE_ABI, final_link_flags, validate_compiler, validate_elf_header, validate_flags)
-from experiments.reusable_libraries.targets import for_machine, target_for
+from teapot.components import convert as converter
+from teapot.components.targets import for_machine, target_for
+
+# scripts/ is beside the package.
+_ROOT = Path(__file__).resolve().parents[2]
 
 
 def require(condition, *message):
@@ -89,8 +85,7 @@ def imported_package_hash(package, declared_root):
         origin.relative_to(root)
     except ValueError:
         raise RuntimeError(f'{package.__name__} imported from {origin}, '
-                           f'outside declared source {root}; the driver imports teapot from its own '
-                           'checkout, and the other packages through PYTHONPATH')
+                           f'outside declared source {root}; set PYTHONPATH')
     return tree_hash(origin.parent)
 
 
@@ -454,7 +449,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
             "ir": instrumented.name, "symbolic_expression_sidecar": expression_sidecar.name,
             "sidecar_required": True, "format": "GTIRBSE1"})
     if instrumented.with_suffix('.payload').exists():
-        printer = [sys.executable, args.teapot / 'tools/sharedlib/pprinter_payload.py',
+        printer = [sys.executable, Path(__file__).with_name('printer_payload.py'),
                    '--ir', instrumented, '--', *printer]
     run(directory, "print", printer)
     # The printer emits Teapot's section flags and global guard bounds itself.
@@ -554,14 +549,12 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="python3 -m teapot.components", description=__doc__)
     parser.add_argument("--executable", required=True, type=Path)
     parser.add_argument("--select", action="append", default=[], type=Path)
     parser.add_argument("--external", action="append", default=[], type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--cache", required=True, type=Path)
-    parser.add_argument("--converter", required=True, type=Path)
-    parser.add_argument("--teapot", required=True, type=Path)
     parser.add_argument("--rewriting", required=True, type=Path)
     parser.add_argument("--runtime-contract", required=True, type=Path,
                         help="the lib<archive>.contract.json beside the libcheckpoint archive of the final link. Address "
@@ -601,12 +594,9 @@ def main():
         if shutil.which(getattr(args, option)) is None:
             parser.error(f"--{option}: {getattr(args, option)} is not an executable")
     source_hashes = {
-        'teapot': imported_package_hash(teapot, args.teapot / 'teapot'),
+        'teapot': tree_hash(Path(teapot.__file__).resolve().parent),
         'rewriting': imported_package_hash(gtirb_rewriting, args.rewriting),
     }
-    spec = importlib.util.spec_from_file_location("selected_converter", args.converter)
-    converter = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(converter)
     # Identify every tool and library that shapes the output, with its shared
     # libraries, before creating --out: an LLVM, assembler or frontend upgrade
     # must not reuse old components, and a failure here leaves nothing behind.
@@ -650,8 +640,7 @@ def main():
     selected_symbols = frozenset(name for name, owner in bindings)
     if any(is_blacklisted_function_name(name) for name in selected_symbols):
         raise RuntimeError("selected exports include an uninstrumented/trusted startup entry")
-    context = {"converter_sha256": sha(args.converter), "driver_sha256": sha(__file__),
-               **source_hashes, "bindings": sorted(bindings),
+    context = {**source_hashes, "bindings": sorted(bindings),
                "selected_libraries": sorted((item["soname"], item["sha256"]) for item in selected),
                "external_libraries": sorted((item["soname"], item["sha256"]) for item in external),
                **tool_key,
@@ -663,8 +652,7 @@ def main():
                "allow_runtime_symbol_lookup": args.allow_runtime_symbol_lookup,
                "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
                "relocation_complete_data": args.relocation_complete_data,
-               "dift_layout": args.contract.abi['dift.layout'], 'isa': isa,
-               'component_targets_sha256': sha(args.teapot / 'experiments/reusable_libraries/targets.py')}
+               "dift_layout": args.contract.abi['dift.layout'], 'isa': isa}
     if profile == PURE:
         context.update(converter.pure_cache_identity())
     if args.riscv64_compared_end_pointers:
@@ -881,16 +869,9 @@ def component_layout(components, target_identification='software', tls=None):
     layout += ["    __guard_end__teapot__ = .; }",
                "  teapot_contract : ALIGN(8) { KEEP(*(teapot_contract)) }", "} INSERT AFTER .data;"]
     if any(component.get('isa') in ('X64', 'ARM64') for component in components):
-        layout.append((Path(_ROOT) / 'scripts/X64EarlyRuntime.ld').read_text())
+        layout.append((_ROOT / 'scripts/X64EarlyRuntime.ld').read_text())
     elif any(component.get('isa') == 'RISCV64' for component in components):
-        layout.append((Path(_ROOT) / 'scripts/RISCV64EarlyRuntime.ld').read_text())
+        layout.append((_ROOT / 'scripts/RISCV64EarlyRuntime.ld').read_text())
     if tls:
         layout.append(component_tls_sections(components[0]['isa'], tls))
     return "\n".join(layout) + "\n"
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, RuntimeError) as error:
-        cli_options.refuse("rewrite_components.py", error)

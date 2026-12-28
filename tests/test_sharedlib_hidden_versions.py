@@ -9,8 +9,8 @@ import unittest
 from elftools.elf.elffile import ELFFile
 
 from conversion_support import link_converted
-from tools.sharedlib import convert
-from tools.sharedlib.validate_linked import validate_linked_version_namesakes
+from teapot.components import convert
+from teapot.components.validate_linked import validate_linked_version_namesakes
 
 EXTERNAL = 'int foo(void) { return 2; }\n'
 SELECTED = r'''

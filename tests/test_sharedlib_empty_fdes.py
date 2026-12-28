@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from empty_fde_fixture import set_fixture_range
-from tools.sharedlib import convert
+from teapot.components import convert
 
 
 class EmptyFdeTests(unittest.TestCase):

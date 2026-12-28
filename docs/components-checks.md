@@ -1,20 +1,20 @@
 # Checks and conversion for programs with shared libraries
 
-To find gadgets in a program and its libraries, use the [component driver](../../experiments/reusable_libraries/README.md). This folder holds what works behind it: the inspection of the input files, the changes that turn a shared library into an object file that can be linked into the program, and the check of the final link.
+To find gadgets in a program and its libraries, use the [component driver](components.md). This is what works behind it: the inspection of the input files, the changes that turn a shared library into an object file that can be linked into the program, and the check of the final link.
 
-| File | Purpose |
+| File in `teapot/components` | Purpose |
 |---|---|
 | `convert.py` | inspection and conversion: functions that the driver calls |
 | `validate_linked.py` | checks a linked, rewritten program |
-| `pprinter_payload.py` | starts the printer for parts above protobuf's limit of 2 GiB; works only in the image |
+| `printer_payload.py` | starts the printer for parts above protobuf's limit of 2 GiB; works only in the image |
 
 ## Checking a link
 
 ```shell
-python3 -m tools.sharedlib.validate_linked --inputs parts/inputs.json PROGRAM
+python3 -m teapot.components.validate_linked --inputs parts/inputs.json PROGRAM
 ```
 
-Run it with the checkout in `PYTHONPATH`, in the folder in which the driver ran. It checks
+Run it in the folder in which the driver ran. It checks
 
 - that the runtime starts before ASan, on RISC-V after the start code has set `gp`,
 - that data that the program shares with its libraries exists once and is still initialized by the right library,

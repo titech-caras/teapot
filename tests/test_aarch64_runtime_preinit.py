@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
-from tools.sharedlib.validate_linked import validate_runtime_preinit
+from teapot.components.validate_linked import validate_runtime_preinit
 
 
 @unittest.skipUnless(shutil.which('aarch64-linux-gnu-gcc'), 'AArch64 linker required')

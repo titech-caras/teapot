@@ -5,7 +5,7 @@ from teapot.arch import module_isa_name
 from teapot.arch.aarch64.architecture import AArch64Architecture
 from teapot.arch.riscv64.architecture import RISCV64Architecture
 from teapot.arch.x64.architecture import X64Architecture
-from experiments.reusable_libraries.targets import TARGETS, for_machine
+from teapot.components.targets import TARGETS, for_machine
 
 
 class ComponentArchitecturesTests(unittest.TestCase):

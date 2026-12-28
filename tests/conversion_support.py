@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import gtirb
 
-from experiments.reusable_libraries import rewrite_components as driver
-from tools.sharedlib import convert
+from teapot.components import driver
+from teapot.components import convert
 
 STARTUP = Path(driver.__file__).resolve().parents[2] / 'scripts/RISCV64EarlyRuntime.ld'
 

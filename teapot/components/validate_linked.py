@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Validate the final link and remove non-loaded AArch64 audit relocations."""
 import argparse
 from collections import Counter
@@ -10,9 +9,10 @@ from elftools.elf.elffile import ELFFile
 
 from elftools.elf.relocation import RelocationSection
 
-from tools.sharedlib.convert import (ARCHITECTURES, dynamic_symbol_records, fuzzer_archive_tls, library_tls_helper,
-                                     library_tls_namespace, reject, sha, tls_layout, tls_tp_base,
-                                     validate_linked_copies, validate_linked_executable_exports, validate_linked_tls)
+from teapot.components.convert import (ARCHITECTURES, dynamic_symbol_records, fuzzer_archive_tls, library_tls_helper,
+                                       library_tls_namespace, reject, sha, tls_layout, tls_tp_base,
+                                       validate_linked_copies, validate_linked_executable_exports,
+                                       validate_linked_tls)
 from teapot.configs.runtime import GENERATED_NAME_SUFFIXES
 from teapot.arch.aarch64.transfer_audit import audit_binary
 
@@ -322,7 +322,7 @@ def main():
         else:
             validate_linked_tls(elf, executable, fuzzer_archive_tls(args.fuzzer_archive))
         validate_runtime_preinit(elf)
-        components = args.inputs.parent / 'components.json'  # rewrite_components writes it beside inputs.json
+        components = args.inputs.parent / 'components.json'  # the driver writes it beside inputs.json
         if components.exists():
             validate_linked_riscv_anchors(elf, json.loads(components.read_text())['components'])
     report = audit_binary(args.binary, strip_relocs=not args.keep_audit_relocs)

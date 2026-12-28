@@ -8,7 +8,7 @@ import unittest
 
 from elftools.elf.elffile import ELFFile
 
-from tools.sharedlib import convert
+from teapot.components import convert
 
 
 class TlsInitializerTests(unittest.TestCase):

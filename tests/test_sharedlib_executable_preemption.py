@@ -10,8 +10,8 @@ import gtirb
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
-from experiments.reusable_libraries import rewrite_components as driver
-from tools.sharedlib import convert
+from teapot.components import driver
+from teapot.components import convert
 from teapot.configs.runtime import is_generated_name
 
 

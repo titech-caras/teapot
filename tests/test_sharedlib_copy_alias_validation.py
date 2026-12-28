@@ -3,7 +3,7 @@ import copy,tempfile,unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from tools.sharedlib import convert as c
+from teapot.components import convert as c
 
 class Relocations:
  def __getitem__(self,key):return {'sh_flags':2,'sh_link':1}[key]

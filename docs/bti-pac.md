@@ -6,7 +6,7 @@ The mode is experimental and off by default. The reports do not change. It has b
 
 ## How to use it
 
-Rewriter, runtime and linker script have to match. This continues the example with memory tags of [docs/architectures.md](../../docs/architectures.md#aarch64-with-memory-tags); the mode also works with ASan instead of memory tags. The emulator has to be the image's `qemu-aarch64-mte` in both cases; Ubuntu's `qemu-aarch64` (8.2) does not carry out the BTI check, and the program refuses to start.
+Rewriter, runtime and linker script have to match. This continues the example with memory tags of [architectures.md](architectures.md#aarch64-with-memory-tags); the mode also works with ASan instead of memory tags. The emulator has to be the image's `qemu-aarch64-mte` in both cases; Ubuntu's `qemu-aarch64` (8.2) does not carry out the BTI check, and the program refuses to start.
 
 <!-- run: mte -->
 ```shell
@@ -40,7 +40,7 @@ The runtime reports that both checks are active and prints their counters at the
 read 2 bytes
 ```
 
-With the [component driver](../reusable_libraries/README.md), add the same option there. Every part must be rewritten with it. Use the generated `layout.ld` instead of both linker scripts, and link all object files of the output folder, `bti-startup.o` included.
+With the [component driver](components.md), add the same option there. Every part must be rewritten with it. Use the generated `layout.ld` instead of both linker scripts, and link all object files of the output folder, `bti-startup.o` included.
 
 The mode does not work together with `--adaptive-fault-precheck` or with `--disable` for `indirect-transform`, `indirect-check` or `checkpoints`.
 

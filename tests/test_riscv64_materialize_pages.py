@@ -124,7 +124,7 @@ class RiscvMaterializePagesTests(unittest.TestCase):
 
     def check_ignored(self, source, cases):
         """cases: (completed address, None if admitted or the reason) for one ignored access of the lifted page"""
-        from tools.sharedlib import convert as converter
+        from teapot.components import convert as converter
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             module = self.lift(root, source).modules[0]
@@ -162,7 +162,7 @@ class RiscvMaterializePagesTests(unittest.TestCase):
 
     def test_the_page_must_survive_until_the_low_half(self):
         # The instruction between the AUIPC and its low half is replaced in the lifted bytes.
-        from tools.sharedlib.convert import certain_page_target
+        from teapot.components.convert import certain_page_target
         with tempfile.TemporaryDirectory() as directory:
             module = self.lift(Path(directory)).modules[0]
             [(high, target)] = module.aux_data['riscvMaterializedPcrelPages'].data.items()

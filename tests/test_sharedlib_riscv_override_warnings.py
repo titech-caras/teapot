@@ -8,7 +8,7 @@ import unittest
 
 import gtirb
 
-from tools.sharedlib import convert as converter
+from teapot.components import convert as converter
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 PCRE2TEST = (FIXTURES / 'rv_frontend_override_pcre2test_gcc.stderr').read_text()

@@ -9,8 +9,8 @@ from elftools.elf.elffile import ELFFile
 import gtirb
 
 from conversion_support import link_converted
-from tools.sharedlib import convert
-from tools.sharedlib.validate_linked import validate_linked_library_tls
+from teapot.components import convert
+from teapot.components.validate_linked import validate_linked_library_tls
 
 LIBRARY = r'''
 static __thread long counter = 5;

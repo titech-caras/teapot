@@ -6,8 +6,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from tools.sharedlib import convert
-from experiments.reusable_libraries import rewrite_components as driver
+from teapot.components import convert
+from teapot.components import driver
 
 
 class ExecutableEntryBindingTests(unittest.TestCase):

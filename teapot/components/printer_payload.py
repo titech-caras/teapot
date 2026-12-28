@@ -5,7 +5,7 @@ import argparse,hashlib,json,os,subprocess
 def main():
     p=argparse.ArgumentParser();p.add_argument('--ir',required=True,type=Path);p.add_argument('command',nargs=argparse.REMAINDER);a=p.parse_args();command=a.command[1:] if a.command[:1]==['--'] else a.command
     payload=a.ir.with_suffix('.payload');assert payload.is_file() and command
-    source=Path(__file__).parents[2]/'teapot/utils/printer_payload_loader.cpp'
+    source=Path(__file__).parents[1]/'utils/printer_payload_loader.cpp'
     digest=hashlib.sha256(source.read_bytes()+Path(__file__).read_bytes()).hexdigest();library=a.ir.parent/('printer-payload-'+digest[:16]+'.so');prefix=Path('/opt/teapot-frontend')
     if not library.exists():
         subprocess.run(['c++','-std=c++17','-O2','-shared','-fPIC','-DGTIRB_WRAP_UTILS_IN_NAMESPACE','-Wl,--no-undefined','-I'+str(prefix/'include'),str(source),'-L'+str(prefix/'lib'),'-lgtirb','-lprotobuf','-ldl','-o',str(library)],check=True)

@@ -1,5 +1,4 @@
 """Standalone components use the converter's stable versioned link identities."""
-import importlib.util
 import fcntl
 from pathlib import Path
 import tempfile
@@ -7,21 +6,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tools.sharedlib import convert as converter
+from teapot.components import convert as converter, driver
 from frontend_diagnostic_support import component_frontend_fields
 
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def load(name, relative):
-    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-driver = load('reuse_binding_driver', 'experiments/reusable_libraries/rewrite_components.py')
 
 
 class LibraryBindingTests(unittest.TestCase):

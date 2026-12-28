@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tools.sharedlib import convert as converter
+from teapot.components import convert as converter
 
 
 class Symbol(dict):

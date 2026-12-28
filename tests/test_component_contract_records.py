@@ -9,7 +9,7 @@ import unittest
 
 from elftools.elf.elffile import ELFFile
 
-from experiments.reusable_libraries.rewrite_components import component_layout
+from teapot.components.driver import component_layout
 
 FINGERPRINT = "0123456789abcdef"
 ANCHOR = "__libcheckpoint_contract_v2_" + FINGERPRINT

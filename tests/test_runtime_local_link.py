@@ -55,9 +55,8 @@ int main(void) {
             externals = []
             for library in ("libc.so.6", "ld-linux-x86-64.so.2"):
                 externals += ["--external", run(["gcc", "-print-file-name=" + library])]
-            run([sys.executable, repo / "experiments/reusable_libraries/rewrite_components.py",
+            run([sys.executable, "-m", "teapot.components",
                  "--executable", original, "--out", component, "--cache", root / "cache",
-                 "--converter", repo / "tools/sharedlib/convert.py", "--teapot", repo,
                  "--rewriting", Path(gtirb_rewriting.__file__).parent,
                  "--runtime-contract", runtime / "libcheckpoint.contract.json",
                  "--ddisasm", shutil.which("ddisasm"), "--pprinter", shutil.which("gtirb-pprinter"),
@@ -75,7 +74,7 @@ int main(void) {
                  "-Wl,-z,noexecstack", "-Wl,-z,separate-code", "-Wl,--no-as-needed", "-fsanitize=address",
                  component / "component-000.o", *[component / p for p in manifest["link_support"]],
                  "-Wl,-T," + str(component / "layout.ld"), runtime / "libcheckpoint.a", "-lm", "-o", linked])
-            run([sys.executable, "-m", "tools.sharedlib.validate_linked", "--inputs",
+            run([sys.executable, "-m", "teapot.components.validate_linked", "--inputs",
                  component / "inputs.json", linked])
             with linked.open("rb") as stream:
                 elf = ELFFile(stream)

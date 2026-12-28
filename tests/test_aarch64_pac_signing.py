@@ -121,7 +121,7 @@ class AArch64PacSigningTests(unittest.TestCase):
     def test_pac_mode_contract(self):
         arch = AArch64BTIPACArchitecture()
         self.assertIn("libcheckpoint_enable_aarch64_bti_pac", arch.checkpoint_lib_symbols())
-        from experiments.reusable_libraries.targets import target_for
+        from teapot.components.targets import target_for
         target = target_for('ARM64', 'aarch64-bti-pac')
         self.assertEqual(target['text_section'], '.teapot_bti_normal')
         with self.assertRaises(ValueError):

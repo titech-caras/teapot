@@ -1,6 +1,6 @@
 import argparse
 import unittest
-from tools.sharedlib.convert import frontend_argv
+from teapot.components.convert import frontend_argv
 
 class RelocationCompleteFrontendTests(unittest.TestCase):
     def test_assertion_is_explicit_and_independent_of_guess_override(self):

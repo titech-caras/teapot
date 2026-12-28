@@ -9,7 +9,7 @@ from unittest import mock
 
 from elftools.elf.elffile import ELFFile
 
-from tools.sharedlib import convert
+from teapot.components import convert
 
 PROVIDER = r'''
 __thread int external_tls __attribute__((tls_model("initial-exec"))) = 19;
@@ -162,7 +162,7 @@ class ExecutableTlsTests(unittest.TestCase):
 
 class MixedArchiveTlsTests(unittest.TestCase):
     def check_link(self, cc, isa, ld, initialized):
-        from experiments.reusable_libraries.rewrite_components import component_layout
+        from teapot.components.driver import component_layout
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

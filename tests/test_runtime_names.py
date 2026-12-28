@@ -10,7 +10,6 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from contextlib import redirect_stdout
-import importlib.util
 import io
 from types import SimpleNamespace
 
@@ -27,7 +26,7 @@ from teapot.passes.preprocessing import import_symbols_pass
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.preprocess.runtime_names import (RuntimeNameError, WEAK_ANNOTATION_FUNCTIONS,
                                            refuse_runtime_names, rename_local_runtime_symbols)
-from tools.sharedlib import convert as converter
+from teapot.components import convert as converter, driver as DRIVER
 from test_live_register_preservation import make_module
 from test_rewrite_reproducibility import VARIANTS
 from runtime_contract_support import fixture_contract, fixture_contract_path
@@ -151,7 +150,7 @@ GENERATED_EXAMPLES = (
     "open__dift_wrapper__", "raise__teapot_wrapper__", "teapot_aarch64_bti_pac_rewrite_marker",
 )
 # Names an input may have: functions Teapot leaves uninstrumented (teapot/configs/blacklist.py), the component
-# converter's own names, which it guards itself (tools/sharedlib/convert.py), and others near the reserved ones.
+# converter's own names, which it guards itself (teapot/components/convert.py), and others near the reserved ones.
 ORDINARY_EXAMPLES = (
     "teapot_setup", "__teapot_specvariant_setup", "__teapot_selected_version_00", "__teapot_lifecycle_00",
     "__teapot_recovered_data_1000", "my__teapot_value", "teapot", "libcheckpoint_contract", "dift_wrapper",
@@ -551,17 +550,6 @@ class RuntimeNameTests(unittest.TestCase):
             self.assertFalse((Path(directory) / "out.gtirb").exists())
 
 
-def load_driver():
-    path = Path(__file__).resolve().parents[1] / "experiments/reusable_libraries/rewrite_components.py"
-    spec = importlib.util.spec_from_file_location("preflight_driver", path)
-    driver = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(driver)
-    return driver
-
-
-DRIVER = load_driver()
-
-
 def component_lift(role, name, hidden=True):
     """An x64 component lift with a symbol called name of version LIBTEST_1 of libversions.so: for the selected
     library a definition (hidden: the non-default spelling name@LIBTEST_1), for an executable an import that the
@@ -615,7 +603,7 @@ def build_component(ir, role):
 
 class ComponentPreflightTests(unittest.TestCase):
     """The component driver runs the rewrite's complete preflight on the untouched lift, before its converter
-    renames and localizes symbols (experiments/reusable_libraries/rewrite_components.py)."""
+    renames and localizes symbols (teapot/components/driver.py)."""
 
     def test_public_weak_annotation_functions_pass_the_untouched_input_preflight(self):
         for name in sorted(WEAK_ANNOTATION_FUNCTIONS):

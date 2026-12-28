@@ -3,7 +3,7 @@ import unittest
 
 import gtirb
 
-from tools.sharedlib import convert as converter
+from teapot.components import convert as converter
 
 INFO_TYPE = "mapping<UUID,tuple<uint64_t,string,string,string,uint64_t>>"
 
@@ -74,7 +74,7 @@ class PrivateExportNamesakeTests(unittest.TestCase):
                 self.assertEqual(converter.rename_private_export_namesakes(module, item("f", address), {"f"}), [])
                 self.assertEqual([s.name for s in symbols], ["f", "f"])
                 self.assertIs(module.aux_data["symbolForwarding"].data[stub], symbols[1])
-                # rewrite_components.build_component refuses an export with more than one code definition.
+                # driver.build_component refuses an export with more than one code definition.
                 self.assertEqual(len(code_named(module, "f")), 2)
 
 

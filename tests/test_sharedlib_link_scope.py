@@ -7,7 +7,7 @@ import unittest
 import gtirb
 from elftools.elf.elffile import ELFFile
 
-from tools.sharedlib import convert as converter
+from teapot.components import convert as converter
 
 
 class SelectedLinkScopeTests(unittest.TestCase):

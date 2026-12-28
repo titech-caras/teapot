@@ -6,7 +6,7 @@ import gtirb
 from gtirb_capstone.instructions import GtirbInstructionDecoder
 from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import (
     NormalizeAArch64GotAnchorsPass, record_got_relocations, GOT_RELOCATIONS)
-from tools.sharedlib.convert import resolve_selected_symbol_versions
+from teapot.components.convert import resolve_selected_symbol_versions
 
 
 def fixture():

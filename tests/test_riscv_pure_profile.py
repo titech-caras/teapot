@@ -86,7 +86,7 @@ def elf_fixture(code=NOP + RET, mappings=(("$x", 0),), *, flags=1, arch=ARCH,
             if pf_x_data is not None else b"")
     return ehdr + phdr + body[64 + len(phdr):] + b"".join(headers)
 
-from tools.sharedlib import convert
+from teapot.components import convert
 
 
 class RiscvPureProfileTests(unittest.TestCase):

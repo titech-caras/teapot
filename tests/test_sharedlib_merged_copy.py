@@ -7,8 +7,8 @@ import unittest
 
 from elftools.elf.elffile import ELFFile
 
-from tools.sharedlib import convert
-from tools.sharedlib.validate_linked import validate_linked_merged_copies
+from teapot.components import convert
+from teapot.components.validate_linked import validate_linked_merged_copies
 
 PROVIDER = r'''
 #include <stdlib.h>

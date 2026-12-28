@@ -312,7 +312,7 @@ def copy_provider_aliases(copy, providers):
 def validate_linked_copies(elf, executable, providers=(), selected=()):
     """The final loader must still initialize every admitted COPY destination.
     A COPY whose provider was merged (one of the selected) has no loader copy;
-    tools/sharedlib/validate_linked.py proves it became the library's object."""
+    validate_linked.py proves it became the library's object."""
     merged = {item['soname'] for item in selected}
     copies = [copy for copy in executable.get('copy_relocations', ()) if copy.get('provider') not in merged]
     if not copies:

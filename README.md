@@ -111,7 +111,7 @@ The addresses belong to the rewritten program. `addr2line -f -e demo.inst ADDRES
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | error messages and what to do |
 | [docker/README.md](docker/README.md) | what the image contains, building it from local sources |
 | [libcheckpoint](https://github.com/titech-caras/teapot-libcheckpoint/blob/multiarch/README.md) | the runtime library: build options, environment variables |
-| [experiments/reusable_libraries/README.md](experiments/reusable_libraries/README.md) | rewriting a program together with its libraries |
+| [docs/components.md](docs/components.md) | rewriting a program together with its libraries |
 
 ## Limits
 

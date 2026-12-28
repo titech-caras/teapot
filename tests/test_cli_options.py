@@ -1,25 +1,16 @@
 """The options that teapot.cmdline and the component driver share, and the refusal of options that are gone."""
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
-import importlib.util
 import io
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from teapot import cli_options, cmdline
+from teapot.components import driver
 from teapot.modes import ModeError, validate_options
 from teapot.pipeline import InstrumentationOptions
 from runtime_contract_support import fixture_contract_path
-
-DRIVER = Path(__file__).resolve().parents[1] / "experiments/reusable_libraries/rewrite_components.py"
-
-
-def load_driver():
-    spec = importlib.util.spec_from_file_location("options_driver", DRIVER)
-    driver = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(driver)
-    return driver
 
 
 def message(program, *arguments):
@@ -35,7 +26,7 @@ def message(program, *arguments):
 
 class OptionTests(unittest.TestCase):
     def test_an_option_that_is_gone_names_the_new_way(self):
-        for program in (cmdline, load_driver()):
+        for program in (cmdline, driver):
             usage = message(program)
             for option, instead in cli_options.REPLACED.items():
                 for spelling in (option, option + "=value"):

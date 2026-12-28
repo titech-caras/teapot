@@ -2,7 +2,7 @@
 
 The runtime validates every possible aligned normal-text landing before it
 enables this path. Range checks remain, RET uses both marker words, and all
-other instrumentation is retained. See experiments/hardware_targets/BTI.md.
+other instrumentation is retained. See docs/bti-pac.md.
 """
 import gtirb
 

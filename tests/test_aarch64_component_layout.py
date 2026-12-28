@@ -16,7 +16,7 @@ from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
-from experiments.reusable_libraries.rewrite_components import component_layout
+from teapot.components.driver import component_layout
 from teapot.arch.aarch64.transfer_audit import audit_transfers
 
 ASSEMBLER = shutil.which('aarch64-linux-gnu-as')

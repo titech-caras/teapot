@@ -83,7 +83,7 @@ class RiscAssemblyScopeTests(unittest.TestCase):
                 fault_risc_assembler_flags(module)
 
     def test_component_argv_preserves_disabled_arguments(self):
-        from experiments.reusable_libraries.rewrite_components import component_assembler_argv
+        from teapot.components.driver import component_assembler_argv
         plain, begin, end, *_ = self.fixture()
         del plain.aux_data[AUX]
         plain.symbols.discard(begin); plain.symbols.discard(end)

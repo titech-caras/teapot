@@ -2,7 +2,7 @@
 import unittest
 from pathlib import Path
 import gtirb
-from tools.sharedlib import convert
+from teapot.components import convert
 
 
 class ArmLsdaIdentityTests(unittest.TestCase):

@@ -27,6 +27,8 @@ REPLACED = {
     "--riscv-profile": f"leave it out, {_CONTRACT}",
     "--aarch64-tag-storage": f"leave it out, {_CONTRACT}",
     "--mode": f"leave it out, {_CONTRACT}",
+    "--teapot": "leave it out, the component driver is a part of Teapot",
+    "--converter": "leave it out, the component driver is a part of Teapot",
     "--enable-nested-speculation": "leave it out and use libcheckpoint_nested_hashed.contract.json",
     "--transient-dift": "for immediate updates use --disable lazy-dift",
     **{f"--disable-{name}": f"use --disable {name}" for name in PARTS if name != "lazy-dift"},

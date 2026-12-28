@@ -3,7 +3,7 @@ import struct
 from types import SimpleNamespace
 import unittest
 
-from tools.sharedlib.convert import StartupImage, Unsupported
+from teapot.components.convert import StartupImage, Unsupported
 
 
 class Section(dict):

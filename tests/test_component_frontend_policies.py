@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from experiments.reusable_libraries import rewrite_components as driver
-from tools.sharedlib import convert as converter
+from teapot.components import driver
+from teapot.components import convert as converter
 from frontend_diagnostic_support import component_frontend_fields
 from test_sharedlib_ambiguity_policy import args, item
 

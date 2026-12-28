@@ -68,9 +68,8 @@ int main(void) {
             external = []
             for library in ('libc.so.6', 'ld-linux-x86-64.so.2'):
                 external += ['--external', run(['gcc', '-print-file-name='+library])]
-            run([sys.executable, repo/'experiments/reusable_libraries/rewrite_components.py',
+            run([sys.executable, '-m', 'teapot.components',
                  '--executable', original, '--out', component, '--cache', root/'cache',
-                 '--converter', repo/'tools/sharedlib/convert.py', '--teapot', repo,
                  '--rewriting', Path(gtirb_rewriting.__file__).parent,
                  '--runtime-contract', runtime/'libcheckpoint.contract.json',
                  '--ddisasm', shutil.which('ddisasm'), '--pprinter', shutil.which('gtirb-pprinter'),
@@ -88,7 +87,7 @@ int main(void) {
                     # On the old layout this faults in the key-creation shadow
                     # store during __asan_init, before main or runtime enable.
                     run([binary])
-                    run([sys.executable, '-m', 'tools.sharedlib.validate_linked', '--inputs',
+                    run([sys.executable, '-m', 'teapot.components.validate_linked', '--inputs',
                          component/'inputs.json', binary])
                     with binary.open('rb') as stream:
                         elf = ELFFile(stream)
