@@ -1,240 +1,136 @@
-# Reusable instrumented components (experimental)
+# A program together with its libraries
 
-`rewrite_components.py` instruments an executable and the shared libraries it selects as separate components,
-caches each instrumented component by content, and leaves one final link to combine them with a single runtime. A
-library instrumented once is reused by every executable with the same binding contract; the executable itself is
-always rewritten and relinked.
+Teapot simulates and checks only code that it has rewritten. `rewrite_components.py` rewrites a program and the shared libraries that you select, each into its own object file, and prepares one link of all of them. Then reports come from the libraries, too, wrong paths continue across calls between the parts, and labels follow the input into the libraries.
 
-This is a final-link pipeline. Its output is one non-PIE executable, never an instrumented DSO that could be loaded
-on its own. The input contract is the selected-library converter's (`tools/sharedlib/README.md`): a non-PIE
-executable, the selected compiled shared libraries and explicitly supplied external ELFs, all x86-64, AArch64 or
-RV64. Whatever that contract does not cover is refused before anything is lifted.
-Retained static relocations are optional precision evidence, not an input
-rebuild requirement. For new non-PIE inputs, `-no-pie -Wl,--emit-relocs` can
-preserve that evidence; existing records take precedence over heuristics.
-Without proof, the strict default refuses ambiguous words. The explicit
-default-false `--allow-ambiguous-data-pointers` flag passes the same opt-in to
-the executable and all selected-library lifts, retaining DDisasm's exact
-warning as **unproven heuristic** evidence. Address-shaped integers may be
-corrupted by relayout; the flag is not proof of pointer identity. It does not
-relax the independent `ET_EXEC`, symbol, binding, startup, liveness, unwind,
-return-ABI, ABI-typed pointer-array or dynamic-loader checks. DDisasm and the
-ordinary converter expose the same explicit option; select it at every entry
-point that requires it rather than inferring it from missing relocations.
+Each rewritten part is kept in a cache. The next program that uses the same libraries only needs its own rewrite.
 
-## Modes
+The result is one non-PIE executable. A rewritten library cannot be loaded on its own.
 
-The instrumentation mode fixes the DIFT layout, the AArch64 tag storage and the ASan runtime that the final link
-must use (`targets.py`).
+## Example (x86-64)
 
-| Mode | ISA | DIFT layout | Tag storage | ASan runtime |
-| --- | --- | --- | --- | --- |
-| `x64` (x86-64 default) | X64 | `x64-la48-asan-new` | shadow | `libasan.so.8` |
-| `aarch64-vma42` (AArch64 default) | ARM64 | `aarch64-vma42` | shadow | `libasan.so.5` |
-| `aarch64-vma39` | ARM64 | `aarch64-vma39` | shadow | `libasan.so.5` |
-| `aarch64-vma48` | ARM64 | `aarch64-vma48` | shadow | `libasan.so.5` |
-| `aarch64-vma42-mte` | ARM64 | `aarch64-vma42` | MTE | none |
-| `aarch64-vma48-mte` | ARM64 | `aarch64-vma48` | MTE | none |
-| `riscv64` (RV64 default) | RISCV64 | `riscv64-sv39` | shadow | `libasan.so.8` |
-| `riscv64-lp64-pure` (explicit profile only) | RISCV64 | `riscv64-sv39` | shadow | real LP64 `libasan.so.8` |
+This continues the example of the [README](../../README.md), in the container: `TEAPOT` is set, and `/tmp/demo` holds `runtime` and `input`. Here the gadget is in a library:
 
-## Rewriting
-
-```
-python3 experiments/reusable_libraries/rewrite_components.py \
-    --executable APP --select libfoo.so [--select ...] --external libc.so.6 [--external ...] \
-    --out OUT --cache CACHE [--mode MODE] --converter tools/sharedlib/convert.py \
-    --teapot TEAPOT --rewriting GTIRB_REWRITING \
-    --runtime-contract CONTRACT.json --ddisasm DDISASM --pprinter GTIRB_PPRINTER [--cc CC] [--jobs N] \
-    [--target-identification software|aarch64-bti-pac] \
-    [--resolve-selected-versions] [--preserve-selected-lifecycle] [--preserve-nonlocal-jumps] \
-    [--preserve-weak-imports] [--allow-ambiguous-data-pointers]
+<!-- run: x64 -->
+```shell
+cd /tmp/demo
+cat > table.c <<'END'
+#include <stdlib.h>
+unsigned size = 16;
+unsigned char *table, probe[256 * 512];
+volatile unsigned char sink;
+void look(unsigned char x) {
+    if (!table) table = calloc(size, 1);
+    if (x < size) sink &= probe[table[x] * 512];
+}
+END
+cat > app.c <<'END'
+#include <stdio.h>
+void look(unsigned char x);
+int main(int argc, char **argv) {
+    unsigned char buf[16];
+    FILE *f = fopen(argv[1], "rb");
+    size_t n = fread(buf, 1, sizeof buf, f);
+    for (size_t i = 0; i < n; i++) look(buf[i]);
+    printf("read %zu bytes\n", n);
+}
+END
+gcc -O2 -shared -fPIC -Wl,-soname,libtable.so -o libtable.so table.c
+gcc -O2 -no-pie -o app app.c libtable.so
 ```
 
-`--teapot` and `--rewriting` name the source trees whose Python files enter the cache key. The driver checks
-that the imported packages really come from those paths and hashes the imported package directories. The dependency
-paths may be checkout roots or their installed `site-packages` package directories. The driver imports Teapot
-from its own checkout, so `--teapot` must name it; gtirb-rewriting follows the Python import path.
-The runtime
-contract is the `libcheckpoint.contract.json` beside the libcheckpoint archive of the final link. Its ABI
-fingerprint enters the key, so archives with the same ABI share components; each component's record lists
-the capabilities it needs. The runtime checks these records at startup. The conversion opt-in flags are the converter's.
+Rewrite both, link the parts, check the link and run the program:
 
-Executable C++ exceptions and `__cxa_atexit` are accepted by default. Keep
-libstdc++, libgcc_s, libc and libm external: the original code's symbolic LSDA
-and CFI are preserved through instrumentation, while the transient copy has no
-unwind entries. Static and function-local static destructors retain the
-executable's CRT lifecycle without `--preserve-selected-lifecycle`.
-Selected libraries still refuse exceptions; the other binding and loader
-restrictions in the converter contract continue to apply.
-Non-PIC executables may import libstdc++ weak typeinfo/vtable data through COPY
-relocations. These keep loader COPY semantics and require an exact external
-provider. Executable weak definitions, including inline/template COMDATs, retain
-their original binding and are accepted by default. Undefined weak imports such
-as `__cxa_pure_virtual` require `--preserve-weak-imports`. Selected-library weak
-definitions/copies and GNU-unique objects remain refused. Defined GNU_UNIQUE
-objects in the executable retain their binding, visibility and dynamic exports;
-external GNU_UNIQUE definitions share the loader's original unique-object identity.
-`LD_DYNAMIC_WEAK` is outside the converter contract.
+<!-- run: x64 -->
+```shell
+python3 $TEAPOT/experiments/reusable_libraries/rewrite_components.py \
+    --executable app --select libtable.so \
+    --external /lib/x86_64-linux-gnu/libc.so.6 --external /lib64/ld-linux-x86-64.so.2 \
+    --runtime-contract runtime/libcheckpoint.contract.json --cache cache --out parts \
+    --ddisasm ddisasm --pprinter gtirb-pprinter \
+    --teapot $TEAPOT --converter $TEAPOT/tools/sharedlib/convert.py \
+    --rewriting $(python3 -c 'import gtirb_rewriting; print(gtirb_rewriting.__path__[0])')
+gcc -fuse-ld=lld -no-pie -nostartfiles -Wl,-T,parts/layout.ld -o app.inst parts/*.o -Lruntime -lcheckpoint -lasan
+PYTHONPATH=$TEAPOT python3 -m tools.sharedlib.validate_linked --inputs parts/inputs.json app.inst
+./app.inst input
+```
 
-Use the Dockerfile's pinned DDisasm: its liveness masks include exceptional
-successors and preserve the registers read by the active CFI at calls, including
-callbacks from external libraries. Older masks can let instrumentation overwrite
-a value needed by a catch handler. Teapot continues to consume DDisasm's masks;
-it does not impose a separate C++ register-allocation policy.
+<!-- output: x64 -->
+```
+[teapot], Gadget Type, Gadget Address, Mem Access Address, Tag, Instruction Counter, Checkpoint Addresses
+[teapot], 41 KASPER_MDS, 0x213efb, 0x502000000050, 0x1, 0, 0x20e3e2,
+[teapot], 42 KASPER_CACHE, 0x214484, 0x2224e0, 0x3, 0, 0x20e3e2,
+read 2 bytes
+```
 
-For integer-only LP64 inputs, explicitly pass `--riscv-profile lp64-pure`;
-`riscv64-lp64-pure` is then the default mode for that profile. The normal
-`riscv64` mode remains LP64D and does not accept a pure runtime. All executable,
-selected and external providers must have the same LP64 calling ABI/profile.
-Executables use the LP64 loader. The compiler's card-ISA defaults are
-checked, never replaced by a guessed `-march`.
+The addresses belong to `look__teapot__`, the copy of the library function for wrong paths.
 
-Pure cold builds use integer-only emission. Warm hits retain the ordinary
-artifact/ABI checks, without redundant object disassembly. The final ELF and
-built libraries are checked after linking. ABI/profile/FP policy and ROB enter cache keys;
-an LP64D/ROB250 entry cannot be relabelled pure or ROB128.
+- `--select` names a library to rewrite, `--external` one that stays a normal shared library. Together they must cover everything that the program and its libraries need, down to libc and the dynamic loader.
+- `parts` holds one object file for each part (`component-000.o` is the program), sometimes small extra objects, the linker script `layout.ld`, and the records `components.json` and `inputs.json`. The folder must not exist before.
+- Link all object files, and use `layout.ld` instead of the scripts in `scripts/`; it contains them.
+- `validate_linked` prints nothing if the link is right. Run it in the folder in which you ran the driver.
+- A second program with the same `--cache` prints `"cache_hits": 1`: the library comes from the cache.
 
-### AArch64 BTI+PAC (opt-in)
+The program must not be position-independent (`-no-pie`), and neither the program nor the selected libraries may be stripped. [What is accepted](../../tools/sharedlib/README.md#what-is-accepted) has the complete list; a refusal prints a name from there, the file and the reason.
 
-`--target-identification aarch64-bti-pac` works with the AArch64 layout/tag-storage modes above;
-BTI and PAC are one feature, enabled together. Build libcheckpoint
-with `-DTEAPOT_EXPERIMENTAL_AARCH64_BTI=ON` and the same layout and tag storage.
-Every executable and selected library must use the same target-identification mode. The
-mode is part of each cache key and manifest. Software objects cannot be mixed into a BTI/PAC link.
+## Options
 
-Use the generated `layout.ld` **instead of** also passing `AArch64Bti.ld`: it collects all
-components' `.teapot_bti_normal` inputs into one 64 KiB-aligned guarded output section,
-defines the bounds once, and places the enforcement probes and padding beyond the allowed
-application targets. The transient copy, native-landing detours, runtime and writable data
-remain outside that region. Export markers start with `bti jc`; return and range checks remain.
+### If a file is refused
 
-Include **every** object in the manifest's `link_support`, including `bti-startup.o`. Its
-preinit entry installs the runtime signal handler and verifies/enables BTI before selected
-constructors, without enabling speculation early. Main enables speculation as before. The
-new strong runtime entry rejects linking an old/non-BTI archive, and runtime activation
-refuses unsupported CPUs/OS mappings rather than silently falling back. Constructors and
-external, unrewritten code are not newly made speculative by this mode.
+These options are off by default, because each accepts something that the driver cannot check completely.
 
-For each component the driver:
-
-1. Validates the binding, dependency and startup contract. Each selected exported function must be recovered
-   uniquely in `.text`.
-2. Lifts the original ELF on its own and keeps DDisasm's standalone ABI liveness and CFI. Missing liveness masks
-   mean all-live; the liveness of a particular linked caller is never imported.
-3. Runs every default Teapot pass with ROB 250 and nesting off, in the mode's layout. Exported entries receive the
-   complete indirect-branch marker before normal-path stack poisoning. Direct transfers to a validated provider may
-   continue into its instrumented code; unknown or external transfers keep their rollback and checks.
-4. Prints and assembles a real `ET_REL` object. The printed assembly is assembled as it is.
-
-`OUT` then holds `component-000.o` (the executable), one object per selected library, any lifecycle support objects,
-the linker script `layout.ld`, and the `components.json` and `inputs.json` manifests.
-
-### Single-layout opt-ins (default off)
-
-Each of these turns one refusal into a recorded assumption for one input ELF, named by its sha256. Use one only
-for an ELF whose run needs it; the record says which assumption was made.
-
-| Option | Input binding | Record in component.json |
+| Option | Refusal | Meaning |
 |---|---|---|
-| `--riscv64-compared-end-pointers SHA256` (repeatable) | that RV64 ELF | `riscv64_compared_end_pointers`, `riscv_anchor_rebinds` rows with no uses |
-| `--aarch64-narrow-table-islands-assume-unproved WAIVERS.json` (repeatable; needs `--aarch64-narrow-table-islands`) | the entries' ELF sha256 keys; original ELF addresses | `aarch64_narrow_table_waivers` |
-| `leave_unclaimed_fields` key of a waiver entry | same entry | `aarch64_narrow_table_left_unclaimed` |
+| `--resolve-selected-versions` | `SELECTED_SYMBOL_VERSION_DEFINITION`, `…_REFERENCE` | A selected library has versioned symbols. References are bound to the right version at the link. |
+| `--preserve-selected-lifecycle` | `CUSTOM_CONSTRUCTOR_OR_DESTRUCTOR`, `CUSTOM_DT_INIT`, `UNSUPPORTED_CRT_CALLBACK…`, `NONLOCAL_UNWIND` for `__cxa_atexit` | Keeps constructors and destructors of selected libraries. Their order relative to those of other libraries can change. |
+| `--preserve-nonlocal-jumps` | `NONLOCAL_UNWIND` for `longjmp`, `setcontext` and similar functions | Keeps these calls. |
+| `--preserve-weak-imports` | `WEAK_BINDING` | Undefined weak symbols stay undefined and weak. |
+| `--allow-executable-weak-callbacks` | `WEAK_BINDING` | A library calls a weak function that only the program defines. |
+| `--allow-runtime-symbol-lookup` | `RUNTIME_SYMBOL_LOOKUP` | Allows `dlopen`, `dlsym` and similar functions. Libraries loaded this way are not rewritten, and `dlsym` may not find functions of selected libraries. |
+| `--allow-ambiguous-data-pointers` | DDisasm stops at ambiguous data words | DDisasm guesses which numbers in the data are pointers and warns. A wrong guess changes a number of the program. Linking the inputs with `-Wl,--emit-relocs` is the better way. |
+| `--relocation-complete-data` | | You assert that a relocation exists for every pointer in the data, so all other words are numbers. Only for inputs linked with `-Wl,--emit-relocs`. |
 
-Version-1 waiver manifests were bound to one DDisasm lift and named some fields after widening;
-`tools/sharedlib/aarch64_waivers.py convert` turns them into version-2 manifests (one per ELF) and
-`aarch64_waivers.py check` validates any manifest against its ELF. Each option enters only the cache key of the
-component it names.
+### Architecture and runtime
 
-## Linking and validation
+`--mode` must fit the runtime. The driver compares it with the contract file before it disassembles anything.
 
-Link `component-000.o`, the library objects (or an archive of them) and the support objects as a non-PIE executable
-without start files, using `OUT/layout.ld`, one runtime built for the same mode (libcheckpoint with its DIFT
-wrapper archives, and after them honggfuzz's libhfuzz, which a coverage runtime requires) and the mode's ASan
-runtime. The script gathers every component's normal and transient code into two application-wide ranges and
-gives each component its own coverage-guard storage, based on the guard-start symbol after input-section
-alignment.
+| Mode | CMake options of the runtime |
+|---|---|
+| `x64` (default on x86-64) | |
+| `aarch64-vma42` (default on AArch64) | |
+| `aarch64-vma39`, `aarch64-vma48` | `-DTEAPOT_DIFT_LAYOUT=` with the same name |
+| `aarch64-vma42-mte`, `aarch64-vma48-mte` | the layout and `-DTEAPOT_AARCH64_TAG_STORAGE=mte` |
+| `riscv64` (default on RISC-V) | `-DTEAPOT_DIFT_LAYOUT=riscv64-sv39 -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON` |
+| `riscv64-lp64-pure`, with `--riscv-profile lp64-pure` | `-DTEAPOT_DIFT_LAYOUT=riscv64-sv39 -DTEAPOT_RISCV_PROFILE=lp64-pure -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=OFF` |
 
-If `components.json` contains `required_linker_flags`, pass every entry to the
-final linker (with `-Xlinker` before each entry when using a compiler driver).
-These preserve the executable's existing GNU_UNIQUE dynamic object exports and
-definitions also provided by external DSOs (executable interposition);
-the reconstructed objects retain their original binding and visibility.
-GNU_UNIQUE definitions remain unsupported in selected libraries.
+For another architecture, `--cc` names its GCC and `--external` its libraries, for example `/usr/aarch64-linux-gnu/lib/libc.so.6` and `/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1`. The link needs the options of [docs/architectures.md](../../docs/architectures.md), with `layout.ld` as the script: `-Wl,--emit-relocs` on AArch64, `-Wl,--no-relax` on RISC-V. If `components.json` has `required_linker_flags`, pass each of them with `-Xlinker` in front; they also keep names of the program visible that other libraries look up. On AArch64, `validate_linked` includes `transfer_audit` and removes the relocations afterwards.
 
-After the final link, validate retained COPY destinations and those original
-dynamic exports against the admission record:
+`--target-identification aarch64-bti-pac` is described in [BTI.md](../hardware_targets/BTI.md).
 
-```sh
-PYTHONPATH=. python3 -m tools.sharedlib.validate_linked --inputs OUT/inputs.json FINAL_ELF
-```
+### Rewriting
 
-When linking the pinned honggfuzz archives, repeat `--fuzzer-archive PATH` for
-each archive in the validator command. On x64 and RV64 the generated layout
-can retain an executable's own TLS alongside those archives. The validator
-checks each original variable's thread-pointer displacement and the original
-TLS initializer, including pointer relocations. On x64 a zero-filled archive
-prefix can become part of the file image when the executable has initialized TLS.
+`--enable-nested-speculation`, `--nested-density`, `--fault-continue`, `--fault-continue-secret-indirect`, `--transient-store-guard`, `--transient-store-guard-gated` and the options for AArch64 jump tables mean the same as in [docs/options.md](../../docs/options.md) and hold for all parts. Adaptive prechecks, source lines and the `--disable-…` options are not available.
 
-Both RV profiles use `-Wl,--no-relax` at the owned instrumented final
-compiler-driver link; pure also uses `-Wl,-z,separate-code`. These are plain
-flags and do not change baseline or object-assembly flags.
+Two options accept something for one input file only and record it in `components.json`:
 
-Use the real LP64 ASan runtime and run the final ELF directly with
-`qemu-riscv64 -R 0x4000000000 -cpu rv64,f=false,d=false,zfa=false,zfh=false,zfhmin=false,zicond=true`
-and the LP64 sysroot/library paths. Pure SIGILL is fatal. Pure adaptive fault
-training/publishing is not yet supported.
+- `--riscv64-compared-end-pointers SHA256`: in the RISC-V file with this SHA-256, an address that points into a section that is not printed, and that is only compared, is taken as the end of the data block in front of it.
+- `--aarch64-narrow-table-islands-assume-unproved FILE`: the list from `docs/options.md`; its entries name the file by SHA-256. `python3 tools/sharedlib/aarch64_waivers.py check FILE --elf PROGRAM` compares the addresses in the list with the program.
 
-## Cache
+### Others
 
-Each cache entry is immutable and content-addressed. It holds the original and instrumented IR, the printed
-assembly, the object, the command logs and SHA-256 manifests, and every file is re-hashed on a hit. The key covers
-the input ELF bytes, its role and initializer priority, the selected and external libraries' bytes and binding
-names, the Teapot and gtirb-rewriting sources, the converter, the driver, the runtime
-contract (its ABI fingerprint and coverage mode, so objects with and without coverage pushes never share an entry),
-the pass options, the ROB length, the mode and its layout. It also covers the bytes of every tool that
-shapes the output, with its shared libraries: DDisasm, gtirb-pprinter, the compiler driver and the `as` and `cc1` it
-runs (clang has no separate `cc1`). The Python side enters as the interpreter; the `.py` and `.so` files of gtirb,
-pyelftools and protobuf; every file of llvmlite and its LLVM, mcasm, capstone, gtirb-capstone, gtirb-functions,
-gtirb-layout and leb128; and the version of every installed distribution. Tool paths are not key material; each
-run records them in `tools.json`. A library's key leaves out the executable's bytes but not its binding contract,
-so another program with the same contract reuses the same instrumented library. This cache is separate from the
-converter's cache of ordinary IR and objects.
+`--jobs N` (1 to 8, default 2) is the number of threads of DDisasm. `--teapot`, `--rewriting`, `--converter`, `--ddisasm` and `--pprinter` name the tools; their contents are part of the cache key. The driver always uses the Teapot of its own checkout and refuses another path.
 
-The ambiguity opt-in remains explicit in the component cache key, component
-result and final manifest. Strict and opt-in components use separate entries.
-The original `lift/stderr`, command and IR remain checksummed cache artifacts.
-Fresh lifts refuse unexplained frontend warnings.
+## Fuzzing
 
-## Limitations
+Build the runtime for fuzzing, rewrite with its contract and add honggfuzz's archives to the link as in [docs/fuzzing.md](../../docs/fuzzing.md). `validate_linked` fails for such a program, unless the archives are exactly the ones whose checksums it knows (`--fuzzer-archive`); check a link with the normal runtime instead. All parts share one numbering of the coverage points.
 
-- Restore points are placed from each component's standalone liveness. Near the ROB limit, instruction counters,
-  and so which reports appear, can therefore differ from a whole-program rewrite of the same program.
-- Nested speculation only with `--enable-nested-speculation` and the hashed nested runtime
-  (`libcheckpoint_nested_hashed`) for every component; `--nested-density J` (default 0) applies to
-  every component of the closure. Each component numbers its hashed checkpoint sites from zero, so
-  equal site indices in different components share hash inputs.
-- No parallel execution and no constructor ordering beyond the converter's contract.
+## The cache
 
+An entry belongs to the contents of the input file and of everything that shapes the result: the names that the parts share, the other libraries, the options, the interface of the runtime, Teapot, DDisasm, printer, assembler and the Python packages. The program's own contents are not part of a library's key. Any change in Teapot renews all entries; delete the folder when it gets too big.
 
-For x64 final links, the generated `layout.ld` places libcheckpoint's existing
-instrumentation-state preinit before ASan's preinit. ASan can call executable
-exports such as `pthread_key_create` before main; the DIFT shadow must already
-exist at that point. This keeps the program's original interposition and leaves
-checkpoint enabling at main. `validate_linked` rejects an instrumented x64 ELF
-whose runtime preinit is not first. For standalone Teapot output, add
-`-Wl,-T,/path/to/teapot/scripts/X64EarlyRuntime.ld` to the final link. Existing
-component objects can be relinked with that script, without rewriting them.
+An entry holds the disassembly, the rewritten GTIRB, the assembly, the object file and all logs (`lift/stderr` has DDisasm's warnings). A rewrite that failed leaves its files in `KEY.building-…`. Files are checked against their SHA-256 at every use.
 
-RV component links use `scripts/RISCV64EarlyRuntime.ld`: the validated CRT
-`load_gp` pointer is emitted in `.teapot_crt_preinit`, placed first in the final
-preinit array, followed by runtime shadow setup and then ASan. For a cached
-component produced before this change, rename its single validated CRT
-`.preinit_array` input section to `.teapot_crt_preinit` with target objcopy
-before relinking. `validate_linked` checks the final pointer order.
+## Limits
 
-AArch64 links also use `scripts/X64EarlyRuntime.ld` (the existing shared
-early-runtime fragment): the runtime maps its helper and DIFT shadows before
-ASan can call an interposed executable export. Cached component objects can
-be relinked with this fragment; their instrumentation is unchanged. Use an
-ARM runtime with allocation-free early stack-map discovery.
+- The limits of [Teapot itself](../../docs/internals.md#limits-of-the-analysis), and those of [the accepted files](../../tools/sharedlib/README.md#what-is-accepted): the most important ones are no C++ exceptions, no IFUNCs and no exported thread-local variables in selected libraries. The program may use C++ exceptions if libstdc++ and libgcc stay external.
+- Constructors of selected libraries run before those of the program, in the order of their dependencies.
+- With nested speculation, each part numbers its branches from zero. Branches with the same number in different parts are sampled at the same positions.
