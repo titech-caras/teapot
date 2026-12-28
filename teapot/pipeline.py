@@ -44,6 +44,7 @@ from teapot.riscv_profile import PURE, RiscvProfileError
 from teapot.preprocess.contract_record import add_contract_record
 from teapot.preprocess.create_guards import create_guards
 from teapot.preprocess.integral_code_targets import normalize_integral_code_targets
+from teapot.preprocess.section_padding import keep_padding_before_symbols
 from teapot.preprocess.unused_dynamic_anchors import remove_unused_dynamic_anchors
 from teapot.preprocess.runtime_names import refuse_runtime_names, rename_local_runtime_symbols
 from teapot.preprocess.printable_names import rename_unprintable_symbols
@@ -295,6 +296,8 @@ class TeapotPipeline:
             _add_arch_feature(self.module, AARCH64_MTE_ARCH_FEATURE)
         self.text_section = [section for section in self.module.sections if section.name == ".text"][0]
         self.decoder = CachedGtirbInstructionDecoder(self.module.isa)
+        padded = keep_padding_before_symbols(self.module)
+        print(f"[teapot] symbols in the padding behind a section: {padded}", flush=True)
         if self.value_translation is not None:
             self.value_translation.emit(self.module)
         remove_unused_dynamic_anchors(self.module)
