@@ -27,7 +27,7 @@ Compilers store some switch tables as bytes or halfwords, which are too small fo
 
 | Option | Meaning |
 |---|---|
-| `--aarch64-value-translation` | Leaves the tables as they are and translates the value that was loaded. |
+| `--aarch64-value-translation` | Leaves the tables as they are and translates the value that was loaded. A table entry that no jump known to Teapot reads stops the rewrite. |
 | `--assume-private-jump-tables` | Widens also where the proof fails only because the table's address leaves the function, see [private-jump-tables.md](private-jump-tables.md). Unsafe if other code reads the table. |
 | `--aarch64-narrow-table-islands` | Keeps the narrow tables and sends the jumps through stubs within reach. |
 

@@ -12,9 +12,10 @@ target set that is too large only costs pads, one that is too small stops.
 Translating original code locations follows ARMore (USENIX Security 2023) and
 keeping the original data in place follows SAFER (USENIX Security 2023).
 
-Known limits: arithmetic on return addresses, and a code address whose
-arithmetic is hidden behind memory or a call, are not seen (as for every
-rewriter that moves code).
+Known limits: arithmetic on return addresses, a code address whose arithmetic
+is hidden behind memory or a call, and arithmetic on the address of a function
+or a named label that ends in anything but a BR are not seen, unless the lift
+holds the table's entries (as for every rewriter that moves code).
 """
 from bisect import bisect_right
 from collections import defaultdict
@@ -209,17 +210,16 @@ class ValueTranslation:
         That can be too far, which only adds pads.
         """
         sizes = module.aux_data['symbolicExpressionSizes'].data
-        translated = {(d.base, d.width) for d in self.dispatches}
         fields = defaultdict(set)
         for interval in module.byte_intervals:
             for pos, expr in list(interval.symbolic_expressions.items()):
                 width = sizes.get(gtirb.Offset(interval, pos))
-                if (isinstance(expr, gtirb.SymAddrAddr) and expr.scale == 4
-                        and (symbol_address(expr.symbol2), width) in translated):
+                if isinstance(expr, gtirb.SymAddrAddr) and expr.scale == 4 and width != 4:
                     fields[symbol_address(expr.symbol2), width].add(interval.address + pos)
-                    # Only the lift's reading of the bytes goes; the bytes are original. A field that no
-                    # translated dispatch reads stays: its value must follow the code.
-                    del interval.symbolic_expressions[pos], sizes[gtirb.Offset(interval, pos)]
+                    # Only the lift's reading of the bytes goes; the bytes are original.
+                    del interval.symbolic_expressions[pos]
+                    sizes.pop(gtirb.Offset(interval, pos), None)
+        unread = {(at, *kind) for kind, places in fields.items() for at in places}
         starts = self.debug_starts = {d.add: self._table_starts(d) for d in self.dispatches}
         labels = sorted(set().union(*starts.values()) | {
             symbol_address(s) for s in module.symbols if isinstance(s.referent, gtirb.DataBlock) and not s.at_end})
@@ -235,7 +235,9 @@ class ValueTranslation:
                 n = bisect_right(labels, start)
                 interval = next(iter(module.byte_intervals_on(start)))
                 end = interval.address + len(interval.contents)
-                positions.update(range(start, min([end, *labels[n:n + 1]]) - d.width + 1, d.width))
+                table = range(start, min([end, *labels[n:n + 1]]) - d.width + 1, d.width)
+                positions.update(table)
+                unread.difference_update((at, d.base, d.width) for at in table)
             values = set()
             for at in positions:
                 interval = next(iter(module.byte_intervals_on(at)))
@@ -250,6 +252,9 @@ class ValueTranslation:
             if d.width == 2:  # only the range of the known targets, not 65536 entries
                 near = [(at - d.base) // 4 for at in d.targets.values()]
                 d.low, d.count = min(near), max(near) - min(near) + 1
+        # Its bytes would keep the original distance, and whatever code reads them would jump to an old address.
+        if unread:
+            self._refuse(min(unread)[0], 'no known dispatch reads this jump-table entry')
 
     # -- the rewrite -----------------------------------------------------
 

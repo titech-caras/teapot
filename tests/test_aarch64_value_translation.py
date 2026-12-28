@@ -53,17 +53,24 @@ class ValueTranslationTests(unittest.TestCase):
                 dispatch, = plan.dispatches
                 self.assertEqual((dispatch.signed, dispatch.width, dispatch.count), (signed, 1, 256))
 
-    def test_a_field_that_no_translated_dispatch_reads_stays(self):
-        module, block, data = self.fixture()
-        other = next(module.symbols_named('loop_case1'))  # the translated dispatch counts from loop_case0
-        data.symbolic_expressions[2] = unowned = gtirb.SymAddrAddr(4, 0, other, other)
-        sizes = module.aux_data['symbolicExpressionSizes'].data
-        sizes[gtirb.Offset(data, 2)] = 1
-        plan = ValueTranslation()
-        plan.plan(module)
-        self.assertEqual(len(plan.dispatches), 1)
-        self.assertEqual(data.symbolic_expressions, {2: unowned})
-        self.assertEqual(sizes[gtirb.Offset(data, 2)], 1)
+    def test_an_entry_that_no_known_dispatch_reads_is_refused(self):
+        # Other code reads it (say a BLR). Its byte would keep the old distance, and that code jump to an old address.
+        for base, labelled, accepted in (('loop_case1', False, False),  # no dispatch counts from here
+                                         ('loop_case0', True, False),  # a second table with the base of a known one
+                                         ('loop_case0', False, True)):  # one more entry of the known table
+            with self.subTest(base=base, labelled=labelled):
+                module, _, data = self.fixture()
+                symbol = next(module.symbols_named(base))
+                data.symbolic_expressions[2] = gtirb.SymAddrAddr(4, 0, symbol, symbol)
+                module.aux_data['symbolicExpressionSizes'].data[gtirb.Offset(data, 2)] = 1
+                if labelled:
+                    gtirb.Symbol('other', payload=next(b for b in data.blocks if b.offset == 2), module=module)
+                if accepted:
+                    ValueTranslation().plan(module)
+                    self.assertFalse(data.symbolic_expressions)
+                else:
+                    with self.assertRaisesRegex(ValueError, '0x2002: no known dispatch reads this jump-table entry'):
+                        ValueTranslation().plan(module)
 
     def test_list_names_original_addresses_and_one_stop(self):
         module, _, _ = self.fixture()
