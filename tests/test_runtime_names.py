@@ -26,7 +26,7 @@ from teapot.passes.preprocessing import import_symbols_pass
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.preprocess.runtime_names import (RuntimeNameError, WEAK_ANNOTATION_FUNCTIONS,
                                            refuse_runtime_names, rename_local_runtime_symbols)
-from teapot.components import convert as converter, driver as DRIVER
+from teapot.components import conversion, driver as DRIVER
 from test_live_register_preservation import make_module
 from test_rewrite_reproducibility import VARIANTS
 from runtime_contract_support import fixture_contract, fixture_contract_path
@@ -150,7 +150,7 @@ GENERATED_EXAMPLES = (
     "open__dift_wrapper__", "raise__teapot_wrapper__", "teapot_aarch64_bti_pac_rewrite_marker",
 )
 # Names an input may have: functions Teapot leaves uninstrumented (teapot/configs/blacklist.py), the component
-# converter's own names, which it guards itself (teapot/components/convert.py), and others near the reserved ones.
+# converter's own names, which it guards itself (teapot/components/conversion.py), and others near the reserved ones.
 ORDINARY_EXAMPLES = (
     "teapot_setup", "__teapot_specvariant_setup", "__teapot_selected_version_00", "__teapot_lifecycle_00",
     "__teapot_recovered_data_1000", "my__teapot_value", "teapot", "libcheckpoint_contract", "dift_wrapper",
@@ -589,12 +589,12 @@ def build_component(ir, role):
 
     with tempfile.TemporaryDirectory() as directory, patch.object(DRIVER, "run"), \
             patch.object(DRIVER.gtirb.IR, "load_protobuf", return_value=ir), \
-            patch.object(converter, "validate_frontend_diagnostics", return_value=[]), \
+            patch.object(DRIVER, "validate_frontend_diagnostics", return_value=[]), \
             patch.object(DRIVER, "TeapotPipeline", side_effect=rewrite_stub):
         (Path(directory) / "lift").mkdir()
         (Path(directory) / "lift" / "stderr").write_text("")
         try:
-            DRIVER.build_component(args, converter, component_item(role), {}, "a" * 64, frozenset(), 100,
+            DRIVER.build_component(args, component_item(role), {}, "a" * 64, frozenset(), 100,
                                    Path(directory))
         except Rewritten:
             return rewritten[0]
@@ -636,7 +636,7 @@ class ComponentPreflightTests(unittest.TestCase):
                 # The converter alone gives the versioned scratchpad its linker name __teapot_selected_version_*,
                 # which the rewrite's own check permits.
                 ir, module = component_lift(role, "scratchpad")
-                converter.resolve_selected_symbol_versions(module, component_item(role), {"libversions.so"})
+                conversion.resolve_selected_symbol_versions(module, component_item(role), {"libversions.so"})
                 self.assertEqual(list(module.symbols_named("scratchpad")), [])
                 refuse_runtime_names(module, ["scratchpad"], generated=is_generated_name)
                 # The driver refuses the input before converting it.

@@ -2,7 +2,8 @@
 from types import SimpleNamespace
 import unittest
 
-from teapot.components.convert import StartupImage, Unsupported
+from teapot.components.common import Unsupported
+from teapot.components.startup import StartupImage
 
 
 class Section(dict):

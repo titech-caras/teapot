@@ -4,8 +4,13 @@ To find gadgets in a program and its libraries, use the [component driver](compo
 
 | File in `teapot/components` | Purpose |
 |---|---|
-| `convert.py` | inspection and conversion: functions that the driver calls |
-| `validate_linked.py` | checks a linked, rewritten program |
+| `inspection.py`, `startup.py`, `elf_symbols.py`, `tls.py` | what an input file contains, and whether it can be accepted |
+| `closure.py` | whether program and libraries together define every name exactly once |
+| `frontend.py` | the call of DDisasm, and which of its warnings are harmless |
+| `conversion.py`, `unwind.py` | the changes that make a lifted library a part of the program |
+| `driver.py`, `identity.py`, `targets.py` | rewriting, the cache and the linker script |
+| `link_objects.py` | small object files that the link needs beside the rewritten ones |
+| `validate_linked.py`, `linked_tls.py` | check of a linked, rewritten program |
 | `printer_payload.py` | starts the printer for parts above protobuf's limit of 2 GiB; works only in the image |
 
 ## Checking a link
@@ -22,7 +27,7 @@ Run it in the folder in which the driver ran. It checks
 - that thread-local variables kept their places and initial values,
 - on AArch64, that no jump inside rewritten code goes through a linker stub that changes registers. For this the link needs `-Wl,--emit-relocs`; the relocations are removed afterwards, unless you say `--keep-audit-relocs`.
 
-A program linked with honggfuzz fails, because the fuzzer adds thread-local variables. `--fuzzer-archive ARCHIVE` allows them, but only for one certain build of `libhfuzz.a` and `libhfcommon.a`, whose checksums are in `convert.py`.
+A program linked with honggfuzz fails, because the fuzzer adds thread-local variables. `--fuzzer-archive ARCHIVE` allows them, but only for one certain build of `libhfuzz.a` and `libhfcommon.a`, whose checksums are in `linked_tls.py`.
 
 ## What is accepted
 

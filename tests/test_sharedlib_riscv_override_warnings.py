@@ -8,7 +8,7 @@ import unittest
 
 import gtirb
 
-from teapot.components import convert as converter
+from teapot.components import common, frontend
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 PCRE2TEST = (FIXTURES / 'rv_frontend_override_pcre2test_gcc.stderr').read_text()
@@ -48,13 +48,13 @@ def item(role='executable', machine='EM_RISCV'):
 
 def validate(text, policy, source=None):
     module = gtirb.Module(name='fixture', isa=gtirb.Module.ISA.RISCV64)
-    return converter.validate_frontend_diagnostics(module, source or item(), text, policy)
+    return frontend.validate_frontend_diagnostics(module, source or item(), text, policy)
 
 
 class RiscvOverrideWarningTests(unittest.TestCase):
     def test_lifts_are_refused_without_the_override(self):
         for text in (PCRE2TEST, LIBCJSON, LEGACY + '\n', OUTSIDE + '\n'):
-            with self.subTest(text=text[:80]), self.assertRaises(converter.Unsupported):
+            with self.subTest(text=text[:80]), self.assertRaises(common.Unsupported):
                 validate(text, False, item('selected'))
 
     def test_outside_guess_is_recorded_with_its_assumption_inputs(self):
@@ -82,7 +82,7 @@ class RiscvOverrideWarningTests(unittest.TestCase):
 
     def test_only_the_exact_riscv_warnings_are_admitted(self):
         for text in (LEGACY, OUTSIDE):
-            with self.subTest(text=text[:60]), self.assertRaises(converter.Unsupported):
+            with self.subTest(text=text[:60]), self.assertRaises(common.Unsupported):
                 validate(text + '\n', True, item(machine='EM_X86_64'))
         bad = [UNRESOLVED,
                LEGACY.replace(' Relayout may', ' Relayout might'),
@@ -94,20 +94,20 @@ class RiscvOverrideWarningTests(unittest.TestCase):
                OUTSIDE.replace('crash.', 'crash. harmless'),
                OUTSIDE + ' trailing']
         for text in bad:
-            with self.subTest(text=text[:100]), self.assertRaises(converter.Unsupported):
+            with self.subTest(text=text[:100]), self.assertRaises(common.Unsupported):
                 validate(text + '\n', True)
 
     def test_a_constant_kept_as_a_number_is_recorded(self):
         for policy in (False, True):
             row, = validate(NUMBER + '\n', policy)
             self.assertEqual((row['category'], row['diagnostic']), ('riscv-lui-constant-kept-as-number', NUMBER))
-        with self.assertRaises(converter.Unsupported):
+        with self.assertRaises(common.Unsupported):
             validate(NUMBER + '\n', True, item(machine='EM_AARCH64'))
 
     def test_guesses_need_the_override(self):
         for text in GUESSES:
             with self.subTest(text=text[:80]):
-                with self.assertRaises(converter.Unsupported):
+                with self.assertRaises(common.Unsupported):
                     validate(text + '\n', False)
                 row, = validate(text + '\n', True)
                 places = [line for line in text.splitlines() if line.startswith('\t')]
@@ -115,7 +115,7 @@ class RiscvOverrideWarningTests(unittest.TestCase):
 
     def test_a_switch_with_a_numeric_table_is_refused(self):
         for policy in (False, True):
-            with self.assertRaises(converter.Unsupported):
+            with self.assertRaises(common.Unsupported):
                 validate(NUMERIC_SWITCH + '\n', policy)
 
 

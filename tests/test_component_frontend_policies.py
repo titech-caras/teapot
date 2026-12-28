@@ -6,7 +6,6 @@ import unittest
 from unittest.mock import patch
 
 from teapot.components import driver
-from teapot.components import convert as converter
 from frontend_diagnostic_support import component_frontend_fields
 from test_sharedlib_ambiguity_policy import args, item
 
@@ -21,7 +20,7 @@ class ComponentFrontendPoliciesTests(unittest.TestCase):
             context = {'allow_ambiguous_data_pointers': False, 'bindings': [],
                        'selected_libraries': [], 'runtime_contract': {'coverage': False}}
             built = []
-            def build(req, conv, src, key_data, key, selected, priority, directory):
+            def build(req, src, key_data, key, selected, priority, directory):
                 built.append(src['path'])
                 result = {'component_id': key, 'coverage': False,
                           **component_frontend_fields(directory, src, False)}
@@ -30,12 +29,12 @@ class ComponentFrontendPoliciesTests(unittest.TestCase):
                 return result
             with patch.object(driver, 'build_component', side_effect=build), \
                     patch.object(driver, 'validate_object'):
-                cold = driver.cached_component(request, converter, source, context, frozenset(), 0)
-                moved = driver.cached_component(request, converter,
+                cold = driver.cached_component(request, source, context, frozenset(), 0)
+                moved = driver.cached_component(request,
                     dict(source, path='/elsewhere/libtest.so.1.2'), context, frozenset(), 0)
-                renamed = driver.cached_component(request, converter,
+                renamed = driver.cached_component(request,
                     dict(source, path='/input/libtest.so.1'), context, frozenset(), 0)
-                warm = driver.cached_component(request, converter,
+                warm = driver.cached_component(request,
                     dict(source, path='/input/libtest.so.1'), context, frozenset(), 0)
             self.assertFalse(cold['cache_hit'])
             self.assertTrue(moved['cache_hit'])

@@ -10,8 +10,7 @@ import gtirb
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
-from teapot.components import driver
-from teapot.components import convert
+from teapot.components import closure, common, conversion, driver, elf_symbols, inspection, validate_linked
 from teapot.configs.runtime import is_generated_name
 
 
@@ -19,38 +18,38 @@ class ExecutablePreemptionTests(unittest.TestCase):
     def test_executable_exports_may_overlap_only_external_definitions(self):
         symbol = dict(name='unique_data', section=1, binding='STB_LOOS',
                       type='STT_OBJECT', visibility='STV_DEFAULT', size=4)
-        common = dict(machine='EM_X86_64', elf_flags=0, versions=[],
+        shared = dict(machine='EM_X86_64', elf_flags=0, versions=[],
                       version_definitions=[], symbols=[symbol])
-        main = dict(common, path='/main', role='executable', soname=None,
+        main = dict(shared, path='/main', role='executable', soname=None,
                     needed=['libunique.so'])
-        library = dict(common, path='/libunique.so', role='external',
+        library = dict(shared, path='/libunique.so', role='external',
                        soname='libunique.so', needed=[])
-        self.assertEqual(convert.validate_closure(main, [], [library]), [])
-        with self.assertRaisesRegex(convert.Unsupported, 'AMBIGUOUS_GLOBAL_BINDING'):
-            convert.validate_closure(main, [dict(library, role='selected')], [])
+        self.assertEqual(closure.validate_closure(main, [], [library]), [])
+        with self.assertRaisesRegex(common.Unsupported, 'AMBIGUOUS_GLOBAL_BINDING'):
+            closure.validate_closure(main, [dict(library, role='selected')], [])
         for change in (dict(binding='STB_GLOBAL'), dict(type='STT_FUNC'),
                        dict(visibility='STV_PROTECTED')):
             other = dict(library, symbols=[dict(symbol, **change)])
             with self.subTest(change=change):
-                convert.validate_closure(main, [], [other])
+                closure.validate_closure(main, [], [other])
                 self.assertEqual(main['external_interposition_exports'], ['unique_data'])
-                self.assertEqual(convert.executable_export_link_flags(main),
+                self.assertEqual(elf_symbols.executable_export_link_flags(main),
                                  ['--export-dynamic-symbol=unique_data'])
         for binding in ('STB_GLOBAL', 'STB_WEAK', 'STB_LOOS'):
             for kind in ('STT_FUNC', 'STT_OBJECT', 'STT_NOTYPE'):
                 main['symbols'] = [dict(symbol, binding=binding, type=kind)]
-                convert.validate_closure(main, [], [library])
+                closure.validate_closure(main, [], [library])
                 expected = main['symbols'][0]
-                with patch.object(convert, 'dynamic_symbol_records', return_value=(
+                with patch.object(validate_linked, 'dynamic_symbol_records', return_value=(
                         [dict(expected, address=0x1234)], [], [])):
-                    convert.validate_linked_executable_exports(None, main)
+                    validate_linked.validate_linked_executable_exports(None, main)
                 for change in (dict(section='SHN_UNDEF'), dict(binding='STB_LOCAL'),
                                dict(visibility='STV_HIDDEN'), dict(version='WRONG')):
-                    with patch.object(convert, 'dynamic_symbol_records', return_value=(
+                    with patch.object(validate_linked, 'dynamic_symbol_records', return_value=(
                             [dict(expected, **change)], [], [])), self.assertRaisesRegex(
-                                convert.Unsupported, 'MISSING_EXECUTABLE_EXPORT'):
-                        convert.validate_linked_executable_exports(None, main)
-        convert.validate_closure(main, [], [dict(library, symbols=[])])
+                                common.Unsupported, 'MISSING_EXECUTABLE_EXPORT'):
+                        validate_linked.validate_linked_executable_exports(None, main)
+        closure.validate_closure(main, [], [dict(library, symbols=[])])
         self.assertNotIn('external_interposition_exports', main)
 
     def test_main_preempts_got_plt_but_not_local_references(self):
@@ -62,18 +61,18 @@ class ExecutablePreemptionTests(unittest.TestCase):
                               'void *ptr = &api;\n')
             subprocess.run(['gcc', '-O0', '-fPIC', '-shared', '-nostdlib',
                             '-Wl,-soname,libpreempt.so', str(source), '-o', str(library)], check=True)
-            selected = convert.inspect(library, 'selected')
+            selected = inspection.inspect(library, 'selected')
             definitions = {s['name']: s for s in selected['symbols'] if s['name'] in ('api', 'data')}
             main = dict(path='/main', role='executable', machine='EM_X86_64', elf_flags=0, entry=0,
                         needed=['libpreempt.so'], soname=None, versions=[], version_definitions=[],
                         symbols=[copy.deepcopy(s) for s in definitions.values()])
-            self.assertEqual(convert.validate_closure(main, [selected], []), ['libpreempt.so'])
+            self.assertEqual(closure.validate_closure(main, [selected], []), ['libpreempt.so'])
             self.assertEqual(set(selected['executable_interpositions']), {'api', 'data'})
-            self.assertNotIn('api', driver.exports(selected, convert))
-            self.assertNotIn('data', driver.exports(selected, convert, False))
+            self.assertNotIn('api', driver.exports(selected))
+            self.assertNotIn('data', driver.exports(selected, False))
             context = dict(selected_libraries=[('libpreempt.so', 'bytes')],
                            bindings=[('api', 'executable'), ('call', 'libpreempt.so')])
-            self.assertIn(('api', 'executable'), driver.component_bindings(selected, convert, context))
+            self.assertIn(('api', 'executable'), driver.component_bindings(selected, context))
 
             module = gtirb.Module(name='lib', isa=gtirb.Module.ISA.X64)
             gtirb.IR(modules=[module])
@@ -116,11 +115,11 @@ class ExecutablePreemptionTests(unittest.TestCase):
             module.aux_data['symbolForwarding'] = gtirb.AuxData(forwarding, 'mapping<UUID,UUID>')
             collisions = [gtirb.Symbol(name='.L__component_interposed_' + name, module=module)
                           for name in definitions]
-            with self.assertRaisesRegex(convert.Unsupported, 'UNRECOVERED_INTERPOSITION'):
-                convert.bind_executable_interpositions(module, selected)
+            with self.assertRaisesRegex(common.Unsupported, 'UNRECOVERED_INTERPOSITION'):
+                conversion.bind_executable_interpositions(module, selected)
             for symbol in collisions:
                 module.symbols.discard(symbol)
-            convert.bind_executable_interpositions(module, selected)
+            conversion.bind_executable_interpositions(module, selected)
             for slot, name in slots:
                 target = forwarding[slot]
                 self.assertEqual(target.name, name)
@@ -138,8 +137,8 @@ class ExecutablePreemptionTests(unittest.TestCase):
                         other['symbolic_lookup'] = True
                     else:
                         external = [dict(other, path='/external', role='external', soname='external.so')]
-                    with self.assertRaisesRegex(convert.Unsupported, 'AMBIGUOUS_GLOBAL_BINDING'):
-                        convert.validate_closure(main, [other], external)
+                    with self.assertRaisesRegex(common.Unsupported, 'AMBIGUOUS_GLOBAL_BINDING'):
+                        closure.validate_closure(main, [other], external)
 
 
 if __name__ == '__main__':

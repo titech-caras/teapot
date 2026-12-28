@@ -15,7 +15,7 @@ import unittest
 import gtirb
 from elftools.elf.elffile import ELFFile
 
-from teapot.components import convert as converter
+from teapot.components import common, conversion, inspection
 
 
 LOAD_GP = 0x10420
@@ -56,7 +56,7 @@ class RiscvPreinitAlignmentTests(unittest.TestCase):
             subprocess.run(['riscv64-linux-gnu-gcc', '-no-pie', '-Wl,--emit-relocs',
                             '-Wl,--no-relax', str(source), '-o', str(binary)],
                            check=True, capture_output=True)
-            self.assertIn('preinit_contract', converter.inspect(binary, 'executable'))
+            self.assertIn('preinit_contract', inspection.inspect(binary, 'executable'))
             data = bytearray(binary.read_bytes())
             elf = ELFFile(io.BytesIO(data))
             names = [section.name for section in elf.iter_sections()]
@@ -69,8 +69,8 @@ class RiscvPreinitAlignmentTests(unittest.TestCase):
             struct.pack_into('<Q', data, header + 8, relocation['sh_flags'] | 2)
             struct.pack_into('<I', data, header + 40, names.index('.dynsym'))
             binary.write_bytes(data)
-            with self.assertRaisesRegex(converter.Unsupported, 'unrelocated pointer|UNSUPPORTED_RELOCATION'):
-                converter.inspect(binary, 'executable')
+            with self.assertRaisesRegex(common.Unsupported, 'unrelocated pointer|UNSUPPORTED_RELOCATION'):
+                inspection.inspect(binary, 'executable')
 
     def test_raise_alignment_without_changing_bytes_and_retain_it_in_serialized_ir(self):
         for initial in (None, 1, 4, 8, 16):
@@ -78,13 +78,13 @@ class RiscvPreinitAlignmentTests(unittest.TestCase):
                 ir, module, interval, blocks, other, item = lifted_preinit(alignment=initial)
                 block = blocks[0]
                 before = bytes(interval.contents)
-                self.assertEqual(converter.align_executable_preinit_array(module, item), 1)
+                self.assertEqual(conversion.align_executable_preinit_array(module, item), 1)
                 expected = max(initial or 1, 8)
                 self.assertEqual(module.aux_data['alignment'].data[block], expected)
                 self.assertEqual(module.aux_data['alignment'].data[other], 4)
                 self.assertEqual(bytes(interval.contents), before)
                 self.assertEqual((block.address, block.size), (PREINIT_ADDRESS, 8))
-                self.assertEqual(converter.align_executable_preinit_array(module, item), 1)
+                self.assertEqual(conversion.align_executable_preinit_array(module, item), 1)
                 self.assertEqual(module.aux_data['alignment'].data[block], expected)
                 encoded = io.BytesIO()
                 ir.save_protobuf_file(encoded)

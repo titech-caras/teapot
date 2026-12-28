@@ -2,7 +2,7 @@
 import copy
 import unittest
 
-from teapot.components import convert as converter
+from teapot.components import closure, common
 from teapot.components import driver
 
 
@@ -15,22 +15,22 @@ def callback(**updates):
     return result
 
 
-def closure(lookup=False):
-    common = {
+def inputs(lookup=False):
+    shared = {
         'machine': 'EM_RISCV', 'elf_flags': 5, 'riscv_profile': 'lp64d',
         'versions': [], 'version_definitions': [], 'symbolic_lookup': False,
         'static_symbols': [], 'allow_executable_weak_callbacks': True,
         'allow_runtime_symbol_lookup': lookup,
         'weak_callback_closure_validated': False, 'entry': 0,
     }
-    executable = dict(common, path='/inputs/main', role='executable', soname=None,
+    executable = dict(shared, path='/inputs/main', role='executable', soname=None,
                       needed=['libselected.so', 'libc.so.6'], sha256='1' * 64,
                       symbols=[callback()], executable_weak_callbacks=['application_callback'])
-    selected = dict(common, path='/inputs/libselected.so', role='selected',
+    selected = dict(shared, path='/inputs/libselected.so', role='selected',
                     soname='libselected.so', needed=['libc.so.6'], sha256='2' * 64,
                     symbols=[callback(section='SHN_UNDEF', type='STT_NOTYPE', address=0, size=0)],
                     executable_weak_callbacks=['application_callback'])
-    external = dict(common, path='/inputs/libc.so.6', role='external', soname='libc.so.6',
+    external = dict(shared, path='/inputs/libc.so.6', role='external', soname='libc.so.6',
                     needed=[], sha256='3' * 64, symbols=[],
                     executable_weak_callbacks=[], allow_runtime_symbol_lookup=False)
     # No mutable list is shared across role records.
@@ -41,21 +41,21 @@ class ComposedWeakCallbackTests(unittest.TestCase):
     def test_closure_guards_real_exports_with_both_lookup_settings(self):
         for lookup in (False, True):
             with self.subTest(lookup=lookup):
-                executable, selected, external = closure(lookup)
-                with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING'):
-                    driver.exports(executable, converter)
-                self.assertEqual(converter.validate_closure(executable, selected, external), ['libselected.so'])
+                executable, selected, external = inputs(lookup)
+                with self.assertRaisesRegex(common.Unsupported, 'WEAK_BINDING'):
+                    driver.exports(executable)
+                self.assertEqual(closure.validate_closure(executable, selected, external), ['libselected.so'])
                 self.assertTrue(executable['weak_callback_closure_validated'])
                 self.assertTrue(selected[0]['weak_callback_closure_validated'])
-                self.assertEqual(driver.export_bindings(executable, selected, external, converter),
+                self.assertEqual(driver.export_bindings(executable, selected, external),
                                  [('application_callback', 'executable')])
                 self.assertEqual(executable['symbols'][0]['binding'], 'STB_WEAK')
                 ctx = {'bindings': [('application_callback', 'executable')],
                        'selected_libraries': [('libselected.so', '2' * 64)]}
-                self.assertEqual(driver.component_bindings(selected[0], converter, ctx), ctx['bindings'])
+                self.assertEqual(driver.component_bindings(selected[0], ctx), ctx['bindings'])
                 selected[0]['weak_callback_closure_validated'] = False
-                with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING'):
-                    driver.exports(selected[0], converter)
+                with self.assertRaisesRegex(common.Unsupported, 'WEAK_BINDING'):
+                    driver.exports(selected[0])
 
 if __name__ == '__main__':
     unittest.main()

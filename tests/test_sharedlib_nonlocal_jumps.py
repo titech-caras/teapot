@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from teapot.components import convert
+from teapot.components import common, inspection
 
 
 class NonlocalJumpTests(unittest.TestCase):
@@ -25,11 +25,11 @@ class NonlocalJumpTests(unittest.TestCase):
                     subprocess.run(['gcc', '-shared', '-fPIC', '-nostdlib', str(source),
                                     '-Wl,-soname,libcall.so', '-o', str(library)],
                                    check=True, capture_output=True)
-                    with self.assertRaisesRegex(convert.Unsupported, 'NONLOCAL_UNWIND.*' + name):
-                        convert.inspect(library, 'selected')
+                    with self.assertRaisesRegex(common.Unsupported, 'NONLOCAL_UNWIND.*' + name):
+                        inspection.inspect(library, 'selected')
                     if name in ('__cxa_throw', '_Unwind_Resume'):
-                        with self.assertRaisesRegex(convert.Unsupported, 'NONLOCAL_UNWIND'):
-                            convert.inspect(library, 'selected', preserve_nonlocal_jumps=True)
+                        with self.assertRaisesRegex(common.Unsupported, 'NONLOCAL_UNWIND'):
+                            inspection.inspect(library, 'selected', preserve_nonlocal_jumps=True)
                     else:
-                        self.assertTrue(convert.inspect(library, 'selected',
+                        self.assertTrue(inspection.inspect(library, 'selected',
                             preserve_nonlocal_jumps=True)['preserve_nonlocal_jumps'])

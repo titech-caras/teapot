@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from teapot.components import convert as converter
+from teapot.components import common, inspection
 
 
 class Symbol(dict):
@@ -38,7 +38,7 @@ class PolicyELF(dict):
         return iter(())
 
     def iter_segments(self):
-        interpreter = converter.ARCHITECTURES['EM_X86_64']['interpreter']
+        interpreter = common.ARCHITECTURES['EM_X86_64']['interpreter']
         class Segment(dict):
             def data(self):
                 return interpreter.encode() + b'\0'
@@ -50,8 +50,8 @@ class CompleteInspectPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'reader-boundary-input'
             path.write_bytes(b'input bytes are hashed by production inspect')
-            with patch.object(converter, 'ELFFile', return_value=PolicyELF(role, symbols)):
-                return converter.inspect(path, role, **options)
+            with patch.object(inspection, 'ELFFile', return_value=PolicyELF(role, symbols)):
+                return inspection.inspect(path, role, **options)
 
     def test_weak_callback_and_lookup_grants_remain_independent_when_composed(self):
         symbols = [
@@ -59,7 +59,7 @@ class CompleteInspectPolicyTests(unittest.TestCase):
             Symbol('dlsym'),
         ]
         for callbacks, lookup in ((False, False), (True, False)):
-            with self.subTest(callbacks=callbacks, lookup=lookup), self.assertRaises(converter.Unsupported):
+            with self.subTest(callbacks=callbacks, lookup=lookup), self.assertRaises(common.Unsupported):
                 self.invoke('executable', symbols, allow_executable_weak_callbacks=callbacks,
                             allow_runtime_symbol_lookup=lookup)
         ordinary = self.invoke('executable', symbols, allow_runtime_symbol_lookup=True)
@@ -87,15 +87,15 @@ class CompleteInspectPolicyTests(unittest.TestCase):
                 with self.subTest(kind=kind, visibility=visibility):
                     item = self.invoke('executable', [symbol])
                     self.assertEqual(item['symbols'][0]['binding'], 'STB_WEAK')
-                    with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING'):
+                    with self.assertRaisesRegex(common.Unsupported, 'WEAK_BINDING'):
                         self.invoke('selected', [symbol])
                     symbol['st_other']['visibility'] = 'STV_PROTECTED'
-                    with self.assertRaises(converter.Unsupported):
+                    with self.assertRaises(common.Unsupported):
                         self.invoke('executable', [symbol])
 
     def test_pure_virtual_weak_import_still_needs_preserve_weak_imports(self):
         symbol = Symbol('__cxa_pure_virtual', binding='STB_WEAK')
-        with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING'):
+        with self.assertRaisesRegex(common.Unsupported, 'WEAK_BINDING'):
             self.invoke('executable', [symbol])
         item = self.invoke('executable', [symbol], preserve_weak_imports=True)
         self.assertEqual(item['symbols'][0]['binding'], 'STB_WEAK')
@@ -110,14 +110,14 @@ class CompleteInspectPolicyTests(unittest.TestCase):
                     item = self.invoke('executable', [symbol])
                     self.assertEqual(item['symbols'][0]['binding'], binding)
                     self.assertEqual(item['symbols'][0]['visibility'], visibility)
-                    with self.assertRaisesRegex(converter.Unsupported, 'GNU_UNIQUE_BINDING'):
+                    with self.assertRaisesRegex(common.Unsupported, 'GNU_UNIQUE_BINDING'):
                         self.invoke('selected', [symbol])
                     symbol['st_shndx'] = 'SHN_UNDEF'
-                    with self.assertRaisesRegex(converter.Unsupported, 'GNU_UNIQUE_BINDING'):
+                    with self.assertRaisesRegex(common.Unsupported, 'GNU_UNIQUE_BINDING'):
                         self.invoke('executable', [symbol])
                     symbol['st_shndx'] = 1
                     symbol['st_info']['type'] = 'STT_FUNC'
-                    with self.assertRaisesRegex(converter.Unsupported, 'GNU_UNIQUE_BINDING'):
+                    with self.assertRaisesRegex(common.Unsupported, 'GNU_UNIQUE_BINDING'):
                         self.invoke('executable', [symbol])
 
 if __name__ == '__main__':

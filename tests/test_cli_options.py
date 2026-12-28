@@ -2,7 +2,6 @@
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
 import io
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 

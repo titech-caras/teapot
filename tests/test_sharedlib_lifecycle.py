@@ -2,7 +2,7 @@ import unittest
 
 import gtirb
 
-from teapot.components import convert as converter
+from teapot.components import common, conversion
 
 
 class SelectedLifecycleTests(unittest.TestCase):
@@ -36,7 +36,7 @@ class SelectedLifecycleTests(unittest.TestCase):
     def test_preserves_bodies_and_moves_fini_array_without_losing_bytes(self):
         module, item, sections = self.fixture()
         block = module.aux_data['elfDynamicInit'].data
-        desc = converter.preserve_selected_lifecycle(module, item, 100)
+        desc = conversion.preserve_selected_lifecycle(module, item, 100)
         self.assertNotIn('elfDynamicInit', module.aux_data)
         self.assertNotIn('elfDynamicFini', module.aux_data)
         self.assertTrue(sections['.init'].name.startswith('.text.'))
@@ -53,7 +53,7 @@ class SelectedLifecycleTests(unittest.TestCase):
 
     def test_executable_keeps_its_inert_dynamic_fini(self):
         module, item, sections = self.fixture('executable')
-        desc = converter.preserve_selected_lifecycle(module, item, None)
+        desc = conversion.preserve_selected_lifecycle(module, item, None)
         self.assertIn('elfDynamicInit', module.aux_data)
         self.assertIn('elfDynamicFini', module.aux_data)
         self.assertIsNone(desc['fini'])
@@ -63,8 +63,8 @@ class SelectedLifecycleTests(unittest.TestCase):
         module, item, sections = self.fixture()
         interval = next(iter(sections['.fini_array'].byte_intervals))
         next(b for b in interval.blocks if b.offset == 8).byte_interval = None
-        with self.assertRaisesRegex(converter.Unsupported, 'UNRECOVERED_FINI_ARRAY'):
-            converter.preserve_selected_lifecycle(module, item, 100)
+        with self.assertRaisesRegex(common.Unsupported, 'UNRECOVERED_FINI_ARRAY'):
+            conversion.preserve_selected_lifecycle(module, item, 100)
 
 
 if __name__ == '__main__':

@@ -2,7 +2,7 @@
 import unittest
 from pathlib import Path
 import gtirb
-from teapot.components import convert
+from teapot.components import common, unwind
 
 
 class ArmLsdaIdentityTests(unittest.TestCase):
@@ -26,7 +26,7 @@ class ArmLsdaIdentityTests(unittest.TestCase):
         module, item, directives, wrong, correct = self.fixture()
         # On the old converter this is the unchanged frontend result, which
         # prints an undefined _disambig_0_ symbol and fails CFI relocation.
-        resolver = getattr(convert, 'resolve_arm64_lsda_references', lambda *_: [])
+        resolver = unwind.resolve_arm64_lsda_references
         records = resolver(module, item)
         self.assertEqual(directives[0][2], correct.uuid)
         self.assertEqual(len(records), 1)
@@ -36,14 +36,14 @@ class ArmLsdaIdentityTests(unittest.TestCase):
     def test_missing_address_match_remains_an_error(self):
         module, item, _, _, _ = self.fixture()
         item['application_fdes'][0]['lsda'] = 0x3000
-        with self.assertRaises(convert.Unsupported):
-            convert.resolve_arm64_lsda_references(module, item)
+        with self.assertRaises(common.Unsupported):
+            unwind.resolve_arm64_lsda_references(module, item)
 
     def test_valid_reference_is_byte_identical(self):
         module, item, directives, _, correct = self.fixture()
         directives[0] = ('.cfi_lsda', [28], correct.uuid)
         before = module._to_protobuf().aux_data['cfiDirectives'].data
-        self.assertEqual(convert.resolve_arm64_lsda_references(module, item), [])
+        self.assertEqual(unwind.resolve_arm64_lsda_references(module, item), [])
         self.assertEqual(module._to_protobuf().aux_data['cfiDirectives'].data, before)
 
     def test_other_lsda_names_keep_the_existing_policy(self):
@@ -52,5 +52,5 @@ class ArmLsdaIdentityTests(unittest.TestCase):
         directives[0] = ('.cfi_lsda', [28], correct.uuid)
         item['application_fdes'] = []
         before = module._to_protobuf().aux_data['cfiDirectives'].data
-        self.assertEqual(convert.resolve_arm64_lsda_references(module, item), [])
+        self.assertEqual(unwind.resolve_arm64_lsda_references(module, item), [])
         self.assertEqual(module._to_protobuf().aux_data['cfiDirectives'].data, before)

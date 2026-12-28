@@ -4,7 +4,7 @@ import unittest
 
 import gtirb
 
-from teapot.components import convert as converter
+from teapot.components import closure, common, conversion
 
 
 class SelectedSymbolVersionsTests(unittest.TestCase):
@@ -40,7 +40,7 @@ class SelectedSymbolVersionsTests(unittest.TestCase):
         library, definitions, targets, libc = self.module(True)
         caller, imports, proxies, caller_libc = self.module(False)
         for module, role in ((library, 'selected'), (caller, 'executable')):
-            converter.resolve_selected_symbol_versions(module, self.item(role), {'libversions.so'})
+            conversion.resolve_selected_symbol_versions(module, self.item(role), {'libversions.so'})
         self.assertEqual([s.name for s in definitions], [s.name for s in imports])
         self.assertNotEqual(definitions[0].name, definitions[1].name)
         self.assertEqual([s.referent for s in definitions], targets)
@@ -58,8 +58,8 @@ class SelectedSymbolVersionsTests(unittest.TestCase):
     def test_namespace_collision_is_rejected(self):
         module, _, _, _ = self.module(False)
         gtirb.Symbol(name='__teapot_selected_version_input', module=module)
-        with self.assertRaisesRegex(converter.Unsupported, 'RESERVED_VERSION_SYMBOL'):
-            converter.resolve_selected_symbol_versions(module, self.item('executable'), {'libversions.so'})
+        with self.assertRaisesRegex(common.Unsupported, 'RESERVED_VERSION_SYMBOL'):
+            conversion.resolve_selected_symbol_versions(module, self.item('executable'), {'libversions.so'})
 
     def test_missing_version_or_exact_symbol_is_rejected(self):
         symbol = {'name': 'api', 'version': 'LIBTEST_1', 'version_library': 'libversions.so',
@@ -69,12 +69,12 @@ class SelectedSymbolVersionsTests(unittest.TestCase):
         library = dict(self.item('selected'), machine='EM_X86_64', needed=[], versions=[],
                        version_definitions=[{'name': 'LIBTEST_1'}],
                        symbols=[dict(symbol, section=1, version_library=None)])
-        self.assertEqual(converter.validate_closure(executable, [library], []), ['libversions.so'])
+        self.assertEqual(closure.validate_closure(executable, [library], []), ['libversions.so'])
         for field, value in (('version_definitions', []), ('symbols', [dict(library['symbols'][0], name='different')])):
             broken = copy.deepcopy(library)
             broken[field] = value
-            with self.subTest(field=field), self.assertRaisesRegex(converter.Unsupported, 'MISSING_SELECTED_SYMBOL_VERSION'):
-                converter.validate_closure(executable, [broken], [])
+            with self.subTest(field=field), self.assertRaisesRegex(common.Unsupported, 'MISSING_SELECTED_SYMBOL_VERSION'):
+                closure.validate_closure(executable, [broken], [])
 
 
 if __name__ == '__main__':

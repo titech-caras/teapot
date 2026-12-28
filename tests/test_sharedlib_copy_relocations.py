@@ -8,7 +8,7 @@ import unittest
 
 import gtirb
 
-from teapot.components import convert as converter
+from teapot.components import closure, common, conversion, inspection
 
 
 class ExternalCopyRelocationTests(unittest.TestCase):
@@ -17,46 +17,46 @@ class ExternalCopyRelocationTests(unittest.TestCase):
         symbol = dict(name='stdin', type='STT_OBJECT', binding='STB_GLOBAL',
                       visibility='STV_DEFAULT', section=4, address=0x5000, size=8,
                       version='GLIBC_TEST', version_library='libc.so.6', version_default=True)
-        common = dict(machine=machine, elf_flags=0, versions=[], version_definitions=[])
-        executable = dict(common, path='/main', role='executable', soname=None,
+        shared = dict(machine=machine, elf_flags=0, versions=[], version_definitions=[])
+        executable = dict(shared, path='/main', role='executable', soname=None,
                           needed=['libselected.so', 'libc.so.6'], symbols=[symbol],
                           copy_relocations=[dict(address=0x5000, symbol=symbol)])
-        selected = dict(common, path='/libselected.so', role='selected', soname='libselected.so',
+        selected = dict(shared, path='/libselected.so', role='selected', soname='libselected.so',
                         needed=[], symbols=[])
-        external = dict(common, path='/libc.so.6', role='external', soname='libc.so.6',
+        external = dict(shared, path='/libc.so.6', role='external', soname='libc.so.6',
                         needed=[], symbols=[dict(symbol, address=0x6000, version_library=None)])
         return executable, selected, external
 
     def test_external_copy_resolves_on_all_three_isas_without_relaxing_other_duplicates(self):
-        for machine in converter.ARCHITECTURES:
+        for machine in common.ARCHITECTURES:
             with self.subTest(machine=machine):
                 executable, selected, external = self.inputs(machine)
-                self.assertEqual(converter.validate_closure(executable, [selected], [external]),
+                self.assertEqual(closure.validate_closure(executable, [selected], [external]),
                                  ['libselected.so'])
                 self.assertEqual(executable['copy_relocations'][0]['provider'], 'libc.so.6')
                 ordinary = dict(executable['symbols'][0], name='ordinary', version=None)
                 executable['symbols'].append(ordinary)
                 external['symbols'].append(dict(ordinary, address=0x7000))
-                converter.validate_closure(executable, [selected], [external])
+                closure.validate_closure(executable, [selected], [external])
                 self.assertEqual(executable['external_interposition_exports'], ['ordinary'])
                 selected['symbols'].append(ordinary)
-                with self.assertRaisesRegex(converter.Unsupported, 'AMBIGUOUS_GLOBAL_BINDING'):
-                    converter.validate_closure(executable, [selected], [external])
+                with self.assertRaisesRegex(common.Unsupported, 'AMBIGUOUS_GLOBAL_BINDING'):
+                    closure.validate_closure(executable, [selected], [external])
 
     def test_unique_copy_provider_requires_the_same_external_object(self):
         for binding in ('STB_GNU_UNIQUE', 'STB_LOOS'):
             executable, selected, external = self.inputs('EM_X86_64')
             external['symbols'][0]['binding'] = binding
-            converter.validate_closure(executable, [selected], [external])
+            closure.validate_closure(executable, [selected], [external])
             for change in (dict(size=16), dict(version='OTHER'), dict(type='STT_FUNC')):
                 other = copy.deepcopy(external)
                 other['symbols'][0].update(change)
-                with self.assertRaisesRegex(converter.Unsupported, 'COPY provider'):
-                    converter.validate_closure(executable, [selected], [other])
+                with self.assertRaisesRegex(common.Unsupported, 'COPY provider'):
+                    closure.validate_closure(executable, [selected], [other])
             # A selected provider is merged (test_sharedlib_merged_copy), except
             # under DT_SYMBOLIC, where the library bound a second object.
-            with self.assertRaisesRegex(converter.Unsupported, 'COPY provider'):
-                converter.validate_closure(
+            with self.assertRaisesRegex(common.Unsupported, 'COPY provider'):
+                closure.validate_closure(
                     executable, [selected, dict(external, role='selected', symbolic_lookup=True)], [])
 
     def test_copy_requires_external_forwarding_not_a_plain_bss_definition(self):
@@ -74,27 +74,27 @@ class ExternalCopyRelocationTests(unittest.TestCase):
                 module.aux_data['elfSymbolInfo'] = gtirb.AuxData(
                     {source: (8, 'OBJECT', 'GLOBAL', 'DEFAULT', 4)},
                     'mapping<UUID,tuple<uint64_t,string,string,string,uint64_t>>')
-                with self.assertRaisesRegex(converter.Unsupported, 'missing external COPY forwarding'):
-                    converter.validate_copy_forwarding(module, executable)
+                with self.assertRaisesRegex(common.Unsupported, 'missing external COPY forwarding'):
+                    conversion.validate_copy_forwarding(module, executable)
                 module.aux_data['symbolForwarding'] = gtirb.AuxData({source: target}, 'mapping<UUID,UUID>')
-                converter.validate_copy_forwarding(module, executable)
+                conversion.validate_copy_forwarding(module, executable)
                 target.referent = data
-                with self.assertRaisesRegex(converter.Unsupported, 'missing external COPY forwarding'):
-                    converter.validate_copy_forwarding(module, executable)
+                with self.assertRaisesRegex(common.Unsupported, 'missing external COPY forwarding'):
+                    conversion.validate_copy_forwarding(module, executable)
 
     def test_weak_copy_requires_an_external_libstdcpp_provider(self):
         executable, selected, external = self.inputs('EM_X86_64')
         symbol = executable['symbols'][0]
         symbol['binding'] = external['symbols'][0]['binding'] = 'STB_WEAK'
-        with self.assertRaisesRegex(converter.Unsupported, 'COPY provider'):
-            converter.validate_closure(executable, [selected], [external])
+        with self.assertRaisesRegex(common.Unsupported, 'COPY provider'):
+            closure.validate_closure(executable, [selected], [external])
         external['soname'] = 'libstdc++.so.6'
         executable['needed'] = ['libselected.so', external['soname']]
         symbol['version_library'] = external['soname']
-        converter.validate_closure(executable, [selected], [external])
+        closure.validate_closure(executable, [selected], [external])
         self.assertEqual(executable['copy_relocations'][0]['provider'], external['soname'])
-        with self.assertRaisesRegex(converter.Unsupported, 'COPY provider'):
-            converter.validate_closure(executable, [selected, dict(external, role='selected')], [])
+        with self.assertRaisesRegex(common.Unsupported, 'COPY provider'):
+            closure.validate_closure(executable, [selected, dict(external, role='selected')], [])
 
     def test_nonpic_cpp_objects_and_executable_weak_definitions(self):
         source = Path(__file__).parent / 'fixtures/component_exception_copy.cpp'
@@ -108,7 +108,7 @@ class ExternalCopyRelocationTests(unittest.TestCase):
                     binary = Path(temporary) / 'input'
                     subprocess.run([*command, '-O2', '-g', '-no-pie', '-Wl,--emit-relocs',
                                     str(source), '-o', str(binary)], check=True, capture_output=True)
-                    item = converter.inspect(binary, 'executable')
+                    item = inspection.inspect(binary, 'executable')
                     if triple.startswith('x86_64') and compiler == 'gcc':
                         weak_copies = {c['symbol']['name'] for c in item['copy_relocations']
                                        if c['symbol']['binding'] == 'STB_WEAK'}
@@ -120,12 +120,12 @@ class ExternalCopyRelocationTests(unittest.TestCase):
                         subprocess.run([*command, *flags, str(weak), '-o', str(binary)],
                                        check=True, capture_output=True)
                         if role == 'executable':
-                            item = converter.inspect(binary, role)
+                            item = inspection.inspect(binary, role)
                             ordinary = next(s for s in item['static_symbols'] if s['name'] == 'ordinary')
                             self.assertEqual(ordinary['binding'], 'STB_WEAK')
                         else:
-                            with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING.*ordinary'):
-                                converter.inspect(binary, role)
+                            with self.assertRaisesRegex(common.Unsupported, 'WEAK_BINDING.*ordinary'):
+                                inspection.inspect(binary, role)
 
 
 if __name__ == '__main__':

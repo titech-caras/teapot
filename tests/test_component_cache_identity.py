@@ -13,29 +13,28 @@ import teapot
 from teapot.components import driver
 from runtime_contract_support import runtime_contract
 from frontend_diagnostic_support import component_frontend_fields
-from teapot.components import convert as selected_converter
 
 
 class CacheIdentityTests(unittest.TestCase):
     def test_toolchain_identity_skips_programs_the_driver_does_not_run(self):
         # clang prints a bare cc1: its compiler is built in, not a separate file.
         printed = {'-print-prog-name=as': '/usr/bin/as\n', '-print-prog-name=cc1': 'cc1\n'}
-        converter = SimpleNamespace(native_tool_identity=lambda path: {'path': path})
-        with patch.object(driver.subprocess, 'run',
-                          lambda argv, **_: SimpleNamespace(stdout=printed[argv[1]])), \
+        with patch.object(driver, 'native_tool_identity', lambda path: {'path': path}), \
+                patch.object(driver.subprocess, 'run',
+                             lambda argv, **_: SimpleNamespace(stdout=printed[argv[1]])), \
                 patch.object(driver.shutil, 'which', lambda name: None):
-            identity = driver.toolchain_identity(converter, 'clang')
+            identity = driver.toolchain_identity('clang')
         self.assertEqual(identity, {'driver': {'path': 'clang'}, 'as': {'path': '/usr/bin/as'},
                                     'cc1': None})
 
     def test_toolchain_identity_keeps_programs_found_on_path(self):
         # Native gcc prints a bare `as` and runs the one on PATH.
         printed = {'-print-prog-name=as': 'as\n', '-print-prog-name=cc1': '/usr/libexec/gcc/cc1\n'}
-        converter = SimpleNamespace(native_tool_identity=lambda path: {'path': path})
-        with patch.object(driver.subprocess, 'run',
-                          lambda argv, **_: SimpleNamespace(stdout=printed[argv[1]])), \
+        with patch.object(driver, 'native_tool_identity', lambda path: {'path': path}), \
+                patch.object(driver.subprocess, 'run',
+                             lambda argv, **_: SimpleNamespace(stdout=printed[argv[1]])), \
                 patch.object(driver.shutil, 'which', lambda name: '/usr/bin/as' if name == 'as' else None):
-            identity = driver.toolchain_identity(converter, 'gcc')
+            identity = driver.toolchain_identity('gcc')
         self.assertEqual(identity, {'driver': {'path': 'gcc'}, 'as': {'path': 'as'},
                                     'cc1': {'path': '/usr/libexec/gcc/cc1'}})
 
@@ -106,7 +105,7 @@ class CacheIdentityTests(unittest.TestCase):
         item = {"sha256": "0" * 64, "role": "selected", "symbols": [], "application_fdes": [],
                 "machine": "EM_X86_64", "path": "unused"}
 
-        def build(args, converter, item, key_data, key, selected_symbols, priority, directory):
+        def build(args, item, key_data, key, selected_symbols, priority, directory):
             driver.dump(directory / "key.json", key_data)
             result = {"component_id": key, "files": {},
                       **component_frontend_fields(directory, item, args.allow_ambiguous_data_pointers),
@@ -118,16 +117,15 @@ class CacheIdentityTests(unittest.TestCase):
                 patch.object(driver, "build_component", build), \
                 patch.object(driver, "validate_object", lambda *args, **kwargs: None):
             args = SimpleNamespace(cache=Path(directory), allow_ambiguous_data_pointers=False, allow_runtime_symbol_lookup=False)
-            converter = selected_converter
             entries = {}
             for name in ("x64", "x64-coverage"):
                 context = {"selected_libraries": [], "bindings": [],
                            "allow_ambiguous_data_pointers": False,
                            "runtime_contract": driver.contract_identity(runtime_contract(name))}
-                built = driver.cached_component(args, converter, item, context, frozenset(), 100)
+                built = driver.cached_component(args, item, context, frozenset(), 100)
                 self.assertFalse(built["cache_hit"])
                 self.assertEqual(built["coverage"], name.endswith("-coverage"))
-                hit = driver.cached_component(args, converter, item, context, frozenset(), 100)
+                hit = driver.cached_component(args, item, context, frozenset(), 100)
                 self.assertTrue(hit["cache_hit"])
                 entries[name] = built["cache_path"]
             self.assertNotEqual(entries["x64"], entries["x64-coverage"])

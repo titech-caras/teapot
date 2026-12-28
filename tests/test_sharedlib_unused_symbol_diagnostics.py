@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import gtirb
 
-from teapot.components import convert as converter
+from teapot.components import common, frontend
 
 
 class UnusedSymbolDiagnosticsTests(unittest.TestCase):
@@ -33,7 +33,7 @@ class UnusedSymbolDiagnosticsTests(unittest.TestCase):
 
     def test_unused_inferred_integral_label(self):
         module, item, symbol, interval, text = self.fixture()
-        proof, = converter.validate_frontend_diagnostics(module, item, text)
+        proof, = frontend.validate_frontend_diagnostics(module, item, text)
         self.assertEqual(proof['category'], 'unreferenced-integral-symbol')
         self.assertEqual(symbol.value, 0x10004)
 
@@ -43,8 +43,8 @@ class UnusedSymbolDiagnosticsTests(unittest.TestCase):
             other = gtirb.Symbol('other', payload=0x20000, module=module)
             interval.symbolic_expressions[0] = (gtirb.SymAddrAddr(1, 0, other, symbol)
                                                 if second else gtirb.SymAddrConst(0, symbol))
-            with self.subTest(second=second), self.assertRaises(converter.Unsupported):
-                converter.validate_frontend_diagnostics(module, item, text)
+            with self.subTest(second=second), self.assertRaises(common.Unsupported):
+                frontend.validate_frontend_diagnostics(module, item, text)
 
     def test_auxiliary_references_including_unknown_schemas_reject(self):
         for key, value, schema in (
@@ -56,8 +56,8 @@ class UnusedSymbolDiagnosticsTests(unittest.TestCase):
             data = ({gtirb.Offset(interval, 0): [('.cfi_lsda', [0], symbol)]} if value == 'cfi'
                     else {symbol: symbol} if value == 'forward' else [symbol.uuid])
             module.aux_data[key] = gtirb.AuxData(data, schema)
-            with self.subTest(key=key), self.assertRaises(converter.Unsupported):
-                converter.validate_frontend_diagnostics(module, item, text)
+            with self.subTest(key=key), self.assertRaises(common.Unsupported):
+                frontend.validate_frontend_diagnostics(module, item, text)
 
     def test_original_exported_missing_and_wrong_address_labels_reject(self):
         for change in ('original', 'exported', 'missing', 'boundary', 'alias'):
@@ -72,33 +72,33 @@ class UnusedSymbolDiagnosticsTests(unittest.TestCase):
                 symbol.value = 0x10000
             else:
                 gtirb.Symbol(symbol.name, payload=0x10004, module=module)
-            with self.subTest(change=change), self.assertRaises(converter.Unsupported):
-                converter.validate_frontend_diagnostics(module, item, text)
+            with self.subTest(change=change), self.assertRaises(common.Unsupported):
+                frontend.validate_frontend_diagnostics(module, item, text)
 
     def test_unused_mapping_requires_input_witness(self):
         module, item, symbol, interval, text = self.fixture(mapping=True)
-        with patch.object(converter, 'frontend_mapping_symbol_witness', return_value={}):
-            with self.assertRaises(converter.Unsupported):
-                converter.validate_frontend_diagnostics(module, item, text)
-        with patch.object(converter, 'frontend_mapping_symbol_witness', return_value={'$d.1': [1]}):
-            proof, = converter.validate_frontend_diagnostics(module, item, text)
+        with patch.object(frontend, 'frontend_mapping_symbol_witness', return_value={}):
+            with self.assertRaises(common.Unsupported):
+                frontend.validate_frontend_diagnostics(module, item, text)
+        with patch.object(frontend, 'frontend_mapping_symbol_witness', return_value={'$d.1': [1]}):
+            proof, = frontend.validate_frontend_diagnostics(module, item, text)
             self.assertEqual(proof['category'], 'unreferenced-mapping-symbol')
             # A duplicate without complete ELF identity bookkeeping is still refused.
             duplicate = gtirb.Symbol(symbol.name, payload=0x10000, module=module)
             interval.symbolic_expressions[0] = gtirb.SymAddrConst(0, duplicate)
-            with self.assertRaises(converter.Unsupported):
-                converter.validate_frontend_diagnostics(module, item, text)
+            with self.assertRaises(common.Unsupported):
+                frontend.validate_frontend_diagnostics(module, item, text)
 
     def test_riscv_compatibility_isa_uses_arch_info(self):
         module, item, symbol, interval, text = self.fixture(mapping=True)
         module.isa = gtirb.Module.ISA.ValidButUnsupported
         module.aux_data['archInfo'] = gtirb.AuxData({'ISA': 'RISCV64'}, 'mapping<string,string>')
-        with patch.object(converter, 'frontend_mapping_symbol_witness', return_value={'$d.1': [1]}):
-            proof, = converter.validate_frontend_diagnostics(module, item, text)
+        with patch.object(frontend, 'frontend_mapping_symbol_witness', return_value={'$d.1': [1]}):
+            proof, = frontend.validate_frontend_diagnostics(module, item, text)
             self.assertEqual(proof['category'], 'unreferenced-mapping-symbol')
             module.aux_data['archInfo'].data['ISA'] = 'RISCV32'
-            with self.assertRaises(converter.Unsupported):
-                converter.validate_frontend_diagnostics(module, item, text)
+            with self.assertRaises(common.Unsupported):
+                frontend.validate_frontend_diagnostics(module, item, text)
 
     def test_referenced_same_name_lsda_does_not_reference_moved_label(self):
         module, item, moved, interval, text = self.fixture(mapping=True)
@@ -109,13 +109,13 @@ class UnusedSymbolDiagnosticsTests(unittest.TestCase):
         module.aux_data['elfSymbolInfo'].data[actual] = (0, 'NOTYPE', 'LOCAL', 'DEFAULT', 2)
         module.aux_data['elfSymbolTabIdxInfo'].data[actual] = [('.symtab', 2)]
         interval.symbolic_expressions[0] = gtirb.SymAddrConst(0, actual)
-        with patch.object(converter, 'frontend_mapping_symbol_witness',
+        with patch.object(frontend, 'frontend_mapping_symbol_witness',
                           return_value={moved.name: [1]}):
-            proof, = converter.validate_frontend_diagnostics(module, item, text)
+            proof, = frontend.validate_frontend_diagnostics(module, item, text)
             self.assertEqual(proof['category'], 'unreferenced-mapping-symbol')
             interval.symbolic_expressions[0] = gtirb.SymAddrConst(0, moved)
-            with self.assertRaises(converter.Unsupported):
-                converter.validate_frontend_diagnostics(module, item, text)
+            with self.assertRaises(common.Unsupported):
+                frontend.validate_frontend_diagnostics(module, item, text)
 
     def test_input_relocation_blocks_mapping_even_if_ir_lost_reference(self):
         class Section(dict):
@@ -138,8 +138,8 @@ class UnusedSymbolDiagnosticsTests(unittest.TestCase):
             path = Path(directory)/'input'
             path.touch()
             item['path'] = str(path)
-            with patch.object(converter, 'ELFFile', return_value=ELF()):
-                self.assertIsNotNone(converter.frontend_mapping_symbol_witness(module, item, [symbol]))
+            with patch.object(frontend, 'ELFFile', return_value=ELF()):
+                self.assertIsNotNone(frontend.frontend_mapping_symbol_witness(module, item, [symbol]))
             class Relocations(Section):
                 def iter_relocations(self):
                     return iter([dict(r_info_sym=1)])
@@ -148,9 +148,9 @@ class UnusedSymbolDiagnosticsTests(unittest.TestCase):
             elf.iter_sections = lambda: (relocations,)
             elf.get_section = lambda index: (Section(sh_addr=0x10000, sh_flags=2)
                                              if index == 1 else type('Symtab', (), {'name': '.symtab'})())
-            with patch.object(converter, 'ELFFile', return_value=elf), \
-                    patch.object(converter, 'RelocationSection', Relocations):
-                self.assertEqual(converter.frontend_mapping_symbol_witness(module, item, [symbol]), {})
+            with patch.object(frontend, 'ELFFile', return_value=elf), \
+                    patch.object(frontend, 'RelocationSection', Relocations):
+                self.assertEqual(frontend.frontend_mapping_symbol_witness(module, item, [symbol]), {})
 
 
 if __name__ == '__main__':

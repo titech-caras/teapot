@@ -7,7 +7,7 @@ import unittest
 import gtirb
 from elftools.elf.elffile import ELFFile
 
-from teapot.components import convert as converter
+from teapot.components import common, conversion, inspection
 
 
 class SelectedLinkScopeTests(unittest.TestCase):
@@ -33,7 +33,7 @@ class SelectedLinkScopeTests(unittest.TestCase):
             'mapping<UUID,tuple<uint64_t,string,string,string,uint64_t>>')
         item = {'symbols': [{'name': 'exported', 'section': 1,
                             'binding': 'STB_GLOBAL', 'visibility': 'STV_DEFAULT'}]}
-        converter.localize_private_library_definitions(module, item)
+        conversion.localize_private_library_definitions(module, item)
         self.assertEqual(info[symbols['exported']][2], 'GLOBAL')
         self.assertEqual(info[symbols['optional_import']][2], 'WEAK')
         for name in ('inferred_anchor', 'hidden_body', 'absolute_anchor'):
@@ -58,9 +58,9 @@ class SelectedLinkScopeTests(unittest.TestCase):
                 address = elf.get_section_by_name('.symtab').get_symbol_by_name('internal')[0]['st_value']
             subprocess.run(['objcopy', '--strip-symbol=internal', str(binary)],
                            check=True, capture_output=True)
-            with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING'):
-                converter.inspect(binary, 'selected')
-            item = converter.inspect(binary, 'selected', preserve_weak_imports=True)
+            with self.assertRaisesRegex(common.Unsupported, 'WEAK_BINDING'):
+                inspection.inspect(binary, 'selected')
+            item = inspection.inspect(binary, 'selected', preserve_weak_imports=True)
             frames = [fde for fde in item['application_fdes'] if fde['start'] == address]
             self.assertEqual(len(frames), 1)
             self.assertGreater(frames[0]['size'], 0)

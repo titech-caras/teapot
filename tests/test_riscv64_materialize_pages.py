@@ -124,7 +124,8 @@ class RiscvMaterializePagesTests(unittest.TestCase):
 
     def check_ignored(self, source, cases):
         """cases: (completed address, None if admitted or the reason) for one ignored access of the lifted page"""
-        from teapot.components import convert as converter
+        from teapot.components.common import Unsupported
+        from teapot.components.frontend import validate_materialized_page_warning
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             module = self.lift(root, source).modules[0]
@@ -144,10 +145,10 @@ class RiscvMaterializePagesTests(unittest.TestCase):
                            'replaces: test; target certain by 0x1;')
                 with self.subTest(other=other):
                     if reason is None:
-                        converter.validate_materialized_page_warning(module, item, warning)
+                        validate_materialized_page_warning(module, item, warning)
                     else:
-                        with self.assertRaisesRegex(converter.Unsupported, reason):
-                            converter.validate_materialized_page_warning(module, item, warning)
+                        with self.assertRaisesRegex(Unsupported, reason):
+                            validate_materialized_page_warning(module, item, warning)
 
     def test_converter_admits_a_foreign_access_of_a_certain_page(self):
         # The low half on the straight line behind the AUIPC fixes the page's one displacement.
@@ -162,7 +163,7 @@ class RiscvMaterializePagesTests(unittest.TestCase):
 
     def test_the_page_must_survive_until_the_low_half(self):
         # The instruction between the AUIPC and its low half is replaced in the lifted bytes.
-        from teapot.components.convert import certain_page_target
+        from teapot.components.frontend import certain_page_target
         with tempfile.TemporaryDirectory() as directory:
             module = self.lift(Path(directory)).modules[0]
             [(high, target)] = module.aux_data['riscvMaterializedPcrelPages'].data.items()

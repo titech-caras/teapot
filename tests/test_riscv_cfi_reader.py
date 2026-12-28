@@ -11,7 +11,7 @@ from elftools.dwarf.callframe import FDE
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
-from teapot.components import convert
+from teapot.components import common, unwind
 
 AS, LD = 'riscv64-linux-gnu-as', 'riscv64-linux-gnu-ld'
 
@@ -68,7 +68,7 @@ second:
 
 
 def apply(kind, value, symbol, addend, place):
-    return convert.cfi_relocation_value(convert.RISCV_CFI_RELOCATIONS[kind], value, symbol, addend, place)
+    return unwind.cfi_relocation_value(unwind.RISCV_CFI_RELOCATIONS[kind], value, symbol, addend, place)
 
 
 def normalized(entries):
@@ -98,7 +98,7 @@ class RiscvCfiReaderTests(unittest.TestCase):
         cases.extend(((52, 0xd0, 0x42, -1, 0, 0xcf),
                       (53, 0xff, 0x82, -1, 0, 0xc1),
                       (57, 0xdeadbeef, 0x200, -4, 0x300, 0xfffffefc)))
-        self.assertEqual({case[0] for case in cases}, set(convert.RISCV_CFI_RELOCATIONS))
+        self.assertEqual({case[0] for case in cases}, set(unwind.RISCV_CFI_RELOCATIONS))
         for *arguments, expected in cases:
             with self.subTest(kind=arguments[0]):
                 self.assertEqual(apply(*arguments), expected)
@@ -112,7 +112,7 @@ class RiscvCfiReaderTests(unittest.TestCase):
             subprocess.run([AS, '-march=rv64gc', '-mabi=lp64d', '-o', obj, source], check=True)
             before = obj.read_bytes()
             elf = ELFFile(io.BytesIO(before))
-            actual = normalized(convert.eh_cfi_entries(elf, obj))
+            actual = normalized(unwind.eh_cfi_entries(elf, obj))
             self.assertEqual(len(actual), 2)
             eh_index = elf.get_section_index('.eh_frame')
             kinds = {relocation['r_info_type'] for section in elf.iter_sections()
@@ -146,8 +146,8 @@ class RiscvCfiReaderTests(unittest.TestCase):
             mutated = bytearray(data)
             for field, value in edits:
                 struct.pack_into('<Q', mutated, section['sh_offset'] + field, value)
-            with self.subTest(edits=edits), self.assertRaisesRegex(convert.Unsupported, '^' + reason):
-                convert.eh_cfi_entries(ELFFile(io.BytesIO(mutated)), 'mutated.o')
+            with self.subTest(edits=edits), self.assertRaisesRegex(common.Unsupported, '^' + reason):
+                unwind.eh_cfi_entries(ELFFile(io.BytesIO(mutated)), 'mutated.o')
 
 
 if __name__ == '__main__':

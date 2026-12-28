@@ -3,7 +3,7 @@ import struct
 from types import SimpleNamespace
 import unittest
 
-from teapot.components import convert as converter
+from teapot.components import common, startup
 
 
 ENDBR = bytes.fromhex('f30f1efa')
@@ -28,7 +28,7 @@ class X64CrtEndbr64Tests(unittest.TestCase):
                 assert index == 7
                 return SimpleNamespace(name=name)
         relocations = {got: {'r_info_sym': 7}} if got is not None else {}
-        converter.validate_x64_init_fini(init, fini, relocations, Symbols(), '/input')
+        startup.validate_x64_init_fini(init, fini, relocations, Symbols(), '/input')
 
     def init(self, leading=b'', displacement=0x100):
         return Section(leading + INIT_PREFIX + struct.pack('<i', displacement) + INIT_SUFFIX)
@@ -44,7 +44,7 @@ class X64CrtEndbr64Tests(unittest.TestCase):
         for displacement in (-0x100, 0x100):
             got = 0x1000 + 4 + 11 + displacement
             self.validate(self.init(ENDBR, displacement), None, got)
-            with self.assertRaisesRegex(converter.Unsupported, 'CUSTOM_DT_INIT'):
+            with self.assertRaisesRegex(common.Unsupported, 'CUSTOM_DT_INIT'):
                 self.validate(self.init(ENDBR, displacement), None, got - 4)
 
 class X64CrtFinalizePltTests(unittest.TestCase):
@@ -92,7 +92,7 @@ class X64CrtFinalizePltTests(unittest.TestCase):
         return elf, static, relocations, dynsym, sections
 
     def validate(self, fixture):
-        converter.validate_crt_callbacks(*fixture[:4], '/input')
+        startup.validate_crt_callbacks(*fixture[:4], '/input')
 
     def test_canonical_plain_or_one_exact_endbr_finalize_plt(self):
         for prefix in (b'', ENDBR):
@@ -101,14 +101,14 @@ class X64CrtFinalizePltTests(unittest.TestCase):
 
     def test_duplicate_wrong_truncated_or_nop_prefix_refused(self):
         for prefix in (ENDBR * 2, b'\x90', bytes.fromhex('f30f1efb'), ENDBR[:3]):
-            with self.subTest(prefix=prefix), self.assertRaises(converter.Unsupported):
+            with self.subTest(prefix=prefix), self.assertRaises(common.Unsupported):
                 self.validate(self.fixture(prefix))
 
     def test_endbr_got_is_resolved_from_shifted_jump_pc(self):
         fixture = self.fixture(ENDBR)
         plt = fixture[4][-1]
         plt.contents[-4:] = struct.pack('<i', 0x6010 - 0x1400 - 6)
-        with self.assertRaisesRegex(converter.Unsupported, 'GOT slot'):
+        with self.assertRaisesRegex(common.Unsupported, 'GOT slot'):
             self.validate(fixture)
 
 if __name__ == '__main__':

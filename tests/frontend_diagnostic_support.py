@@ -3,7 +3,7 @@ from pathlib import Path
 
 import gtirb
 
-from teapot.components import convert as converter
+from teapot.components import common, frontend
 
 
 def lift_record(directory, item, policy=False, diagnostics='', module=None):
@@ -16,17 +16,17 @@ def lift_record(directory, item, policy=False, diagnostics='', module=None):
     command = ['ddisasm', item['path'], '--ir', str(directory / 'lift.gtirb'), '-j', '1']
     if policy:
         command.append('--allow-ambiguous-data-pointers')
-    converter.dump(lift / 'command.json', command)
+    common.dump(lift / 'command.json', command)
     (lift / 'stderr').write_text(diagnostics)
     (lift / 'stdout').write_text('')
-    converter.dump(lift / 'result.json', {'exit': 0})
-    converter.validate_frontend_diagnostics(module, item, diagnostics, policy)
+    common.dump(lift / 'result.json', {'exit': 0})
+    frontend.validate_frontend_diagnostics(module, item, diagnostics, policy)
     return module
 
 
 def component_frontend_fields(directory, item, policy=False):
     lift_record(directory, item, policy)
-    files = {name: converter.sha(directory / name)
+    files = {name: common.sha(directory / name)
              for name in ('lift.gtirb', 'lift/command.json', 'lift/stderr')}
     return {'allow_ambiguous_data_pointers': policy,
             'allow_runtime_symbol_lookup': item.get('allow_runtime_symbol_lookup', False),

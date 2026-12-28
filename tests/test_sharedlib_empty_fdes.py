@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from empty_fde_fixture import set_fixture_range
-from teapot.components import convert
+from teapot.components import common, inspection
 
 
 class EmptyFdeTests(unittest.TestCase):
@@ -22,25 +22,25 @@ class EmptyFdeTests(unittest.TestCase):
                     binary = Path(temporary)/'input'
                     subprocess.run([*command, '-O2', '-g', '-no-pie', '-Wl,--emit-relocs',
                                     source, '-o', binary], check=True, capture_output=True)
-                    prior = convert.inspect(binary, 'executable')
+                    prior = inspection.inspect(binary, 'executable')
                     self.assertNotIn('zero_length_fde_count', prior)
                     address = set_fixture_range(binary)
-                    item = convert.inspect(binary, 'executable')
+                    item = inspection.inspect(binary, 'executable')
                     self.assertEqual(item['zero_length_fde_count'], 1)
                     self.assertEqual(item['fde_count'], prior['fde_count'])
                     self.assertEqual(item['application_fdes'],
                                      [f for f in prior['application_fdes'] if f['start'] != address])
                     for invalid in (-1, 0x7fffffff):
                         set_fixture_range(binary, invalid)
-                        with self.assertRaisesRegex(convert.Unsupported, 'INVALID_UNWIND_RANGE'):
-                            convert.inspect(binary, 'executable')
+                        with self.assertRaisesRegex(common.Unsupported, 'INVALID_UNWIND_RANGE'):
+                            inspection.inspect(binary, 'executable')
                     library = Path(temporary)/'libempty.so'
                     subprocess.run([*command, '-O2', '-g', '-shared', '-fPIC', '-nostdlib',
                                     '-DEMPTY_FDE_LIBRARY', '-Wl,-soname,libempty.so,-Bsymbolic,-z,nodelete',
                                     source, '-o', library], check=True, capture_output=True)
                     set_fixture_range(library)
-                    with self.assertRaisesRegex(convert.Unsupported, 'INVALID_UNWIND_RANGE'):
-                        convert.inspect(library, 'selected')
+                    with self.assertRaisesRegex(common.Unsupported, 'INVALID_UNWIND_RANGE'):
+                        inspection.inspect(library, 'selected')
 
 
 if __name__ == '__main__':

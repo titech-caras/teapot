@@ -3,7 +3,7 @@ import unittest
 
 import gtirb
 
-from teapot.components import convert as converter
+from teapot.components import conversion
 
 INFO_TYPE = "mapping<UUID,tuple<uint64_t,string,string,string,uint64_t>>"
 
@@ -45,7 +45,7 @@ class PrivateExportNamesakeTests(unittest.TestCase):
     def test_local_namesake_is_renamed_and_the_export_keeps_its_name(self):
         module, (exported, private) = module_with(("f", "GLOBAL"), ("f", "LOCAL"))
         stub = forward_plt_stub(module, private)
-        rows = converter.rename_private_export_namesakes(module, item("f", 0x1000), {"f"})
+        rows = conversion.rename_private_export_namesakes(module, item("f", 0x1000), {"f"})
         self.assertEqual(code_named(module, "f"), [exported])
         self.assertEqual(private.name, "__teapot_local_0")
         self.assertEqual(module.aux_data["elfSymbolInfo"].data[private][2], "LOCAL")
@@ -56,7 +56,7 @@ class PrivateExportNamesakeTests(unittest.TestCase):
 
     def test_unique_exports_are_untouched(self):
         module, (exported, other) = module_with(("f", "GLOBAL"), ("g", "LOCAL"))
-        self.assertEqual(converter.rename_private_export_namesakes(module, item("f", 0x1000), {"f"}), [])
+        self.assertEqual(conversion.rename_private_export_namesakes(module, item("f", 0x1000), {"f"}), [])
         self.assertEqual((exported.name, other.name), ("f", "g"))
 
     def test_ambiguous_shapes_stay_for_the_driver_to_refuse(self):
@@ -71,7 +71,7 @@ class PrivateExportNamesakeTests(unittest.TestCase):
         for label, ((module, symbols), address) in cases.items():
             with self.subTest(label):
                 stub = forward_plt_stub(module, symbols[1])
-                self.assertEqual(converter.rename_private_export_namesakes(module, item("f", address), {"f"}), [])
+                self.assertEqual(conversion.rename_private_export_namesakes(module, item("f", address), {"f"}), [])
                 self.assertEqual([s.name for s in symbols], ["f", "f"])
                 self.assertIs(module.aux_data["symbolForwarding"].data[stub], symbols[1])
                 # driver.build_component refuses an export with more than one code definition.

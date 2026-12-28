@@ -1,9 +1,8 @@
-"""Binary-only component rewriting with validated, content-addressed reuse.
+"""The component driver: rewrites a program and its selected libraries, each once, and prepares one link of them.
 
-An experimental link driver, not support for executing independently loaded
-instrumented DSOs. Only the selected-library converter's supported ELF subset
-is accepted. All components must be linked together with the generated layout
-and one matching runtime. No instrumentation is disabled.
+All components must be linked together with the generated layout and one matching runtime; a rewritten library
+cannot be loaded on its own. Results are kept in a cache under a hash of everything that shapes them. Accepted
+are the ELF files that inspection.py describes.
 """
 import argparse
 from dataclasses import asdict
@@ -34,29 +33,24 @@ from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
 from teapot import cli_options
 from teapot.riscv_profile import (
     DEFAULT, PURE, PURE_ABI, final_link_flags, validate_compiler, validate_elf_header, validate_flags)
-from teapot.components import convert as converter
+from teapot.components.closure import require_callback_closure, validate_closure
+from teapot.components.common import dump, reject, require, run, sha
+from teapot.components.conversion import (align_executable_preinit_array, bind_executable_interpositions,
+                                          localize_private_library_definitions, preserve_selected_lifecycle,
+                                          rename_private_export_namesakes, resolve_selected_symbol_versions,
+                                          validate_copy_forwarding)
+from teapot.components.elf_symbols import (executable_export_link_flags, reconstructed_symbol_name,
+                                           selected_version_name, version_node_symbol)
+from teapot.components.frontend import frontend_argv, validate_frontend_diagnostics
+from teapot.components.identity import native_tool_identity, pure_cache_identity, python_identity
+from teapot.components.inspection import inspect
+from teapot.components.link_objects import build_library_tls_adapter, build_lifecycle_dispatcher
 from teapot.components.targets import for_machine, target_for
+from teapot.components.tls import rewrite_library_tls
+from teapot.components.unwind import eh_cfi_entries, resolve_arm64_lsda_references
 
 # scripts/ is beside the package.
 _ROOT = Path(__file__).resolve().parents[2]
-
-
-def require(condition, *message):
-    """A fail-closed check that, unlike assert, survives python -O."""
-    if not condition:
-        raise ValueError(*message)
-
-
-def sha(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def dump(path, value):
-    Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
 def component_assembler_argv(module, compiler, assembly, output, isa, tag_storage):
@@ -129,20 +123,20 @@ def dependency_versions():
     return packages
 
 
-def toolchain_identity(converter, cc):
+def toolchain_identity(cc):
     """The compiler driver and the assembler and preprocessor it actually runs.
 
     A program the driver does not run as a separate file has no identity: clang
     prints a bare ``cc1`` because its compiler is built in.
     """
-    identity = {"driver": converter.native_tool_identity(cc)}
+    identity = {"driver": native_tool_identity(cc)}
     for program in ("as", "cc1"):
         path = subprocess.run([cc, "-print-prog-name=" + program], stdout=subprocess.PIPE,
                               text=True, check=True).stdout.strip()
         if "/" not in path and shutil.which(path) is None:
             identity[program] = None
         else:
-            identity[program] = converter.native_tool_identity(path)
+            identity[program] = native_tool_identity(path)
     return identity
 
 
@@ -188,22 +182,7 @@ def link_facts(contract, isa, target_identification):
     return result
 
 
-def run(root, name, command):
-    directory = root / name
-    directory.mkdir()
-    argv = [str(arg) for arg in command]
-    dump(directory / "command.json", argv)
-    start = time.monotonic()
-    with (directory / "stdout").open("wb") as stdout, (directory / "stderr").open("wb") as stderr:
-        completed = subprocess.run(argv, stdout=stdout, stderr=stderr)
-    dump(directory / "result.json", {"status": completed.returncode,
-                                    "seconds": time.monotonic() - start})
-    if completed.returncode:
-        raise RuntimeError(f"{argv[0]} ended with status {completed.returncode}; its messages are in {directory}")
-    return directory
-
-
-def executable_entry_exports(item, converter):
+def executable_entry_exports(item):
     """The preserved executable entry is not an instrumented call provider."""
     if item['role'] != 'executable':
         return frozenset()
@@ -213,7 +192,7 @@ def executable_entry_exports(item, converter):
                 or symbol['binding'] != 'STB_GLOBAL' or symbol['visibility'] != 'STV_DEFAULT'
                 or symbol['address'] != item['entry']):
             continue
-        names = {converter.reconstructed_symbol_name(symbol, item)}
+        names = {reconstructed_symbol_name(symbol, item)}
         if symbol.get('version_default'):
             names.add(symbol['name'])
         names = {name for name in names if is_blacklisted_function_name(name)}
@@ -227,13 +206,13 @@ def executable_entry_exports(item, converter):
                          if elf.get_section(section).name == '.text' for name in names)
 
 
-def exports(item, converter, functions_only=True):
+def exports(item, functions_only=True):
     # EXECUTABLE-WEAK-CALLBACKS-OPT-IN-R1: export only closure-validated callbacks.
-    converter.require_callback_closure(item)
+    require_callback_closure(item)
     names = set()
     for symbol in item["symbols"]:
         if (symbol["section"] == "SHN_UNDEF" or (functions_only and symbol["type"] != "STT_FUNC")
-                or converter.version_node_symbol(item, symbol)
+                or version_node_symbol(item, symbol)
                 or symbol['name'] in item.get('executable_interpositions', ())
                 or (symbol["binding"] != "STB_GLOBAL" and not (
                     item['role'] == 'executable' and
@@ -242,34 +221,34 @@ def exports(item, converter, functions_only=True):
                       and symbol['type'] == 'STT_OBJECT'))))
                 or symbol["visibility"] != "STV_DEFAULT"):
             continue
-        names.add(converter.reconstructed_symbol_name(symbol, item))
+        names.add(reconstructed_symbol_name(symbol, item))
         if symbol.get("version_default"):
             names.add(symbol["name"])
     # Preserve its actual linked symbol, but never require a transient marker
     # or allow selected calls to this deliberately uninstrumented CRT entry.
-    trusted_entry = executable_entry_exports(item, converter) if functions_only else frozenset()
+    trusted_entry = executable_entry_exports(item) if functions_only else frozenset()
     return frozenset(names - trusted_entry)
 
 
-def export_bindings(executable, selected, external, converter):
-    trusted_entry = executable_entry_exports(executable, converter)
+def export_bindings(executable, selected, external):
+    trusted_entry = executable_entry_exports(executable)
     for item in selected + external:
         for symbol in item['symbols']:
             if symbol['section'] == 'SHN_UNDEF' and (
                     symbol['name'] in trusted_entry or
-                    converter.reconstructed_symbol_name(symbol, item) in trusted_entry):
+                    reconstructed_symbol_name(symbol, item) in trusted_entry):
                 raise RuntimeError('selected/external input imports trusted executable entry: ' + symbol['name'])
     return [(name, item['soname'] or 'executable')
-            for item in [executable] + selected for name in exports(item, converter)]
+            for item in [executable] + selected for name in exports(item)]
 
 
-def component_bindings(item, converter, context):
+def component_bindings(item, context):
     """Keep only providers which this ELF can name, plus its own entries.
 
     In particular, unrelated executable exports do not change a library's
-    call policy. Versioned imports use the same identities as the converter.
+    call policy. Versioned imports use the same identities as the 
     """
-    names = set(exports(item, converter)) | set(item.get('executable_interpositions', ()))
+    names = set(exports(item)) | set(item.get('executable_interpositions', ()))
     selected_sonames = {name for name, _ in context['selected_libraries']}
     for symbol in item['symbols']:
         if symbol['section'] != 'SHN_UNDEF':
@@ -277,14 +256,14 @@ def component_bindings(item, converter, context):
         library = symbol.get('version_library')
         if (item.get('resolve_selected_versions') and symbol.get('version')
                 and library in selected_sonames):
-            names.add(converter.selected_version_name(library, symbol['name'], symbol['version']))
+            names.add(selected_version_name(library, symbol['name'], symbol['version']))
         else:
-            names.add(converter.reconstructed_symbol_name(symbol, item))
+            names.add(reconstructed_symbol_name(symbol, item))
     return sorted((name, owner) for name, owner in context['bindings'] if name in names)
 
 
 def validate_object(path, component_id, expected_exports, expected_fdes,
-                    machine='EM_X86_64', cfi_reader=None, target_identification='software', *,
+                    machine='EM_X86_64', target_identification='software', *,
                     riscv_profile=DEFAULT):
     isa, _ = for_machine(machine)
     target = target_for(isa, target_identification)
@@ -310,26 +289,25 @@ def validate_object(path, component_id, expected_exports, expected_fdes,
                             (".teapot_component_guards." + component_id, 3)):
             section = elf.get_section_by_name(name)
             require(section is not None and section["sh_flags"] & 7 == flags, (name, section))
-        entries = cfi_reader(elf, path) if cfi_reader else elf.get_dwarf_info().EH_CFI_entries()
-        fdes = [entry for entry in entries if isinstance(entry, FDE)]
+        fdes = [entry for entry in eh_cfi_entries(elf, path) if isinstance(entry, FDE)]
         require(len(fdes) >= expected_fdes, "original unwind ranges were not reconstructed")
 
 
-def convert_module(args, converter, module, item, priority, directory):
+def convert_module(args, module, item, priority, directory):
     """Make the lifted file a part of one program, before any rewriting. The changes are recorded in directory."""
     library_tls = None
     if item["role"] == "selected":
-        converter.localize_private_library_definitions(module, item)
-        converter.bind_executable_interpositions(module, item)
-        library_tls = converter.rewrite_library_tls(module, item)
-    dump(directory / 'cfi-lsda-bindings.json', converter.resolve_arm64_lsda_references(module, item))
-    converter.validate_copy_forwarding(module, item)
-    converter.align_executable_preinit_array(module, item)
-    version_bindings = (converter.resolve_selected_symbol_versions(module, item, args.selected_sonames)
+        localize_private_library_definitions(module, item)
+        bind_executable_interpositions(module, item)
+        library_tls = rewrite_library_tls(module, item)
+    dump(directory / 'cfi-lsda-bindings.json', resolve_arm64_lsda_references(module, item))
+    validate_copy_forwarding(module, item)
+    align_executable_preinit_array(module, item)
+    version_bindings = (resolve_selected_symbol_versions(module, item, args.selected_sonames)
                         if args.resolve_selected_versions else [])
     dump(directory / "selected-version-bindings.json", version_bindings)
     if args.preserve_selected_lifecycle:
-        dump(directory / "lifecycle.json", converter.preserve_selected_lifecycle(module, item, priority))
+        dump(directory / "lifecycle.json", preserve_selected_lifecycle(module, item, priority))
     return library_tls
 
 
@@ -354,10 +332,10 @@ def printer_options(args, item):
     return options
 
 
-def build_component(args, converter, item, key_data, component_id, selected_symbols, priority, directory):
+def build_component(args, item, key_data, component_id, selected_symbols, priority, directory):
     dump(directory / "key.json", key_data)
     lifted = directory / "lift.gtirb"
-    run(directory, "lift", converter.frontend_argv(args, item, lifted))
+    run(directory, "lift", frontend_argv(args, item, lifted))
     ir = load_ir(lifted)
     require(len(ir.modules) == 1, f"{item['path']}: DDisasm gave {len(ir.modules)} modules")
     module = ir.modules[0]
@@ -367,7 +345,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         from teapot.arch.aarch64.value_translation import ValueTranslation
         value_translation = ValueTranslation()
         value_translation.plan(module)
-    frontend_diagnostics = converter.validate_frontend_diagnostics(
+    frontend_diagnostics = validate_frontend_diagnostics(
         module, item, (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
     cfi = module.aux_data.get("cfiDirectives")
     cfi_starts = {offset.element_id.address + offset.displacement
@@ -383,9 +361,9 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     if isa == 'ARM64':
         from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import record_got_relocations
         record_got_relocations(module, item)
-    library_tls = convert_module(args, converter, module, item, priority, directory)
-    own_exports = exports(item, converter)
-    private_namesakes = converter.rename_private_export_namesakes(module, item, own_exports)
+    library_tls = convert_module(args, module, item, priority, directory)
+    own_exports = exports(item)
+    private_namesakes = rename_private_export_namesakes(module, item, own_exports)
     for name in own_exports:
         definitions = [symbol for symbol in module.symbols_named(name)
                        if isinstance(symbol.referent, gtirb.CodeBlock)]
@@ -400,7 +378,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
             anchor_rebinds = rebind_skipped_anchors(module, f"__teapot_rv_anchor_{component_id}_",
                                                     compared_end_pointers=compared_end_pointers)
         except ValueError as error:
-            converter.reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
+            reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
     context = LinkedComponent(component_id, selected_symbols, own_exports)
     pipeline = TeapotPipeline(ir, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract, value_translation=value_translation)
@@ -413,7 +391,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
                                               not args.preserve_selected_lifecycle else frozenset())
         remaining = remaining_skipped_highs(module, skipped)
         if remaining:
-            converter.reject('RV64_SKIPPED_PCREL_TARGET', item['path'],
+            reject('RV64_SKIPPED_PCREL_TARGET', item['path'],
                              f'{len(remaining)} PC-relative HI would print as 0, first {remaining[0]}')
         names = {symbol.name for symbol in module.symbols}
         for row in anchor_rebinds:  # the printed copies of each site label (normal and transient)
@@ -463,7 +441,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     run(directory, "assemble", component_assembler_argv(
         module, args.cc, assembly, directory / "component.o", isa, args.contract.tag_storage))
     validate_object(directory / "component.o", component_id, own_exports, len(item["application_fdes"]),
-                    item['machine'], converter.eh_cfi_entries, args.target_identification,
+                    item['machine'], args.target_identification,
                     riscv_profile=args.contract.riscv_profile)
     recorded = ["key.json", "lift.gtirb", instrumented.name, "raw.S", "component.o",
                 "selected-version-bindings.json", "compaction.json",
@@ -490,7 +468,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "allow_executable_weak_callbacks": args.allow_executable_weak_callbacks,
               "executable_weak_callbacks": sorted(item.get('executable_weak_callbacks', ())),
               **link_facts(args.contract, isa, args.target_identification),
-              "exports": sorted(own_exports), "linked_exports": sorted(exports(item, converter, False)),
+              "exports": sorted(own_exports), "linked_exports": sorted(exports(item, False)),
               "private_export_namesakes": private_namesakes, "library_tls": library_tls,
               "frontend_diagnostics": frontend_diagnostics,
               "version_namesakes": item.get("version_namesakes", []),
@@ -505,11 +483,11 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     return result
 
 
-def cached_component(args, converter, item, context, selected_symbols, priority):
+def cached_component(args, item, context, selected_symbols, priority):
     # Provider names/types and dependency bytes affect the binding decision.
     # The executable's own bytes are deliberately not in a *library* key: a
     # different main with the same binding contract can reuse this exact object.
-    bindings = component_bindings(item, converter, context)
+    bindings = component_bindings(item, context)
     context = dict(context, bindings=bindings)
     # Use exactly the contract in the key; never instrument with the larger
     # caller-specific export set and then cache under a narrowed identity.
@@ -532,7 +510,7 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
             if not entry.exists():
                 # Preserve failed attempts, including reused container PIDs.
                 temporary = Path(tempfile.mkdtemp(prefix=key + ".building-", dir=args.cache))
-                result = build_component(args, converter, item, key_data, key,
+                result = build_component(args, item, key_data, key,
                                          selected_symbols, priority, temporary)
                 temporary.rename(entry)
                 return {**result, "cache_hit": False, "cache_path": str(entry), "input_path": item["path"]}
@@ -541,8 +519,8 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
         result = json.loads((entry / "component.json").read_text())
         for name, expected in result["files"].items():
             require(sha(entry / name) == expected, "cached artifact hash mismatch: " + name)
-        validate_object(entry / "component.o", key, exports(item, converter), len(item["application_fdes"]),
-                        item['machine'], converter.eh_cfi_entries,
+        validate_object(entry / "component.o", key, exports(item), len(item["application_fdes"]),
+                        item['machine'],
                         context.get('target_identification', 'software'),
                         riscv_profile=item.get('riscv_profile', DEFAULT))
     return {**result, "cache_hit": True, "cache_path": str(entry), "input_path": item["path"]}
@@ -600,14 +578,14 @@ def main():
     # Identify every tool and library that shapes the output, with its shared
     # libraries, before creating --out: an LLVM, assembler or frontend upgrade
     # must not reuse old components, and a failure here leaves nothing behind.
-    tools = {"frontend": {"ddisasm": converter.native_tool_identity(args.ddisasm),
-                          "pprinter": converter.native_tool_identity(args.pprinter)},
-             "assembler": toolchain_identity(converter, args.cc)}
+    tools = {"frontend": {"ddisasm": native_tool_identity(args.ddisasm),
+                          "pprinter": native_tool_identity(args.pprinter)},
+             "assembler": toolchain_identity(args.cc)}
     tool_key = {"frontend": {name: portable_identity(identity)
                              for name, identity in tools["frontend"].items()},
                 "assembler": {name: portable_identity(identity)
                               for name, identity in tools["assembler"].items()},
-                "python": converter.python_identity(),
+                "python": python_identity(),
                 "dependency_versions": dependency_versions()}
     args.out.mkdir(parents=True, exist_ok=False)
     args.cache.mkdir(parents=True, exist_ok=True)
@@ -619,7 +597,7 @@ def main():
     if profile == PURE:
         dump(args.out / 'riscv-compiler.json', validate_compiler(args.cc))
         conversion_options['riscv_profile'] = profile
-    executable = converter.inspect(args.executable, "executable", **conversion_options)
+    executable = inspect(args.executable, "executable", **conversion_options)
     isa, target = for_machine(executable['machine'])
     target_for(isa, args.target_identification)
     args.instrumentation_options = InstrumentationOptions(**cli_options.shared_fields(args))
@@ -631,12 +609,12 @@ def main():
         args.contract.check(probe, probe.register_abi(_ABIS), args.instrumentation_options)
     except RuntimeContractError as error:
         parser.error(str(error))
-    selected = [converter.inspect(path, "selected", **conversion_options,
+    selected = [inspect(path, "selected", **conversion_options,
                 executable_weak_callbacks=executable["executable_weak_callbacks"]) for path in args.select]
-    external = [converter.inspect(path, "external", riscv_profile=profile) for path in args.external]
-    order = converter.validate_closure(executable, selected, external)
+    external = [inspect(path, "external", riscv_profile=profile) for path in args.external]
+    order = validate_closure(executable, selected, external)
     args.selected_sonames = {item["soname"] for item in selected}
-    bindings = export_bindings(executable, selected, external, converter)
+    bindings = export_bindings(executable, selected, external)
     selected_symbols = frozenset(name for name, owner in bindings)
     if any(is_blacklisted_function_name(name) for name in selected_symbols):
         raise RuntimeError("selected exports include an uninstrumented/trusted startup entry")
@@ -654,7 +632,7 @@ def main():
                "relocation_complete_data": args.relocation_complete_data,
                "dift_layout": args.contract.abi['dift.layout'], 'isa': isa}
     if profile == PURE:
-        context.update(converter.pure_cache_identity())
+        context.update(pure_cache_identity())
     if args.riscv64_compared_end_pointers:
         context['riscv64_compared_end_pointers'] = True
     if args.riscv_materialize_pages:
@@ -662,22 +640,22 @@ def main():
     dump(args.out / "inputs.json", {"executable": executable, "selected": selected, "external": external})
     # Do the expensive reusable library work first. Keep final link order main,
     # then selected libraries, independently of the order of cache population.
-    libraries = [cached_component(args, converter, item, context, selected_symbols,
+    libraries = [cached_component(args, item, context, selected_symbols,
                                   100 + order.index(item["soname"])) for item in selected]
-    components = [cached_component(args, converter, executable, context, selected_symbols, 0)] + libraries
+    components = [cached_component(args, executable, context, selected_symbols, 0)] + libraries
     link_support = []
     if args.preserve_selected_lifecycle:
         objects = [Path(component["cache_path"]) / "component.o" for component in components]
-        link_support.append(converter.build_lifecycle_dispatcher(args, objects[0], objects[1:], order).name)
+        link_support.append(build_lifecycle_dispatcher(args, objects[0], objects[1:], order).name)
     if args.target_identification == 'aarch64-bti-pac':
         link_support.append(build_bti_startup(args).name)
-    tls_adapter = converter.build_library_tls_adapter(args, selected)
+    tls_adapter = build_library_tls_adapter(args, selected)
     if tls_adapter:
         link_support.append(tls_adapter.name)
     layout = component_layout(components, args.target_identification, executable.get("tls_layout"))
     (args.out / "layout.ld").write_text(layout)
     total_guards = sum(component['guard_count'] for component in components)
-    required_linker_flags = converter.executable_export_link_flags(executable)
+    required_linker_flags = executable_export_link_flags(executable)
     if isa == 'ARM64':
         required_linker_flags.append('--emit-relocs')
     for index, component in enumerate(components):

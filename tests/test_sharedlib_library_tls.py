@@ -9,7 +9,7 @@ from elftools.elf.elffile import ELFFile
 import gtirb
 
 from conversion_support import link_converted
-from teapot.components import convert
+from teapot.components import closure, common, inspection, tls
 from teapot.components.validate_linked import validate_linked_library_tls
 
 LIBRARY = r'''
@@ -88,7 +88,7 @@ class LibraryTlsTests(unittest.TestCase):
 
     def externals(self, isa):
         tools = ISAS[isa]
-        names = ('libc.so.6', Path(convert.ARCHITECTURES[{'x64': 'EM_X86_64', 'riscv64': 'EM_RISCV',
+        names = ('libc.so.6', Path(common.ARCHITECTURES[{'x64': 'EM_X86_64', 'riscv64': 'EM_RISCV',
                                                           'aarch64': 'EM_AARCH64'}[isa]]
                                    ['interpreter']).name)
         if tools['libdir']:
@@ -147,16 +147,16 @@ class LibraryTlsTests(unittest.TestCase):
     def test_exported_tls_and_executable_tls_are_refused(self):
         # An exported TLS variable may be bound by other modules.
         directory = self.build('x64', library=LIBRARY.replace('static __thread int flags', '__thread int flags'))
-        with self.assertRaisesRegex(convert.Unsupported, '^TLS_SYMBOL'):
-            convert.inspect(directory / 'libtls.so', 'selected')
+        with self.assertRaisesRegex(common.Unsupported, '^TLS_SYMBOL'):
+            inspection.inspect(directory / 'libtls.so', 'selected')
         # The executable's own TLS keeps its layout only without merged library TLS.
         directory = self.build('x64', main=MAIN.replace('int bump(int);', 'int bump(int); __thread int own = 1;')
                                .replace('return !', 'return own - 1 + !'))
-        executable = convert.inspect(directory / 'main', 'executable')
-        selected = convert.inspect(directory / 'libtls.so', 'selected')
-        external = [convert.inspect(path, 'external') for path in self.externals('x64')]
-        with self.assertRaisesRegex(convert.Unsupported, 'executable TLS together with selected-library TLS'):
-            convert.validate_closure(executable, [selected], external)
+        executable = inspection.inspect(directory / 'main', 'executable')
+        selected = inspection.inspect(directory / 'libtls.so', 'selected')
+        external = [inspection.inspect(path, 'external') for path in self.externals('x64')]
+        with self.assertRaisesRegex(common.Unsupported, 'executable TLS together with selected-library TLS'):
+            closure.validate_closure(executable, [selected], external)
 
     def test_aarch64_tlsdesc_runs_after_merging(self):
         self.check_isa('aarch64', descriptor_section='.got.plt')
@@ -182,7 +182,7 @@ class LibraryTlsTests(unittest.TestCase):
         lifted = subprocess.run([shutil.which(tools['ddisasm']), library, '--ir', directory / 'lib.gtirb', '-j', '1'],
                                 capture_output=True, text=True)
         self.assertEqual(lifted.returncode, 0, lifted.stderr)
-        item = convert.inspect(library, 'selected')
+        item = inspection.inspect(library, 'selected')
         slots = dict(item['tls_index_slots'])
         with library.open('rb') as stream:
             text = ELFFile(stream).get_section_by_name('.text')
@@ -199,7 +199,7 @@ class LibraryTlsTests(unittest.TestCase):
         self.assertEqual(len(calls), 6)
         self.assertTrue(all(slot in slots for _, slot in calls))
         module = gtirb.IR.load_protobuf(str(directory / 'lib.gtirb')).modules[0]
-        result = convert.rewrite_library_tls(module, item)
+        result = tls.rewrite_library_tls(module, item)
         self.assertEqual(sorted(result['sites']), sorted([pc, slots[slot]] for pc, slot in calls))
 
     def test_aarch64_clang_per_variable_descriptors_run_after_merging(self):

@@ -1,20 +1,99 @@
 """Validate the final link and remove non-loaded AArch64 audit relocations."""
 import argparse
-from collections import Counter
-import hashlib
 import json
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
-
 from elftools.elf.relocation import RelocationSection
 
-from teapot.components.convert import (ARCHITECTURES, dynamic_symbol_records, fuzzer_archive_tls, library_tls_helper,
-                                       library_tls_namespace, reject, sha, tls_layout, tls_tp_base,
-                                       validate_linked_copies, validate_linked_executable_exports,
-                                       validate_linked_tls)
+from teapot.components.common import ARCHITECTURES, reject, sha
+from teapot.components.elf_symbols import copy_relocation_symbol, dynamic_symbol_records, executable_export_link_flags
+from teapot.components.linked_tls import fuzzer_archive_tls, validate_linked_library_tls, validate_linked_tls
 from teapot.configs.runtime import GENERATED_NAME_SUFFIXES
 from teapot.arch.aarch64.transfer_audit import audit_binary
+
+
+def copy_provider_aliases(copy, providers):
+    """Aliases must be the same versioned object in the recorded external DSO."""
+    symbol = copy['symbol']
+    matches = [p for p in providers if p.get('soname') == copy['provider']]
+    if len(matches) != 1:
+        return set()
+    provider = matches[0]
+    if not provider.get('sha256') or sha(provider['path']) != provider['sha256']:
+        reject('COPY_RELOCATION', provider['path'],
+               'COPY provider changed since inspection')
+    originals = [s for s in provider['symbols'] if s['name'] == symbol['name']
+                 and s.get('version') == symbol.get('version')
+                 and s['size'] == symbol['size'] and s['type'] == 'STT_OBJECT'
+                 and isinstance(s['section'], int)]
+    if len(originals) != 1:
+        return set()
+    original = originals[0]
+    return {s['name'] for s in provider['symbols']
+            if all(s.get(k) == original.get(k) for k in
+                   ('section', 'address', 'size', 'type', 'visibility', 'version'))
+            and s['binding'] in ('STB_GLOBAL', 'STB_WEAK')}
+
+
+def validate_linked_copies(elf, executable, providers=(), selected=()):
+    """The final loader must still initialize every admitted COPY destination.
+    A COPY whose provider was merged (one of the selected) has no loader copy;
+    validate_linked.py proves it became the library's object."""
+    merged = {item['soname'] for item in selected}
+    copies = [copy for copy in executable.get('copy_relocations', ()) if copy.get('provider') not in merged]
+    if not copies:
+        return
+    symbols, _, _ = dynamic_symbol_records(elf)
+    actual = []
+    for section in elf.iter_sections():
+        if not isinstance(section, RelocationSection):
+            continue
+        if not section['sh_flags'] & 2 and elf.get_section(section['sh_link'])['sh_type'] == 'SHT_SYMTAB':
+            continue
+        for relocation in section.iter_relocations():
+            if relocation['r_info_type'] == ARCHITECTURES[elf['e_machine']]['copy']:
+                actual.append(copy_relocation_symbol(elf, section, relocation, symbols,
+                                                     executable['path'], 'executable'))
+    needed = {tag.needed for tag in elf.get_section_by_name('.dynamic').iter_tags()
+              if tag.entry.d_tag == 'DT_NEEDED'}
+    for copy in copies:
+        symbol = copy['symbol']
+        matches = [candidate for candidate in actual if all(candidate.get(key) == symbol.get(key)
+                   for key in ('name', 'version', 'size'))]
+        if not matches:
+            aliases = copy_provider_aliases(copy, providers)
+            matches = [candidate for candidate in actual
+                       if candidate['name'] in aliases
+                       and all(candidate.get(k) == symbol.get(k) for k in
+                               ('version', 'version_library', 'size'))
+                       and any(original['name'] == symbol['name']
+                               and isinstance(original['section'], int)
+                               and all(original.get(k) == candidate.get(k) for k in
+                                       ('address', 'section', 'size', 'type', 'visibility', 'version', 'version_library'))
+                               and original['binding'] == symbol['binding']
+                               for original in symbols)]
+        if len(matches) != 1 or copy['provider'] not in needed:
+            reject('COPY_RELOCATION', executable['path'], 'final loader COPY lost: ' + symbol['name'])
+
+
+def validate_linked_executable_exports(elf, executable):
+    """Check that relinking retained the original external lookup identities."""
+    names = {flag.split('=', 1)[1] for flag in executable_export_link_flags(executable)}
+    if not names:
+        return
+    actual, _, _ = dynamic_symbol_records(elf)
+    for symbol in executable['symbols']:
+        if symbol['name'] not in names or symbol['section'] == 'SHN_UNDEF':
+            continue
+        keys = ('name', 'binding', 'type', 'visibility', 'version', 'version_default')
+        if symbol['type'] == 'STT_OBJECT':
+            keys += ('size',)
+        matches = [candidate for candidate in actual
+                   if isinstance(candidate['section'], int)
+                   and all(candidate.get(key) == symbol.get(key) for key in keys)]
+        if len(matches) != 1:
+            reject('MISSING_EXECUTABLE_EXPORT', executable['path'], symbol['name'])
 
 
 def validate_x64_preinit(elf):
@@ -157,7 +236,7 @@ def validate_linked_merged_copies(elf, executable, selected):
 
 
 def validate_linked_version_namesakes(elf, executable, selected):
-    """A merged library's hidden version of a name that an external DSO also defines (convert.validate_closure:
+    """A merged library's hidden version of a name that an external DSO also defines (closure.py:
     version_namesakes) keeps its body under its private linker name. Nothing merged defines the name, so every
     reference binds to the external version it names: the link imports exactly those versions."""
     symtab = elf.get_section_by_name('.symtab')
@@ -227,76 +306,6 @@ def validate_linked_riscv_anchors(elf, components):
                 value = at[0] + ((high & 0xfffff000) ^ 0x80000000) - 0x80000000 + ((low >> 20) ^ 0x800) - 0x800
                 if value != base:
                     fail('{} computes {:#x}, not {} + {} = {:#x}'.format(label, value, row['symbol'], row['delta'], base))
-
-
-def helper_tp_offset(elf, address):
-    """The TP offset a library TLS helper (convert.build_library_tls_adapter) adds, or None."""
-    text = [s for s in elf.iter_sections() if s['sh_flags'] & 4 and s['sh_addr'] <= address < s['sh_addr'] + s['sh_size']]
-    if len(text) != 1:
-        return None
-    code = text[0].data()[address - text[0]['sh_addr']:][:17]
-    if elf['e_machine'] == 'EM_X86_64':
-        # movq %fs:0,%rax; leaq disp32(%rax),%rax; ret
-        if code[:12] != bytes.fromhex('64488b042500000000488d80') or code[16:17] != b'\xc3':
-            return None
-        return int.from_bytes(code[12:16], 'little', signed=True)
-    words = [int.from_bytes(code[i:i + 4], 'little') for i in range(0, 16, 4)]
-    if elf['e_machine'] == 'EM_AARCH64':
-        # movz x0,#hi,lsl #16; movk x0,#lo; ret
-        if words[0] & 0xffe0001f != 0xd2a00000 or words[1] & 0xffe0001f != 0xf2800000 or words[2] != 0xd65f03c0:
-            return None
-        return ((words[0] >> 5) & 0xffff) << 16 | (words[1] >> 5) & 0xffff
-    # lui a0,hi; add a0,a0,tp; addi a0,a0,lo; jalr x0,0(ra)
-    if words[0] & 0xfff != 0x537 or words[1:] != [0x00450533, words[2], 0x00008067] or words[2] & 0xfffff != 0x50513:
-        return None
-    high, low = words[0] & 0xfffff000, words[2] >> 20
-    return (high - (1 << 32) if high >> 31 else high) + (low - 4096 if low >> 11 else low)
-
-
-def validate_linked_library_tls(elf, inputs, fuzzer_tls):
-    """Each merged library keeps its TLS block (variables at their original
-    offsets, initializer, alignment), and each of its helpers returns its
-    block address plus the tls_index offset it replaces. Everything else in
-    the segment is a pinned fuzzer-archive variable; the executable has none."""
-    def fail(detail):
-        raise ValueError('linked library TLS: ' + detail)
-    libraries = [item for item in inputs.get('selected', ()) if item.get('tls_index_slots')]
-    linked = tls_layout(elf)
-    if inputs['executable'].get('tls_layout') or linked is None:
-        fail('executable TLS or no TLS segment')
-    image = next(s for s in elf.iter_segments() if s['p_type'] == 'PT_TLS').data()
-    expected = bytearray(len(image))
-    symbols = Counter(map(tuple, linked['symbols']))
-    table = elf.get_section_by_name('.symtab')
-    spans = []
-    # Variant I AArch64 puts the block after the 16-byte TCB, aligned (lld getTlsTpOffset).
-    tp_base = (-(-16 // linked['align']) * linked['align'] if elf['e_machine'] == 'EM_AARCH64'
-               else tls_tp_base(elf['e_machine'], linked))
-    for item in libraries:
-        layout = item['tls_layout']
-        block = table.get_symbol_by_name(library_tls_namespace(item) + '_block') or []
-        if len(block) != 1 or block[0]['st_info']['type'] != 'STT_TLS':
-            fail(item['soname'] + ' block symbol')
-        base = block[0]['st_value']
-        variables = Counter((name, base + offset, size) for name, offset, size in layout['symbols'])
-        start, end = base, base + layout['filesz']
-        if (base % max(1, layout['align']) or linked['align'] < layout['align'] or variables - symbols
-                or end > len(image) or hashlib.sha256(image[start:end]).hexdigest() != layout['image_sha256']):
-            fail(item['soname'] + ' block moved, misaligned or changed')
-        symbols -= variables
-        expected[start:end] = image[start:end]
-        spans.append((base, base + layout['memsz']))
-        for _, offset in item['tls_index_slots']:
-            helper = table.get_symbol_by_name(library_tls_helper(item, offset)) or []
-            if (len(helper) != 1 or helper_tp_offset(elf, helper[0]['st_value'])
-                    != tp_base + base + offset):
-                fail(f'{item["soname"]} helper for offset {offset}')
-    if Counter((name, size) for name, _, size in symbols.elements()) - (fuzzer_tls or Counter()):
-        fail('unpinned TLS variables ' + str(sorted(symbols)))
-    spans = sorted(spans + [(offset, offset + size) for _, offset, size in symbols.elements()])
-    if (any(a[1] > b[0] for a, b in zip(spans, spans[1:])) or spans[-1][1] > linked['memsz']
-            or bytes(expected) != image):
-        fail('overlapping blocks or initialized bytes outside library blocks')
 
 
 def main():

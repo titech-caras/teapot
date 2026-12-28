@@ -6,7 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from teapot.components import convert
+from teapot.components import inspection
 from teapot.components import driver
 
 
@@ -21,14 +21,14 @@ class ExecutableEntryBindingTests(unittest.TestCase):
             executable = root / 'driver'
             subprocess.run(['aarch64-linux-gnu-gcc', '-O2', '-g', '-rdynamic', '-no-pie',
                             str(source), '-o', str(executable)], check=True)
-            item = convert.inspect(executable, 'executable', preserve_weak_imports=True)
-            entry = driver.executable_entry_exports(item, convert)
+            item = inspection.inspect(executable, 'executable', preserve_weak_imports=True)
+            entry = driver.executable_entry_exports(item)
             self.assertEqual(entry, frozenset({'_start'}))
-            bindings = driver.export_bindings(item, [], [], convert)
+            bindings = driver.export_bindings(item, [], [])
             self.assertIn(('main', 'executable'), bindings)
             self.assertNotIn(('_start', 'executable'), bindings)
-            self.assertNotIn('_start', driver.exports(item, convert))
-            self.assertIn('_start', driver.exports(item, convert, functions_only=False))
+            self.assertNotIn('_start', driver.exports(item))
+            self.assertIn('_start', driver.exports(item, functions_only=False))
 
             importer_source = root / 'entry_import.c'
             importer_source.write_text('extern void _start(void);\nvoid entry_import(void) { _start(); }\n')
@@ -38,13 +38,13 @@ class ExecutableEntryBindingTests(unittest.TestCase):
                            check=True)
             for role in ('selected', 'external'):
                 with self.subTest(importer_role=role):
-                    importer = convert.inspect(importer_path, role, preserve_weak_imports=True)
+                    importer = inspection.inspect(importer_path, role, preserve_weak_imports=True)
                     self.assertTrue(any(symbol['name'] == '_start' and symbol['section'] == 'SHN_UNDEF'
                                         for symbol in importer['symbols']))
                     selected, external = ([importer], []) if role == 'selected' else ([], [importer])
                     with self.assertRaisesRegex(RuntimeError,
                             '^selected/external input imports trusted executable entry: _start$'):
-                        driver.export_bindings(item, selected, external, convert)
+                        driver.export_bindings(item, selected, external)
 
 
 if __name__ == '__main__':

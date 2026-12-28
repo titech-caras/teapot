@@ -6,8 +6,7 @@ from types import SimpleNamespace
 
 import gtirb
 
-from teapot.components import driver
-from teapot.components import convert
+from teapot.components import closure, driver, frontend, inspection, link_objects
 
 STARTUP = Path(driver.__file__).resolve().parents[2] / 'scripts/RISCV64EarlyRuntime.ld'
 
@@ -20,19 +19,19 @@ def link_converted(out, executable, selected, external, *, ddisasm, cc='gcc', **
     policy.update(options)
     args = SimpleNamespace(out=out, cc=cc, ddisasm=ddisasm, jobs=1, allow_ambiguous_data_pointers=False,
                            relocation_complete_data=False, riscv_materialize_pages=False, **policy)
-    executable = convert.inspect(executable, 'executable', **policy)
-    selected = [convert.inspect(path, 'selected', **policy) for path in selected]
-    external = [convert.inspect(path, 'external') for path in external]
-    order = convert.validate_closure(executable, selected, external)
+    executable = inspection.inspect(executable, 'executable', **policy)
+    selected = [inspection.inspect(path, 'selected', **policy) for path in selected]
+    external = [inspection.inspect(path, 'external') for path in external]
+    order = closure.validate_closure(executable, selected, external)
     args.selected_sonames = {item['soname'] for item in selected}
     objects, library_tls = [], []
     for index, item in enumerate([executable, *selected]):
         directory = out / str(index)
         directory.mkdir()
         priority = 100 + order.index(item['soname']) if item in selected else 0
-        subprocess.run(convert.frontend_argv(args, item, directory / 'lift.gtirb'), check=True, capture_output=True)
+        subprocess.run(frontend.frontend_argv(args, item, directory / 'lift.gtirb'), check=True, capture_output=True)
         ir = gtirb.IR.load_protobuf(directory / 'lift.gtirb')
-        library_tls.append(driver.convert_module(args, convert, ir.modules[0], item, priority, directory))
+        library_tls.append(driver.convert_module(args, ir.modules[0], item, priority, directory))
         driver.order_startup_arrays(args, ir.modules[0], item, priority)
         ir.save_protobuf(directory / 'converted.gtirb')
         assembly = directory / 'converted.S'
@@ -41,7 +40,7 @@ def link_converted(out, executable, selected, external, *, ddisasm, cc='gcc', **
                        check=True, capture_output=True)
         objects.append(directory / 'converted.o')
         subprocess.run([cc, '-c', assembly, '-o', objects[-1]], check=True, capture_output=True)
-    adapter = convert.build_library_tls_adapter(args, selected)
+    adapter = link_objects.build_library_tls_adapter(args, selected)
     riscv = ['-Wl,--no-relax', f'-Wl,-T,{STARTUP}'] if executable['machine'] == 'EM_RISCV' else []
     linked = subprocess.run([cc, '-no-pie', '-nostdlib', *riscv, *objects, *([adapter] if adapter else []),
                              *(item['path'] for item in external), '-o', out / 'program'], capture_output=True, text=True)

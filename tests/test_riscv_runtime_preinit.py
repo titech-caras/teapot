@@ -7,7 +7,7 @@ from pathlib import Path
 
 import gtirb
 from elftools.elf.elffile import ELFFile
-from teapot.components.convert import align_executable_preinit_array
+from teapot.components.conversion import align_executable_preinit_array
 from teapot.components.validate_linked import validate_runtime_preinit
 
 

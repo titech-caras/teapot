@@ -8,7 +8,7 @@ import unittest
 
 from elftools.elf.elffile import ELFFile
 
-from teapot.components import convert
+from teapot.components import linked_tls, tls
 
 
 class TlsInitializerTests(unittest.TestCase):
@@ -33,11 +33,11 @@ class TlsInitializerTests(unittest.TestCase):
 
     def record(self, path):
         with path.open('rb') as stream:
-            return {'tls_layout': convert.tls_layout(ELFFile(stream))}
+            return {'tls_layout': tls.tls_layout(ELFFile(stream))}
 
     def validate(self, path, record):
         with path.open('rb') as stream:
-            convert.validate_linked_tls(ELFFile(stream), record)
+            linked_tls.validate_linked_tls(ELFFile(stream), record)
 
     def changed_image(self, path, name, offset, value):
         data = bytearray(path.read_bytes())

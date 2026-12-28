@@ -9,7 +9,7 @@ from unittest import mock
 
 from elftools.elf.elffile import ELFFile
 
-from teapot.components import convert
+from teapot.components import common, inspection, linked_tls, tls
 
 PROVIDER = r'''
 __thread int external_tls __attribute__((tls_model("initial-exec"))) = 19;
@@ -43,7 +43,7 @@ class ExecutableTlsTests(unittest.TestCase):
         return output
 
     def test_executable_le_and_ie_are_admitted_with_their_layout(self):
-        record = convert.inspect(self.executable('main'), 'executable')
+        record = inspection.inspect(self.executable('main'), 'executable')
         layout = record['tls_layout']
         self.assertEqual((layout['filesz'], layout['memsz']), (8, 12))
         self.assertEqual({name for name, _, _ in layout['symbols']}, {'local_init', 'local_zero', 'own_ie'})
@@ -51,8 +51,8 @@ class ExecutableTlsTests(unittest.TestCase):
 
     def test_selected_library_exported_tls_stays_refused(self):
         # Its own private TLS is merged (test_sharedlib_library_tls); an exported variable is not.
-        with self.assertRaisesRegex(convert.Unsupported, '^TLS_SYMBOL'):
-            convert.inspect(self.root / 'libprovider.so', 'selected')
+        with self.assertRaisesRegex(common.Unsupported, '^TLS_SYMBOL'):
+            inspection.inspect(self.root / 'libprovider.so', 'selected')
 
     def patched_ie_relocation(self, name, entry):
         """The executable with its IE GOT relocation replaced by entry(offset, info, addend)."""
@@ -70,14 +70,14 @@ class ExecutableTlsTests(unittest.TestCase):
     def test_dynamic_tls_models_are_refused(self):
         # A General-Dynamic DTPMOD64 in place of the IE GOT relocation.
         patched = self.patched_ie_relocation('dtpmod', lambda o, i, a: (o, (i & ~0xffffffff) | 16, a))
-        with self.assertRaisesRegex(convert.Unsupported, '^UNSUPPORTED_TLS_MODEL'):
-            convert.inspect(patched, 'executable')
+        with self.assertRaisesRegex(common.Unsupported, '^UNSUPPORTED_TLS_MODEL'):
+            inspection.inspect(patched, 'executable')
 
     def test_only_an_all_zero_none_relocation_is_admitted(self):
         # GNU ld leaves an all-zero R_*_NONE for an IE GOT slot it resolved statically.
-        convert.inspect(self.patched_ie_relocation('none', lambda o, i, a: (0, 0, 0)), 'executable')
-        with self.assertRaisesRegex(convert.Unsupported, '^UNSUPPORTED_RELOCATION'):
-            convert.inspect(self.patched_ie_relocation('none-at', lambda o, i, a: (o, 0, 0)), 'executable')
+        inspection.inspect(self.patched_ie_relocation('none', lambda o, i, a: (0, 0, 0)), 'executable')
+        with self.assertRaisesRegex(common.Unsupported, '^UNSUPPORTED_RELOCATION'):
+            inspection.inspect(self.patched_ie_relocation('none-at', lambda o, i, a: (o, 0, 0)), 'executable')
 
     @unittest.skipUnless(shutil.which('aarch64-linux-gnu-gcc'), 'requires an AArch64 compiler')
     def test_section_anchors_are_not_variables(self):
@@ -91,7 +91,7 @@ class ExecutableTlsTests(unittest.TestCase):
         with output.open('rb') as stream:
             elf = ELFFile(stream)
             names = {s.name for s in elf.get_section_by_name('.symtab').iter_symbols() if s['st_info']['type'] == 'STT_TLS'}
-            layout = convert.tls_layout(elf)
+            layout = tls.tls_layout(elf)
         self.assertTrue(any(name.startswith('.LANCHOR') for name in names))
         kept = {name for name, _, _ in layout['symbols']}
         self.assertLessEqual({'local_init', 'local_zero', 'own_ie'}, kept)
@@ -108,20 +108,20 @@ class ExecutableTlsTests(unittest.TestCase):
             subprocess.run(['gcc', '-O2', '-no-pie', str(self.root / 'one.c'), str(self.root / 'two.c'), '-o', str(output)],
                            check=True, capture_output=True)
             return output
-        record = convert.inspect(build('dup', 'dup'), 'executable')
+        record = inspection.inspect(build('dup', 'dup'), 'executable')
         self.assertEqual([name for name, _, _ in record['tls_layout']['symbols']], ['dup', 'dup'])
         with build('renamed', 'dup_disambig_0x405004_0').open('rb') as stream:
-            convert.validate_linked_tls(ELFFile(stream), record)
+            linked_tls.validate_linked_tls(ELFFile(stream), record)
 
     def test_linked_layout_must_match(self):
         original = self.executable('main')
-        record = convert.inspect(original, 'executable')
+        record = inspection.inspect(original, 'executable')
         with original.open('rb') as stream:
-            convert.validate_linked_tls(ELFFile(stream), record)
+            linked_tls.validate_linked_tls(ELFFile(stream), record)
         # One more variable before the others moves every TP offset.
         moved = self.executable('moved', '__thread long first = 1;')
         with moved.open('rb') as stream, self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
-            convert.validate_linked_tls(ELFFile(stream), record)
+            linked_tls.validate_linked_tls(ELFFile(stream), record)
 
     def test_pinned_fuzzer_tls_requires_a_matching_layout(self):
         (self.root / 'fuzz.c').write_text('static __thread unsigned long state[2];\n'
@@ -132,7 +132,7 @@ class ExecutableTlsTests(unittest.TestCase):
         (self.root / 'plain.c').write_text('int main(void) { return 0; }\n')
         plain = self.root / 'plain'
         subprocess.run(['gcc', '-O2', '-no-pie', str(self.root / 'plain.c'), '-o', str(plain)], check=True)
-        record = convert.inspect(plain, 'executable')
+        record = inspection.inspect(plain, 'executable')
         self.assertIsNone(record.get('tls_layout'))
 
         def link(name, sources):
@@ -142,22 +142,22 @@ class ExecutableTlsTests(unittest.TestCase):
             return output
         fuzzed = link('fuzzed', [self.root / 'plain.c'])
         with fuzzed.open('rb') as stream, self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
-            convert.validate_linked_tls(ELFFile(stream), record)
+            linked_tls.validate_linked_tls(ELFFile(stream), record)
         with self.assertRaisesRegex(ValueError, 'not a pinned fuzzer archive'):
-            convert.fuzzer_archive_tls([archive])
-        with mock.patch.dict(convert.FUZZER_ARCHIVE_TLS, {convert.sha(archive): (('state', 16),)}):
-            allowed = convert.fuzzer_archive_tls([archive])
+            linked_tls.fuzzer_archive_tls([archive])
+        with mock.patch.dict(linked_tls.FUZZER_ARCHIVE_TLS, {common.sha(archive): (('state', 16),)}):
+            allowed = linked_tls.fuzzer_archive_tls([archive])
         with fuzzed.open('rb') as stream:
-            convert.validate_linked_tls(ELFFile(stream), record, allowed)
+            linked_tls.validate_linked_tls(ELFFile(stream), record, allowed)
         # Refuse unknown archive variables and the default link that moves main's block.
         (self.root / 'other.c').write_text('__thread long other;\nint main(void) { return other; }\n')
         with link('other', [self.root / 'other.c']).open('rb') as stream, \
                 self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
-            convert.validate_linked_tls(ELFFile(stream), record, allowed)
+            linked_tls.validate_linked_tls(ELFFile(stream), record, allowed)
         main = self.executable('main')
         with link('main-fuzzed', [self.root / 'main.c', '-L' + str(self.root), '-lprovider']).open('rb') as stream, \
                 self.assertRaisesRegex(ValueError, 'linked TLS layout differs'):
-            convert.validate_linked_tls(ELFFile(stream), convert.inspect(main, 'executable'), allowed)
+            linked_tls.validate_linked_tls(ELFFile(stream), inspection.inspect(main, 'executable'), allowed)
 
 
 class MixedArchiveTlsTests(unittest.TestCase):
@@ -173,11 +173,11 @@ class MixedArchiveTlsTests(unittest.TestCase):
 
             def layout(binary):
                 with (root / binary).open('rb') as stream:
-                    return convert.tls_layout(ELFFile(stream))
+                    return tls.tls_layout(ELFFile(stream))
 
             def validate(binary, allowed=None):
                 with (root / binary).open('rb') as stream:
-                    convert.validate_linked_tls(ELFFile(stream), record, allowed)
+                    linked_tls.validate_linked_tls(ELFFile(stream), record, allowed)
 
             # Use fixed TP displacements as reconstructed Local-Exec code can.
             offset = -8 if isa == 'X64' else 0
@@ -216,8 +216,8 @@ class MixedArchiveTlsTests(unittest.TestCase):
             run(*linker, *flags, '-o', 'plain')
             validate('plain')
             run(*linker, *archive, *flags, '-o', 'combined')
-            with mock.patch.dict(convert.FUZZER_ARCHIVE_TLS, {convert.sha(root / 'libsupport.a'): (('state', 40),)}):
-                allowed = convert.fuzzer_archive_tls([root / 'libsupport.a'])
+            with mock.patch.dict(linked_tls.FUZZER_ARCHIVE_TLS, {common.sha(root / 'libsupport.a'): (('state', 40),)}):
+                allowed = linked_tls.fuzzer_archive_tls([root / 'libsupport.a'])
             validate('combined', allowed)
             if isa == 'X64':
                 run('./combined')

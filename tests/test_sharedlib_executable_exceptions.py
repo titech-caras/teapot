@@ -8,7 +8,7 @@ import unittest
 from elftools.elf.elffile import ELFFile
 from elftools.dwarf.callframe import FDE
 
-from teapot.components import convert
+from teapot.components import common, inspection, unwind
 
 
 class ExecutableExceptionsTests(unittest.TestCase):
@@ -24,7 +24,7 @@ class ExecutableExceptionsTests(unittest.TestCase):
                     binary = Path(temporary) / 'input'
                     subprocess.run([*command, '-O2', '-g', '-no-pie', '-Wl,--emit-relocs',
                                     str(source), '-o', str(binary)], check=True, capture_output=True)
-                    item = convert.inspect(binary, 'executable', preserve_weak_imports=True)
+                    item = inspection.inspect(binary, 'executable', preserve_weak_imports=True)
                     definitions = {s['name']: s for s in item['static_symbols']
                                    if s['section'] != 'SHN_UNDEF' and s['binding'] == 'STB_WEAK'}
                     self.assertTrue({'weak_value', 'hidden_value', 'weak_notype', '_Z5twicei',
@@ -59,7 +59,7 @@ lsda: .byte 255,255,1,0
                 elf = ELFFile(stream)
                 relocs = list(elf.get_section_by_name('.rela.eh_frame').iter_relocations())
                 self.assertEqual(sum(r['r_info_type'] == 260 for r in relocs), 2)
-                entries = [e for e in convert.eh_cfi_entries(elf, obj) if isinstance(e, FDE)]
+                entries = [e for e in unwind.eh_cfi_entries(elf, obj) if isinstance(e, FDE)]
                 self.assertEqual(len(entries), 1)
                 self.assertEqual(entries[0]['address_range'], 4)
                 self.assertEqual(entries[0].lsda_pointer, 4)
@@ -83,17 +83,17 @@ lsda: .byte 255,255,1,0
                         binary = Path(temporary) / 'exceptions'
                         subprocess.run([*command, '-O2', '-g', '-no-pie', '-Wl,--emit-relocs',
                                         str(source), '-o', str(binary)], check=True, capture_output=True)
-                        item = convert.inspect(binary, 'executable')
+                        item = inspection.inspect(binary, 'executable')
                         self.assertGreater(len(item['application_fdes']), 0)
                         self.assertFalse(item['preserve_selected_lifecycle'])
                         names = {s['name'].split('@')[0] for s in item['symbols']}
-                        self.assertTrue(convert.EXECUTABLE_CXX_UNWIND <= names)
+                        self.assertTrue(inspection.EXECUTABLE_CXX_UNWIND <= names)
                         library = Path(temporary) / 'exceptions.so'
                         subprocess.run([*command, '-O2', '-g', '-shared', '-fPIC',
                                         str(source), '-o', str(library)], check=True, capture_output=True)
                         for lifecycle in (False, True):
-                            with self.assertRaisesRegex(convert.Unsupported, 'NONLOCAL_UNWIND'):
-                                convert.inspect(library, 'selected', preserve_selected_lifecycle=lifecycle,
+                            with self.assertRaisesRegex(common.Unsupported, 'NONLOCAL_UNWIND'):
+                                inspection.inspect(library, 'selected', preserve_selected_lifecycle=lifecycle,
                                                 preserve_nonlocal_jumps=True)
 
     @unittest.skipUnless(shutil.which('gcc'), 'gcc unavailable')
@@ -105,8 +105,8 @@ lsda: .byte 255,255,1,0
             subprocess.run(['gcc', '-shared', '-fPIC', str(source), '-o', str(library)],
                            check=True, capture_output=True)
             for lifecycle in (False, True):
-                with self.assertRaisesRegex(convert.Unsupported, 'UNSUPPORTED_STARTUP_OR_UNWIND_SECTION'):
-                    convert.inspect(library, 'selected', preserve_selected_lifecycle=lifecycle)
+                with self.assertRaisesRegex(common.Unsupported, 'UNSUPPORTED_STARTUP_OR_UNWIND_SECTION'):
+                    inspection.inspect(library, 'selected', preserve_selected_lifecycle=lifecycle)
 
     @unittest.skipUnless(shutil.which('gcc'), 'gcc unavailable')
     def test_hidden_weak_definition_binding_is_preserved(self):
@@ -116,7 +116,7 @@ lsda: .byte 255,255,1,0
                               'int main(void) { return other; }\n')
             subprocess.run(['gcc', '-no-pie', str(source), '-o', str(binary)],
                            check=True, capture_output=True)
-            item = convert.inspect(binary, 'executable')
+            item = inspection.inspect(binary, 'executable')
             other = next(s for s in item['static_symbols'] if s['name'] == 'other')
             self.assertEqual(other['binding'], 'STB_WEAK')
             self.assertEqual(other['visibility'], 'STV_HIDDEN')

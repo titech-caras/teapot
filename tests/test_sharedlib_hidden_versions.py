@@ -9,7 +9,7 @@ import unittest
 from elftools.elf.elffile import ELFFile
 
 from conversion_support import link_converted
-from teapot.components import convert
+from teapot.components import closure, common, elf_symbols, inspection
 from teapot.components.validate_linked import validate_linked_version_namesakes
 
 EXTERNAL = 'int foo(void) { return 2; }\n'
@@ -50,9 +50,9 @@ class HiddenVersionTests(unittest.TestCase):
         return subprocess.run([str(binary)], capture_output=True, text=True, env={'LD_LIBRARY_PATH': str(self.root)})
 
     def closure(self):
-        executable = convert.inspect(self.root / 'main', 'executable', True)
-        selected = convert.inspect(self.root / 'libsel.so', 'selected', True)
-        return executable, selected, [convert.inspect(path, 'external') for path in self.externals]
+        executable = inspection.inspect(self.root / 'main', 'executable', True)
+        selected = inspection.inspect(self.root / 'libsel.so', 'selected', True)
+        return executable, selected, [inspection.inspect(path, 'external') for path in self.externals]
 
     def test_loader_binds_by_version_and_the_closure_records_it(self):
         # ld.so: libsel's foo@V2 reference reaches libext although libsel, first in scope, defines foo@V1.
@@ -60,10 +60,10 @@ class HiddenVersionTests(unittest.TestCase):
         executable, selected, external = self.closure()
         self.assertEqual({(s['version'], s['section'] == 'SHN_UNDEF', s.get('version_default'))
                           for s in selected['symbols'] if s['name'] == 'foo'}, {('V1', False, False), ('V2', True, False)})
-        convert.validate_closure(executable, [selected], external)
+        closure.validate_closure(executable, [selected], external)
         self.assertEqual(selected['version_namesakes'], [{
             'name': 'foo', 'version': 'V1', 'bound': [('libext.so', 'V2')],
-            'linker_name': convert.selected_version_name('libsel.so', 'foo', 'V1')}])
+            'linker_name': elf_symbols.selected_version_name('libsel.so', 'foo', 'V1')}])
 
     def test_ambiguous_shapes_stay_refused(self):
         executable, selected, external = self.closure()
@@ -79,9 +79,9 @@ class HiddenVersionTests(unittest.TestCase):
                 dict(s, version_default=True) if s is definition else s for s in selected['symbols']])),
         }
         for label, (role, item) in cases.items():
-            closure = dict(dict(executable=executable, selected=selected), **{role: item})
-            with self.subTest(label), self.assertRaisesRegex(convert.Unsupported, '^AMBIGUOUS_GLOBAL_BINDING.* foo also'):
-                convert.validate_closure(copy.deepcopy(closure['executable']), [copy.deepcopy(closure['selected'])],
+            inputs = dict(dict(executable=executable, selected=selected), **{role: item})
+            with self.subTest(label), self.assertRaisesRegex(common.Unsupported, '^AMBIGUOUS_GLOBAL_BINDING.* foo also'):
+                closure.validate_closure(copy.deepcopy(inputs['executable']), [copy.deepcopy(inputs['selected'])],
                                          external)
 
     @unittest.skipUnless(shutil.which('ddisasm-x64') and shutil.which('gtirb-pprinter'), 'frontend and printer required')
@@ -100,7 +100,7 @@ class HiddenVersionTests(unittest.TestCase):
         self.cc('-no-pie', 'main.c', 'plain.c', '-o', 'plain')
         for binary, detail in (('main', 'hidden body'), ('plain', 'defines the name')):
             with self.subTest(binary), (self.root / binary).open('rb') as stream, \
-                    self.assertRaisesRegex(convert.Unsupported, 'linked foo@V1: .*' + detail):
+                    self.assertRaisesRegex(common.Unsupported, 'linked foo@V1: .*' + detail):
                 validate_linked_version_namesakes(ELFFile(stream), executable, selected)
 
 

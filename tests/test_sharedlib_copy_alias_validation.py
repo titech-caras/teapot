@@ -3,7 +3,7 @@ import copy,tempfile,unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from teapot.components import convert as c
+from teapot.components import common, validate_linked
 
 class Relocations:
  def __getitem__(self,key):return {'sh_flags':2,'sh_link':1}[key]
@@ -17,14 +17,14 @@ class CopyAliasValidationTests(unittest.TestCase):
  def fixture(self,path):
   original=dict(name='__environ',address=0x1000,section=4,size=8,type='STT_OBJECT',binding='STB_GLOBAL',visibility='STV_DEFAULT',version='VERSION_1',version_library='libalias.so')
   candidate=dict(original,name='environ',binding='STB_WEAK',address=0x2000)
-  provider=dict(path=str(path),sha256=c.sha(path),soname='libalias.so',symbols=[dict(original,address=0x3000,version_library=None),dict(candidate,address=0x3000,version_library=None)])
+  provider=dict(path=str(path),sha256=common.sha(path),soname='libalias.so',symbols=[dict(original,address=0x3000,version_library=None),dict(candidate,address=0x3000,version_library=None)])
   executable=dict(path='/original',copy_relocations=[dict(symbol=original,provider='libalias.so')])
   return executable,[provider],candidate,[candidate,dict(original,address=0x2000)]
  def validate(self,executable,providers,candidate,symbols,actual=True):
-  with patch.object(c,'RelocationSection',Relocations),patch.object(c,'dynamic_symbol_records',return_value=(symbols,[],[])),patch.object(c,'copy_relocation_symbol',return_value=candidate):
+  with patch.object(validate_linked,'RelocationSection',Relocations),patch.object(validate_linked,'dynamic_symbol_records',return_value=(symbols,[],[])),patch.object(validate_linked,'copy_relocation_symbol',return_value=candidate):
    elf=ELF()
    if not actual:elf.iter_sections=lambda:[]
-   c.validate_linked_copies(elf,executable,providers)
+   validate_linked.validate_linked_copies(elf,executable,providers)
  def test_versioned_provider_alias_keeps_the_original_defined_slot(self):
   with tempfile.TemporaryDirectory() as td:
    p=Path(td)/'provider';p.write_bytes(b'fixture provider');self.validate(*self.fixture(p))
@@ -46,6 +46,6 @@ class CopyAliasValidationTests(unittest.TestCase):
    for name,mutate in mutations.items():
     with self.subTest(name=name):
      e,p,candidate,symbols=self.fixture(path);mutate(e,p,candidate,symbols)
-     with self.assertRaises(c.Unsupported):self.validate(e,p,candidate,symbols,actual=name!='missing_copy')
+     with self.assertRaises(common.Unsupported):self.validate(e,p,candidate,symbols,actual=name!='missing_copy')
 
 if __name__=='__main__':unittest.main()

@@ -9,15 +9,15 @@ from unittest.mock import patch
 
 import gtirb
 
-from teapot.components import convert as converter
+from teapot.components import common, frontend
 from teapot.components import driver
 from frontend_diagnostic_support import lift_record, component_frontend_fields
 
 
-WARNING = (converter.AMBIGUOUS_POINTER_WARNING + '\n'
+WARNING = (frontend.AMBIGUOUS_POINTER_WARNING + '\n'
            '\ttable: 2 word(s); first at 0x401000 (8 bytes, value 0x402000)\n'
            '\t.data: 1 word(s); first at 0x403000 (4 bytes, value 0x401000)\n'
-           + converter.AMBIGUOUS_POINTER_FOOTER + '\n')
+           + frontend.AMBIGUOUS_POINTER_FOOTER + '\n')
 
 
 def item(role='executable'):
@@ -52,15 +52,15 @@ class AmbiguityDiagnosticTests(unittest.TestCase):
                             '-x', 'assembler', '-', '-o', str(binary)], check=True, capture_output=True,
                            input=b'.text\n.globl _start\n_start: ret\n.section .rodata\n.space 5\n.quad 0x402000\n')
             self.item['path'] = str(binary)
-            validate = converter.validate_frontend_diagnostics
-            with self.assertRaises(converter.Unsupported):
+            validate = frontend.validate_frontend_diagnostics
+            with self.assertRaises(common.Unsupported):
                 validate(self.module, self.item, warning, False)
             row, = validate(self.module, self.item, warning, True)
             self.assertEqual((row['address'], row['size'], row['value'], row['object']),
                              (address, 8, value, '.rodata'))
             for invalid in (warning.replace('0x500005', '0x500008'),
                             warning.replace('0x402000', '0x402001'), warning + ' extra'):
-                with self.assertRaises(converter.Unsupported):
+                with self.assertRaises(common.Unsupported):
                     validate(self.module, self.item, invalid, True)
             relocated = Path(work) / 'input-with-relocs'
             subprocess.run(
@@ -69,21 +69,21 @@ class AmbiguityDiagnosticTests(unittest.TestCase):
                  '-x', 'assembler', '-', '-o', str(relocated)],
                 input=b'.text\n.globl _start\n_start: ret\n.section .rodata\n.space 5\n.quad _start\n',
                 check=True, capture_output=True)
-            with self.assertRaises(converter.Unsupported):
+            with self.assertRaises(common.Unsupported):
                 validate(self.module, dict(self.item, path=str(relocated)), warning, True)
             interval.symbolic_expressions[5] = gtirb.SymAddrConst(
                 0, gtirb.Symbol(name='target', payload=value, module=self.module))
             self.module.aux_data['symbolicExpressionSizes'].data[gtirb.Offset(interval, 5)] = 8
-            with self.assertRaises(converter.Unsupported):
+            with self.assertRaises(common.Unsupported):
                 validate(self.module, self.item, warning, True)
 
     def test_strict_default_refuses(self):
-        with self.assertRaises(converter.Unsupported):
-            converter.validate_frontend_diagnostics(self.module, self.item, WARNING)
+        with self.assertRaises(common.Unsupported):
+            frontend.validate_frontend_diagnostics(self.module, self.item, WARNING)
 
     def test_exact_warning_requires_optin_and_is_not_data_proof(self):
-        with patch.object(converter, 'frontend_data_warning_proof', side_effect=AssertionError('not a proof')):
-            records = converter.validate_frontend_diagnostics(self.module, self.item, WARNING, True)
+        with patch.object(frontend, 'frontend_data_warning_proof', side_effect=AssertionError('not a proof')):
+            records = frontend.validate_frontend_diagnostics(self.module, self.item, WARNING, True)
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]['evidence'], 'unproven heuristic')
         self.assertEqual([row['word_count'] for row in records[0]['objects']], [2, 1])
@@ -94,7 +94,7 @@ class AmbiguityDiagnosticTests(unittest.TestCase):
     def test_malformed_group_footer_and_unexpected_diagnostics_refuse(self):
         bad = [WARNING.replace('2 word(s)', '0 word(s)'),
                'garbage prefix ' + WARNING,
-               WARNING.replace(converter.AMBIGUOUS_POINTER_WARNING, converter.AMBIGUOUS_POINTER_WARNING + ' '),
+               WARNING.replace(frontend.AMBIGUOUS_POINTER_WARNING, frontend.AMBIGUOUS_POINTER_WARNING + ' '),
                WARNING.replace('2 word(s)', '-1 word(s)'),
                WARNING.replace('(8 bytes', '(3 bytes'),
                WARNING.replace('0x402000', '0xgg'),
@@ -103,15 +103,15 @@ class AmbiguityDiagnosticTests(unittest.TestCase):
                WARNING.replace('0x402000', '0x10000000000000000'),
                WARNING.replace('These words', 'Those words'),
                WARNING.replace('program data.', 'program data. harmless'),
-               WARNING.replace(converter.AMBIGUOUS_POINTER_FOOTER, ''),
-               converter.AMBIGUOUS_POINTER_WARNING + '\n' + converter.AMBIGUOUS_POINTER_FOOTER,
-               WARNING.replace(converter.AMBIGUOUS_POINTER_FOOTER, 'unexpected text\n' + converter.AMBIGUOUS_POINTER_FOOTER),
+               WARNING.replace(frontend.AMBIGUOUS_POINTER_FOOTER, ''),
+               frontend.AMBIGUOUS_POINTER_WARNING + '\n' + frontend.AMBIGUOUS_POINTER_FOOTER,
+               WARNING.replace(frontend.AMBIGUOUS_POINTER_FOOTER, 'unexpected text\n' + frontend.AMBIGUOUS_POINTER_FOOTER),
                WARNING.replace('\t.data:', '\tWARNING:'),
                WARNING + 'WARNING: unrelated\n', WARNING + 'ERROR: unrelated\n', WARNING + WARNING,
-               converter.AMBIGUOUS_POINTER_FOOTER]
+               frontend.AMBIGUOUS_POINTER_FOOTER]
         for text in bad:
-            with self.subTest(text=text), self.assertRaises(converter.Unsupported):
-                converter.validate_frontend_diagnostics(self.module, self.item, text, True)
+            with self.subTest(text=text), self.assertRaises(common.Unsupported):
+                frontend.validate_frontend_diagnostics(self.module, self.item, text, True)
 
     def test_raw_stderr_is_retained(self):
         text = 'disassembly progress\n' + WARNING + 'analysis finished\n'
@@ -127,7 +127,7 @@ class AmbiguityCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             keys = []
-            def build(request, conv, source, key_data, key, selected, priority, directory):
+            def build(request, source, key_data, key, selected, priority, directory):
                 driver.dump(directory / 'key.json', key_data)
                 result = {'component_id': key, 'coverage': False,
                           **component_frontend_fields(directory, source, request.allow_ambiguous_data_pointers)}
@@ -138,8 +138,8 @@ class AmbiguityCacheTests(unittest.TestCase):
                     request = args(policy, root)
                     context = {'bindings': [], 'selected_libraries': [], 'runtime_contract': {'coverage': False},
                                'allow_ambiguous_data_pointers': policy}
-                    cold = driver.cached_component(request, converter, source, context, frozenset(), 100)
-                    warm = driver.cached_component(request, converter, source, context, frozenset(), 100)
+                    cold = driver.cached_component(request, source, context, frozenset(), 100)
+                    warm = driver.cached_component(request, source, context, frozenset(), 100)
                     keys.append(cold['component_id'])
                     self.assertFalse(cold['cache_hit'])
                     self.assertTrue(warm['cache_hit'])
