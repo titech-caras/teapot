@@ -376,7 +376,7 @@ class CanarySlotAnalysis:
         if got and symbol.name == STACK_GUARD_SYMBOL:
             return True
         referent = symbol.referent
-        if depth or referent is None or referent.byte_interval is None:
+        if depth or not isinstance(referent, gtirb.ByteBlock) or referent.byte_interval is None:
             return False
         inner = referent.byte_interval.symbolic_expressions.get(referent.offset)
         if not isinstance(inner, gtirb.SymAddrConst):

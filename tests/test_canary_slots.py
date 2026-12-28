@@ -126,6 +126,10 @@ class CanarySlotTests(unittest.TestCase):
                           (1, 0, "sp", 0x28, False)])
         # Without the GOT relocation the same load is not the guard.
         self.assertEqual(self.sites(arch, chunks, X64_GCC_EDGES), [])
+        # GCC without -fpie names the guard itself, which another library defines.
+        external = lambda module, _: gtirb.SymAddrConst(0, gtirb.Symbol(
+            name="__stack_chk_guard", payload=gtirb.ProxyBlock(module=module), module=module), {ATTRS.LO12})
+        self.assertEqual(self.sites(arch, chunks, X64_GCC_EDGES, [(0, 2, external), (0, 7, external)]), [])
 
     def test_aarch64_merged_epilogue_tail_clears_before_both_reloads(self):
         # GCC cross-jumping: two paths reload slot and guard, then share the SUBS.
