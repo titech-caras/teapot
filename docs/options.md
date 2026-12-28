@@ -2,7 +2,7 @@
 
     teapot --runtime-contract CONTRACT.json [options] INPUT.gtirb OUTPUT.gtirb
 
-`teapot` is available after `pip install .`; without it, use `python3 -m teapot.cmdline`. After the rewrite, Teapot prints what the final link needs.
+`teapot` is there in the image and after `pip install .`; it is the same as `python3 -m teapot.cmdline`. After the rewrite, Teapot prints what the final link needs.
 
 ## Needed
 

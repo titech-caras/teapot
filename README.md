@@ -56,7 +56,7 @@ cmake -S $TEAPOT/libcheckpoint -B runtime && cmake --build runtime --target chec
 # 2. disassemble
 ddisasm --ir demo.gtirb demo
 # 3. rewrite
-python3 -m teapot.cmdline --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.inst.gtirb
+teapot --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.inst.gtirb
 # 4. print, assemble and link
 gtirb-pprinter --ir demo.inst.gtirb --asm demo.inst.S
 gcc -fuse-ld=lld -no-pie -nostartfiles -Wl,-T,$TEAPOT/scripts/X64EarlyRuntime.ld \
@@ -76,11 +76,10 @@ The program behaves as before and writes its reports to `stderr`:
 read 2 bytes
 ```
 
-Three things to keep in mind:
+Two things to keep in mind:
 
 - Link with `lld` and with the linker script. GNU ld refuses programs that import versioned functions such as `fopen`, and without the script the runtime can start too late.
 - Outside the image, set `ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=false`.
-- `teapot` is the same command as `python3 -m teapot.cmdline` after `pip install .`
 
 For AArch64 and RISC-V, with emulator or hardware, see [docs/architectures.md](docs/architectures.md).
 

@@ -10,7 +10,7 @@ cd /tmp/demo
 cmake -S $TEAPOT/libcheckpoint -B runtime-adaptive \
     -DTEAPOT_ENABLE_FAULT_TRAINING=ON -DTEAPOT_ENABLE_FAULT_PUBLISHING=ON
 cmake --build runtime-adaptive --target checkpoint -j4
-python3 -m teapot.cmdline --adaptive-fault-precheck \
+teapot --adaptive-fault-precheck \
     --runtime-contract runtime-adaptive/libcheckpoint.contract.json demo.gtirb demo.adaptive.gtirb
 gtirb-pprinter --ir demo.adaptive.gtirb --asm demo.adaptive.S
 gcc -fuse-ld=lld -no-pie -nostartfiles -Wl,-z,separate-code -Wl,-T,$TEAPOT/scripts/X64EarlyRuntime.ld \

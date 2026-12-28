@@ -179,5 +179,9 @@ COPY requirements.txt /tmp/teapot-requirements.txt
 RUN python3 -m venv /opt/venv \
     && python3 -m pip install --no-cache-dir -r /tmp/teapot-requirements.txt
 
+# The command that `pip install .` creates, for the mounted checkout.
+RUN printf '#!/bin/sh\nexec python3 -m teapot.cmdline "$@"\n' > /usr/local/bin/teapot \
+    && chmod +x /usr/local/bin/teapot
+
 RUN mkdir /workspace
 WORKDIR /workspace

@@ -15,7 +15,7 @@ cmake -S $TEAPOT/libcheckpoint -B runtime-bti -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_
     -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
     -DCMAKE_ASM_COMPILER=aarch64-linux-gnu-gcc -DTEAPOT_AARCH64_TAG_STORAGE=mte -DTEAPOT_EXPERIMENTAL_AARCH64_BTI=ON
 cmake --build runtime-bti --target checkpoint -j4
-python3 -m teapot.cmdline --target-identification=aarch64-bti-pac \
+teapot --target-identification=aarch64-bti-pac \
     --runtime-contract runtime-bti/libcheckpoint.contract.json demo.gtirb demo.bti.gtirb
 gtirb-pprinter --ir demo.bti.gtirb --asm demo.bti.S
 aarch64-linux-gnu-gcc -B/usr/lib/llvm-18/bin -fuse-ld=lld -march=armv8.5-a+memtag -no-pie -nostartfiles \

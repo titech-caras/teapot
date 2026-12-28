@@ -7,6 +7,7 @@
 | DDisasm, gtirb-pprinter, Capstone 6, built from the commits that the [Dockerfile](../Dockerfile) names | `/opt/teapot-frontend` |
 | Python with the packages of `requirements.txt` | `/opt/venv` |
 | GCC, Clang, lld, and GCC for AArch64 and RISC-V | `/usr` |
+| the command `teapot`, which runs the mounted checkout | `/usr/local/bin` |
 | QEMU for AArch64 and RISC-V programs | `qemu-aarch64`, `qemu-riscv64` |
 | QEMU and a C library with support for AArch64 memory tags | `qemu-aarch64-mte`, `/opt/aarch64-mte-sysroot` |
 

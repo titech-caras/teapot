@@ -9,7 +9,7 @@ Keep the original, unstripped program: the GTIRB file does not contain its debug
 cd /tmp/demo
 gcc -g -O2 -o demo.dbg demo.c
 ddisasm --ir demo.dbg.gtirb demo.dbg
-python3 -m teapot.cmdline --runtime-contract runtime/libcheckpoint.contract.json \
+teapot --runtime-contract runtime/libcheckpoint.contract.json \
     --debug-source demo.dbg demo.dbg.gtirb demo.dbg.inst.gtirb
 gtirb-pprinter --ir demo.dbg.inst.gtirb --asm demo.dbg.raw.S
 python3 -m teapot.debug_lines demo.dbg.inst.gtirb demo.dbg.raw.S demo.dbg.inst.S

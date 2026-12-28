@@ -28,7 +28,7 @@ cmake -S $TEAPOT/libcheckpoint -B runtime -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYST
     -DCMAKE_ASM_COMPILER=aarch64-linux-gnu-gcc -DTEAPOT_AARCH64_TAG_STORAGE=mte
 cmake --build runtime --target checkpoint -j4
 ddisasm --ir demo.gtirb demo
-python3 -m teapot.cmdline --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.inst.gtirb
+teapot --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.inst.gtirb
 gtirb-pprinter --ir demo.inst.gtirb --asm demo.inst.S
 aarch64-linux-gnu-gcc -B/usr/lib/llvm-18/bin -fuse-ld=lld -march=armv8.5-a+memtag -no-pie -nostartfiles \
     -Wl,--emit-relocs -Wl,-T,$TEAPOT/scripts/X64EarlyRuntime.ld -o demo.inst demo.inst.S -Lruntime -lcheckpoint
@@ -69,7 +69,7 @@ cmake -S $TEAPOT/libcheckpoint -B runtime -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYST
     -DCMAKE_ASM_COMPILER=aarch64-linux-gnu-gcc
 cmake --build runtime --target checkpoint -j4
 ddisasm --ir demo.gtirb demo
-python3 -m teapot.cmdline --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.inst.gtirb
+teapot --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.inst.gtirb
 gtirb-pprinter --ir demo.inst.gtirb --asm demo.inst.S
 aarch64-linux-gnu-gcc -B/usr/lib/llvm-18/bin -fuse-ld=lld -no-pie -nostartfiles \
     -Wl,--emit-relocs -Wl,-T,$TEAPOT/scripts/X64EarlyRuntime.ld -o demo.inst demo.inst.S \
@@ -106,7 +106,7 @@ cmake -S $TEAPOT/libcheckpoint -B runtime -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYST
     -DTEAPOT_DIFT_LAYOUT=riscv64-sv39
 cmake --build runtime --target checkpoint -j4
 ddisasm --ir demo.gtirb demo
-python3 -m teapot.cmdline --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.inst.gtirb
+teapot --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.inst.gtirb
 gtirb-pprinter --ir demo.inst.gtirb --asm demo.inst.S
 riscv64-linux-gnu-gcc -no-pie -nostartfiles -Wl,--no-relax -Wl,-T,$TEAPOT/scripts/RISCV64EarlyRuntime.ld \
     -o demo.inst demo.inst.S -Lruntime -lcheckpoint -lasan

@@ -10,7 +10,7 @@ cd /tmp/demo
 cp -r $TEAPOT/honggfuzz honggfuzz && make -C honggfuzz -j4 honggfuzz libhfuzz/libhfuzz.a libhfcommon/libhfcommon.a
 cmake -S $TEAPOT/libcheckpoint -B runtime-fuzz -DTEAPOT_ENABLE_COVERAGE=ON
 cmake --build runtime-fuzz --target checkpoint -j4
-python3 -m teapot.cmdline --runtime-contract runtime-fuzz/libcheckpoint.contract.json demo.gtirb demo.fuzz.gtirb
+teapot --runtime-contract runtime-fuzz/libcheckpoint.contract.json demo.gtirb demo.fuzz.gtirb
 gtirb-pprinter --ir demo.fuzz.gtirb --asm demo.fuzz.S
 gcc -fuse-ld=lld -no-pie -nostartfiles -Wl,-T,$TEAPOT/scripts/X64EarlyRuntime.ld \
     -o demo.fuzz demo.fuzz.S -Lruntime-fuzz -lcheckpoint -lasan \
@@ -40,7 +40,7 @@ It needs its own runtime. The rewriter sees in the contract file which one it is
 cd /tmp/demo
 cmake -S $TEAPOT/libcheckpoint -B runtime-nested -DTEAPOT_BUILD_NESTED_RUNTIME=ON
 cmake --build runtime-nested --target checkpoint_nested_hashed -j4
-python3 -m teapot.cmdline --runtime-contract runtime-nested/libcheckpoint_nested_hashed.contract.json \
+teapot --runtime-contract runtime-nested/libcheckpoint_nested_hashed.contract.json \
     demo.gtirb demo.nested.gtirb
 gtirb-pprinter --ir demo.nested.gtirb --asm demo.nested.S
 gcc -fuse-ld=lld -no-pie -nostartfiles -Wl,-T,$TEAPOT/scripts/X64EarlyRuntime.ld \
