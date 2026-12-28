@@ -6,6 +6,7 @@ from elftools.elf.relocation import RelocationSection
 import gtirb
 
 from teapot.components.common import reject
+from teapot.parts import SHARED_PREFIX
 
 
 # Fixed-width RISC-V relocations used in assembler-generated .eh_frame.
@@ -88,6 +89,8 @@ def eh_cfi_entries(elf, path):
                 address = target['sh_addr'] + symbol['st_value']
             elif section_index == 'SHN_ABS':
                 address = symbol['st_value']
+            elif section_index == 'SHN_UNDEF' and symbol.name.startswith(SHARED_PREFIX):
+                address = 0  # in another part of the program (teapot/parts.py): the linker resolves it
             else:
                 reject('UNRESOLVED_CFI_RELOCATION', path, symbol.name)
             value = int.from_bytes(data[offset:offset + width], 'little')

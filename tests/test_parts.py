@@ -61,6 +61,47 @@ int main(int argc, char **argv) {
 }
 """
 
+# Exceptions that cross several functions, with clean-up on the way; one is thrown again.
+CXX_PROGRAM = r"""
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+unsigned size = 16;
+unsigned char *table, probe[256 * 512];
+volatile unsigned char sink;
+int closed;
+struct Guard { int &n; explicit Guard(int &n) : n(n) {} ~Guard() { n++; } };
+__attribute__((noinline)) void look(unsigned char x) { if (x < size) sink &= probe[table[x] * 512]; }
+__attribute__((noinline)) int fail(int kind) {
+    Guard guard(closed);
+    if (kind == 1) throw std::runtime_error("one");
+    if (kind == 2) throw 42;
+    if (kind == 3) throw std::string("three");
+    look(kind);
+    return kind;
+}
+__attribute__((noinline)) int middle(int kind) {
+    Guard guard(closed);
+    try { return fail(kind) + 1; }
+    catch (int value) { if (kind == 2) throw; return value; }
+}
+__attribute__((noinline)) int outer(int kind) {
+    try { return middle(kind); }
+    catch (const std::exception &e) { printf("caught %s\n", e.what()); return -1; }
+    catch (const std::string &s) { printf("caught string %s\n", s.c_str()); return -3; }
+    catch (...) { puts("caught something"); return -2; }
+}
+int main(int argc, char **argv) {
+    unsigned char buf[16];
+    FILE *f = fopen(argv[1], "rb");
+    size_t n = fread(buf, 1, sizeof buf, f);
+    int sum = 0;
+    table = new unsigned char[size]();
+    for (size_t i = 0; i < n; i++) { look(buf[i]); sum += outer(buf[i] % 6); }
+    printf("read %zu bytes, %d, closed %d\n", n, sum, closed);
+}
+"""
+
 MACHINES = {
     "x64": dict(
         cc="gcc", objdump="objdump", cmake=[], link=["-lasan"], run=[],
@@ -113,12 +154,18 @@ def functions(objdump, nm, program):
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("ddisasm", "gtirb-pprinter", "cmake")), "needs the image")
 class PartsTests(unittest.TestCase):
-    def build(self, machine, root):
+    def build(self, machine, root, cxx):
         """{number of parts: linked program}, and the original"""
         tools = MACHINES[machine]
-        (root / "program.c").write_text(PROGRAM)
         (root / "input").write_bytes(bytes([1, 200, 4, 6, 14, 24, 3]))
-        run(tools["cc"], "-O2", "-no-pie", "-Wl,--emit-relocs", root / "program.c", "-o", root / "original")
+        compiler, external = tools["cc"], list(tools["external"])
+        if cxx:
+            compiler = compiler.replace("gcc", "g++")
+            for name in ("libstdc++.so.6", "libgcc_s.so.1", "libm.so.6"):
+                external.append(run(compiler, "-print-file-name=" + name).stdout.strip())
+        source = root / ("program.cpp" if cxx else "program.c")
+        source.write_text(CXX_PROGRAM if cxx else PROGRAM)
+        run(compiler, "-O2", "-no-pie", "-Wl,--emit-relocs", source, "-o", root / "original")
         run("cmake", "-S", ROOT / "libcheckpoint", "-B", root / "runtime", "-DBUILD_TESTING=OFF", *tools["cmake"])
         run("cmake", "--build", root / "runtime", "--target", "checkpoint", "-j", "2")
         programs = {}
@@ -126,7 +173,7 @@ class PartsTests(unittest.TestCase):
             out = root / f"out{count}"
             for again in ("", "-again") if count > 1 else ("",):
                 result = run(sys.executable, "-m", "teapot.components", "--executable", root / "original",
-                             *(option for path in tools["external"] for option in ("--external", path)),
+                             *(option for path in external for option in ("--external", path)),
                              "--runtime-contract", root / "runtime/libcheckpoint.contract.json",
                              "--cache", root / "cache", "--out", f"{out}{again}", "--ddisasm", "ddisasm",
                              "--pprinter", "gtirb-pprinter", "--cc", tools["cc"], "--parts", count, cwd=ROOT)
@@ -134,17 +181,17 @@ class PartsTests(unittest.TestCase):
             objects = sorted(out.glob("component-*.o"))
             self.assertEqual(len(objects), count)
             programs[count] = root / f"program{count}"
-            run(tools["cc"], "-fuse-ld=lld", "-no-pie", "-nostartfiles", f"-Wl,-T,{out / 'layout.ld'}", *objects,
+            run(compiler, "-fuse-ld=lld", "-no-pie", "-nostartfiles", f"-Wl,-T,{out / 'layout.ld'}", *objects,
                 f"-L{root / 'runtime'}", "-lcheckpoint", *tools["link"], "-o", programs[count])
             run(sys.executable, "-m", "teapot.components.validate_linked", "--inputs", out / "inputs.json",
                 programs[count], cwd=ROOT)
         return programs, root / "original"
 
-    def check(self, machine):
+    def check(self, machine, cxx=False):
         tools = MACHINES[machine]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            programs, original = self.build(machine, root)
+            programs, original = self.build(machine, root, cxx)
             expected = run(*tools["run"], original, root / "input")
             code = {count: functions(tools["objdump"], tools["objdump"].replace("objdump", "nm"), program)
                     for count, program in programs.items()}
@@ -160,14 +207,17 @@ class PartsTests(unittest.TestCase):
             return code
 
     def test_x64(self):
-        code = self.check("x64")
-        for name in code[1]:
-            with self.subTest(function=name):
-                self.assertEqual(code[1][name], code[3][name])
+        for cxx in (False, True):
+            code = self.check("x64", cxx)
+            for name in code[1]:
+                with self.subTest(cxx=cxx, function=name):
+                    self.assertEqual(code[1][name], code[3][name])
 
     @unittest.skipUnless(shutil.which("aarch64-linux-gnu-gcc") and shutil.which("qemu-aarch64"), "needs the image")
     def test_aarch64(self):
-        self.check("aarch64")
+        for cxx in (False, True):
+            with self.subTest(cxx=cxx):
+                self.check("aarch64", cxx)
 
 
 @unittest.skipUnless(shutil.which("ddisasm"), "needs the image")

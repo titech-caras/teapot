@@ -5,11 +5,12 @@ change one function at a time. So the steps that need the whole program run once
 process is forked for each part. It runs the rounds for its own functions, with the whole program still in view, cuts
 its part out of the module and finishes it. The results are linked like the components of a program.
 
-A part owns a run of functions that are neighbours in the input, their copies for wrong paths, their trampolines and
-their branch counters. The first part also owns everything that is not made of such functions: data, .init and so on.
+A part owns a run of functions that are neighbours in the input, their copies for wrong paths, their trampolines,
+their branch counters and their C++ exception tables. The first part also owns everything that is not made of such functions: data, .init and so on.
 What one part uses from another gets a name that is hidden outside the program.
 """
 import bisect
+from collections.abc import Mapping
 from dataclasses import replace
 import gc
 import hashlib
@@ -64,6 +65,9 @@ class Plan:
                                            (pipeline.trampoline_section, pipeline.branch_counter_section))
         self.copies = pipeline.text_transient_mapping.code_blocks_map
         self.functions = [function for function in Function.build_functions(self.module)]
+        self.exceptions = next((_single_interval(section) for section in self.module.sections
+                                if section.name == ".gcc_except_table"), None)
+        self._exception_tables = self._find_exception_tables()
         # The first block of each part except the first one. Offsets change during the rounds, blocks stay.
         self.first = self._cuts(count)
         self.count = len(self.first) + 1
@@ -76,6 +80,8 @@ class Plan:
         self.trampoline_slices = self._slices(self.trampolines, (".__trampoline_", ".__trampoline_landing_"),
                                               checkpoints)
         self.counter_slices = self._slices(self.counters, (".__branch_counter_",), checkpoints)
+        self.exception_slices = [(piece, self.part_at(self.text, places[0]))
+                                 for piece, places in self._exception_tables]
         self.shared = self._shared_symbols()
         self._owner = {block.uuid: self.part_of(block) for interval in (self.text, self.copy)
                        for block in interval.blocks}
@@ -87,16 +93,64 @@ class Plan:
     def component_id(self, number):
         return hashlib.sha256(f"{self._identity} part {number} of {self.count}".encode()).hexdigest()
 
+    def _find_exception_tables(self):
+        """[(slice, offsets in the code)] for the table of each function: the function and what its table names.
+
+        A table has differences of code addresses, which the assembler can only write for code in the same file.
+        """
+        cfi = self.module.aux_data.get("cfiDirectives")
+        if self.exceptions is None or not self.exceptions.size or cfi is None:
+            return []
+        first = {}
+        for place, directives in cfi.data.items():
+            for directive, _, reference in directives:
+                table = self.module.ir.get_by_uuid(getattr(reference, "uuid", reference))
+                if (directive == ".cfi_lsda" and isinstance(table, gtirb.Symbol) and
+                        isinstance(table.referent, gtirb.ByteBlock) and
+                        table.referent.byte_interval is self.exceptions and
+                        place.element_id.byte_interval is self.text):
+                    first.setdefault(table.referent.offset, []).append(place.element_id.offset)
+        starts = sorted(first)
+        if not starts or starts[0] != 0:
+            raise PartError("the exception tables do not begin with the table of a known function")
+        tables = [(Slice(start, end), first[start]) for start, end in zip(starts, [*starts[1:], self.exceptions.size])]
+        last = {}
+        for block in self.exceptions.blocks:
+            if block.size:
+                last[block.offset + block.size] = block
+        ends = {}
+
+        def own_end(symbol, end):
+            """A table names its own end by the label at the start of the next one. Give the end a label of its own."""
+            if symbol.at_end or getattr(symbol.referent, "byte_interval", None) is not self.exceptions or (
+                    symbol.referent.offset != end or end not in last):
+                return symbol
+            if end not in ends:
+                ends[end] = gtirb.Symbol(name=f".L__teapot_table_end_{end:x}__teapot__", payload=last[end], at_end=True,
+                                         module=self.module)
+            return ends[end]
+
+        for offset, expression in list(self.exceptions.symbolic_expressions.items()):
+            piece, places = tables[bisect.bisect_right(starts, offset) - 1]
+            if isinstance(expression, gtirb.SymAddrAddr):
+                self.exceptions.symbolic_expressions[offset] = expression = gtirb.SymAddrAddr(
+                    expression.scale, expression.offset, own_end(expression.symbol1, piece.end),
+                    own_end(expression.symbol2, piece.end), expression.attributes)
+            places += [symbol.referent.offset for symbol in expression.symbols
+                       if isinstance(symbol.referent, gtirb.ByteBlock) and symbol.referent.byte_interval is self.text]
+        return tables
+
     def _cuts(self, count):
         """Places where a part may begin, one near each multiple of the average size.
 
-        No function lies on both sides, and control does not run from one side into the other, not even after a call
+        No function lies on both sides, nor does the code that one exception table names. Control does not run from one side into the other, not even after a call
         that the lift takes for one that never returns: the pad for its return is inserted at the end of the caller.
         """
         blocks = _text_blocks(self.text)
-        spans = sorted((min(b.offset for b in own), max(b.offset + b.size for b in own)) for own in (
+        functions = {(min(b.offset for b in own), max(b.offset + b.size for b in own)) for own in (
             [b for b in function.get_all_blocks() if b.byte_interval is self.text and b.size]
-            for function in self.functions) if own)
+            for function in self.functions) if own}
+        spans = sorted(functions | {(min(places), max(places) + 1) for _, places in self._exception_tables})
         by_offset = {}
         for block in blocks:
             by_offset.setdefault(block.offset, block)
@@ -104,7 +158,7 @@ class Plan:
         ends = [(block.offset + block.size, block) for block in blocks]
         ends.sort(key=lambda end: end[0])
         for start, end in spans:
-            if start >= reached and start and start in by_offset:
+            if start >= reached and start and start in by_offset and (start, end) in functions:
                 index = bisect.bisect_right(ends, start, key=lambda item: item[0]) - 1
                 before = ends[index][1] if index >= 0 else None
                 calls = before is not None and any(
@@ -152,7 +206,8 @@ class Plan:
         if interval is self.copy:
             return bisect.bisect_right(self._copy_offsets, offset)
         for whole, slices in ((self.trampolines, getattr(self, "trampoline_slices", ())),
-                              (self.counters, getattr(self, "counter_slices", ()))):
+                              (self.counters, getattr(self, "counter_slices", ())),
+                              (self.exceptions, getattr(self, "exception_slices", ()))):
             if interval is whole and slices:
                 index = bisect.bisect_right(slices, offset, key=lambda item: item[0].start) - 1
                 return slices[index][1]
@@ -303,6 +358,7 @@ def _cut(pipeline, part):
         plan.copy: own_slice(plan.copy, [plan.copies[block.uuid] for block in plan.first]),
         plan.trampolines: [piece for piece, owner in plan.trampoline_slices if owner == number],
         plan.counters: [piece for piece, owner in plan.counter_slices if owner == number],
+        plan.exceptions: [piece for piece, owner in plan.exception_slices if owner == number],
     }
     # The labels of the section bounds are blocks without a size; they go to the new ends.
     bounds = [symbol.referent for symbol in pipeline.local_section_bounds]
@@ -316,6 +372,8 @@ def _cut(pipeline, part):
         block.byte_interval = interval
     if number:
         kept = {interval.section for interval in moves} | {pipeline.guard_section}
+        if plan.exceptions is not None and not plan.exceptions.size:
+            kept.discard(plan.exceptions.section)
         for section in [section for section in module.sections if section not in kept]:
             module.sections.discard(section)
     if module.entry_point is not None and _is_gone(module.entry_point):
@@ -335,7 +393,7 @@ def _reduce_tables(module, moves):
     """Drop the entries of what is gone, and move those that name a place in a reduced interval."""
     for name, table in list(module.aux_data.items()):
         data = table.data
-        if not isinstance(data, dict) or not data:
+        if not isinstance(data, Mapping) or not data:  # gtirb-rewriting has a mapping of its own for some tables
             continue
         kept = {}
         for key, value in data.items():
