@@ -40,7 +40,9 @@ Every byte of memory and every general register has a label of eight bits; the b
 
 A check covers all 8-byte units (16 bytes with MTE) that an access touches, also when it is not aligned. The marks come from ASan's allocator, from Teapot at saved return addresses and stack canaries, and at the runtime's own data.
 
-Marks at return addresses are set after the return address was stored and removed before it is read again. On AArch64 and RISC-V this needs exactly one full save with matching reloads that Teapot can follow through the function; otherwise the function goes without, and a warning gives the reason. On x64, GCC moves rare code of a function into a part of its own, `name.cold`. If the unwind information shows that such a part starts in the middle of the frame, or if there is none, it gets no mark. Exceptions and `longjmp` can leave marks behind.
+Marks at return addresses are set after the return address was stored and removed before it is read again. On AArch64 and RISC-V this needs exactly one full save with matching reloads that Teapot can follow through the function; otherwise the function goes without, and a warning gives the reason. On x64, GCC moves rare code of a function into a part of its own, `name.cold`. If the unwind information shows that such a part starts in the middle of the frame, or if there is none, it gets no mark.
+
+An exception, `longjmp` or `siglongjmp` leaves functions without removing their marks. ASan then clears the marks of the whole stack, as in programs that it instruments itself. Functions that are still active then stay without marks until they return.
 
 ## Names that the program must not use
 
@@ -71,3 +73,4 @@ On RISC-V, addresses relative to `gp` are replaced by normal ones before the cod
 - Floating-point and vector registers have no labels.
 - With nested speculation, a store on a wrong path can hit the table of the samples and disturb the selection.
 - On RISC-V, unwinding through the few instructions in which Teapot has moved the stack pointer to save a register is not supported.
+- On AArch64 without MTE, the marks stay if a signal handler leaves with `siglongjmp`, because the old ASan used there (`libasan.so.5`) does not clear them. A later library call that writes over the same part of the stack can then end the program with ASan's `unknown-crash`.

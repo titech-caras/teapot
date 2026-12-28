@@ -59,7 +59,8 @@ class ScratchProbePass(VisitorPassMixin, RegInstAwarePassMixin):
 
 class CanarySlotTests(unittest.TestCase):
     def make_function(self, arch, chunks, edges, expressions=()):
-        """Blocks from assembly chunks; expressions: (block, instruction index, factory(module, blocks))."""
+        """Blocks from assembly chunks; expressions: (block, instruction index, factory(module, blocks)).
+        An edge's target is a block's number, None, or the name of an imported function."""
         ir, module, first, abi, _ = make_module(arch, ISAS[arch.name], b"\0" * 4)
         interval = first.byte_interval
         contents, blocks = bytearray(), []
@@ -76,7 +77,9 @@ class CanarySlotTests(unittest.TestCase):
         function_id = next(iter(module.aux_data["functionBlocks"].data))
         module.aux_data["functionBlocks"].data[function_id] = set(blocks)
         for source, target, kind in edges:
-            destination = gtirb.ProxyBlock(module=module) if target is None else blocks[target]
+            destination = blocks[target] if isinstance(target, int) else gtirb.ProxyBlock(module=module)
+            if isinstance(target, str):
+                gtirb.Symbol(name=target, payload=destination, module=module)
             ir.cfg.add(gtirb.Edge(blocks[source], destination, gtirb.Edge.Label(kind)))
         decoder = CachedGtirbInstructionDecoder(module.isa)
         for block_index, instruction_index, factory in expressions:
@@ -225,6 +228,30 @@ class CanarySlotTests(unittest.TestCase):
         tail = [prologue, "jmp rbx", "call rax"]
         self.assertEqual(self.sites(arch, tail, [(0, 1, FALL), (0, 2, BRANCH), (1, None, BRANCH),
                                                  (2, None, CALL)]), expected)
+
+    def test_clean_up_code_clears_before_it_resumes_an_exception(self):
+        # The check in clean-up code is followed by _Unwind_Resume, which never returns to this frame.
+        # Other calls that do not return, such as __stack_chk_fail, get no clear.
+        a64_check = ("stp x29, x30, [sp, #-48]!\nadrp x2, 0\nldr x2, [x2]\nldr x3, [x2]\nstr x3, [sp, #0x28]\n"
+                     "mov x3, #0\nadrp x1, 0\nldr x1, [x1]\nldr x3, [sp, #0x28]\nldr x2, [x1]\nsubs x3, x3, x2\n"
+                     "b.ne 1f\n1:")
+        rv_check = ("addi sp, sp, -32\nld a5, 0(a4)\nsd a5, 24(sp)\nli a5, 0\nld a3, 24(sp)\nld a5, 0(a4)\n"
+                    "xor a5, a5, a3\nbnez a5, 1f\n1:")
+        for arch, chunks, expressions, slot in (
+                (X64Architecture(), [X64_GCC[0], "mov rdi, rbx\ncall rcx", "call rax"], [], ("rsp", 0x18)),
+                (AArch64Architecture(), [a64_check, "mov x0, x19\nblr x1", "blr x0"],
+                 [(0, 2, self.guard_got), (0, 7, self.guard_got)], ("sp", 0x28)),
+                (RISCV64Architecture(), ["auipc a4, 0\nld a4, 0(a4)", rv_check, "mv a0, s1\njalr ra, a1, 0",
+                                         "jalr ra, a0, 0"], [(0, 1, self.rv_guard_lo)], ("sp", 24))):
+            check = len(chunks) - 3
+            for callee, cleared in (("_Unwind_Resume", True), ("_exit", False)):
+                with self.subTest(arch=arch.name, callee=callee):
+                    edges = [(0, 1, FALL)][:check] + [(check, check + 1, FALL), (check, check + 2, BRANCH),
+                                                      (check + 1, callee, CALL), (check + 2, "__stack_chk_fail", CALL)]
+                    clears = [(block, index) for block, index, *named, poison in
+                              self.sites(arch, chunks, edges, expressions)
+                              if tuple(named) == slot and not poison and block != check]
+                    self.assertEqual(clears, [(check + 1, 1)] if cleared else [])
 
     def test_clear_point_reached_without_the_reload_omits_the_function(self):
         # The path that skips the store and check joins before pop rbp, where the reload's

@@ -111,18 +111,8 @@ class ExternalCallTags:
         return self._effect(caller, section, decoder, live)
 
     def _effect(self, block, section, decoder, live=None):
-        symbols = external_call_symbols(block, section, decoder, unconditional=True)
-        if not symbols:
-            return None
-        module = block.module
-        forwarding = module.aux_data.get('symbolForwarding')
-        forwarding = forwarding.data if forwarding is not None else {}
-        names = {forwarding.get(symbol, symbol).name for symbol in symbols
-                 if _undefined(module, forwarding.get(symbol, symbol))}
-        if len(names) != 1:
-            return None
-        name = names.pop()
-        if name.endswith(GENERATED_NAME_SUFFIXES) or name in self.linked_function_symbols:
+        name = external_callee_name(block, section, decoder)
+        if name is None or name.endswith(GENERATED_NAME_SUFFIXES) or name in self.linked_function_symbols:
             return None
         name = name.split("@", 1)[0]
         if category(name) is None:
@@ -146,6 +136,18 @@ def _private_return_block(block: gtirb.CodeBlock):
     if len(list(returns[0].incoming_edges)) != 1:
         return None
     return returns[0]
+
+
+def external_callee_name(block: gtirb.CodeBlock, section: gtirb.Section, decoder):
+    """The imported function that the block's last instruction always calls or jumps to, else None."""
+    module = block.module
+    forwarding = module.aux_data.get('symbolForwarding')
+    forwarding = forwarding.data if forwarding is not None else {}
+    symbols = {forwarding.get(symbol, symbol)
+               for symbol in external_call_symbols(block, section, decoder, unconditional=True)}
+    names = {symbol.name for symbol in symbols if _undefined(module, symbol)}
+    return names.pop() if len(names) == 1 else None
+
 
 def external_call_symbols(block: gtirb.CodeBlock, section: gtirb.Section, decoder,
                           *, unconditional: bool = False) -> Set[gtirb.Symbol]:

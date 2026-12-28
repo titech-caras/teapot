@@ -6,6 +6,7 @@ from capstone.x86 import X86_REG_FS
 
 from teapot.arch.aarch64.operands import aarch64_base_register_writeback
 from teapot.passes.common.return_slot_analysis import ReturnSlotSite, UnsupportedReturnSlot
+from teapot.passes.preprocessing.dift_ext_call_pass import external_callee_name
 
 STACK_GUARD_SYMBOL = "__stack_chk_guard"
 _LOADS = {"x64": {"mov"}, "aarch64": {"ldr", "ldur"}, "riscv64": {"ld"}}
@@ -63,7 +64,10 @@ class CanarySlotAnalysis:
     after the reload (GCC RV64). Each path from a reload is then cleared before
     the first instruction that writes the slot's base register, a call or the
     exit, so the reload's own base and displacement still name the slot; a
-    call without a fallthrough (__stack_chk_fail) needs no clear.
+    call without a fallthrough (__stack_chk_fail) needs no clear. Only
+    _Unwind_Resume does: clean-up code calls it to go on with a C++ exception,
+    and the program continues in a caller. ASan has cleared the stack when the
+    exception was thrown, but the clean-up code has poisoned the slot again.
     A function is instrumented only if no path from its entry leaves it, by
     return or by a transfer out of its blocks, with the slot still poisoned,
     and every such clear runs only where the slot is poisoned again.
@@ -385,7 +389,7 @@ class CanarySlotAnalysis:
                 CanarySlotAnalysis._names_guard_got(inner, depth + 1))
 
     def _prove_exits_unpoisoned(self, entry, blocks, instructions, stores, checks):
-        successors, exits = {}, set()
+        successors, exits, resumes = {}, set(), set()
         for block in blocks:
             following, to_callee = set(), False
             for edge in block.outgoing_edges:
@@ -399,6 +403,9 @@ class CanarySlotAnalysis:
             # A call without a fallthrough does not return (as in ReturnSlotAnalysis).
             if not following and not to_callee:
                 exits.add(block)
+            if not following and to_callee and external_callee_name(
+                    block, block.section, self.decoder) == "_Unwind_Resume":
+                resumes.add(block)
         # States: None (clear), POISONED (from the store), or the (base, displacement)
         # of a reload after which the slot is poisoned again and the base is unchanged.
         clears, states_in = {}, {entry: frozenset({None})}
@@ -414,7 +421,8 @@ class CanarySlotAnalysis:
                 writes = self.arch.access_registers(self.abi, inst, 1)
                 last = index == len(decoded) - 1
                 call = self.abi.is_call_instruction(inst)
-                if not (call and last and not successors[block] and block not in exits):  # not a no-return call
+                # not a no-return call
+                if not (call and last and not successors[block] and block not in exits) or block in resumes:
                     cleared = call or (last and block in exits and self.arch.is_control_transfer_instruction(inst))
                     states = self._clear(block, index, states, clears, lambda slot: cleared or slot[0] in writes)
                 if index in block_checks:
