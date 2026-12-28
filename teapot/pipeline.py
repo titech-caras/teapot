@@ -225,6 +225,12 @@ class TeapotPipeline:
         self.state = RewriteState()
 
     def run(self):
+        self.prepare()
+        self.rewrite()
+        self.finish()
+
+    def prepare(self):
+        """Everything that needs the whole program: checks, analyses, the copy, trampolines and library calls."""
         if not self.options.enable_fault_publishing and self.options.enable_fault_training != bool(self.fault_training_sites):
             raise ValueError("training-only mode requires explicit fault/stub symbol pairs; no backend yet")
         if self.options.enable_fault_publishing and (not self.options.enable_fault_training or self.fault_training_sites):
@@ -329,12 +335,12 @@ class TeapotPipeline:
             print("[teapot] component liveness: standalone DDisasm ABI masks; "
                   "missing masks remain all-live", flush=True)
 
-        source_lines = None
+        self.source_lines = None
         if self.options.debug_source is not None:
             # No imports, metadata or extra rewrite rounds on the default path.
             from teapot.debug_lines import SourceLines
-            source_lines = SourceLines(self.module, self.options.debug_source,
-                                       self.arch.name, self.decoder)
+            self.source_lines = SourceLines(self.module, self.options.debug_source,
+                                            self.arch.name, self.decoder)
 
         self._run_normalize_passes()
         self._split_outside_conditional_branches()
@@ -372,6 +378,8 @@ class TeapotPipeline:
         self._run_preprocess_passes()
         self._run_dift_ext_call_passes()
 
+    def rewrite(self):
+        """The two large rounds, on the normal code and on the copy. They change one function at a time."""
         if self.arch.run_text_passes_before_transient():
             self._run_text_passes()
 
@@ -380,6 +388,8 @@ class TeapotPipeline:
         if not self.arch.run_text_passes_before_transient():
             self._run_text_passes()
 
+    def finish(self):
+        """What follows the last insertion of code: pads, branch distances, tables, the record and the final checks."""
         # Anchor the pads after every pass that writes to the copy: an indirect
         # branch must land on the marker, not on the guard push, memory logging
         # or landing restore those passes insert at the copy's block starts.
@@ -447,8 +457,8 @@ class TeapotPipeline:
                                 for loop in retry_loops(self.text_section, self.decoder))
             if Counter(self.rv_retry_code) - preserved:
                 raise ValueError("rewriting changed an RV64 LR/SC retry loop")
-        if source_lines is not None:
-            source_lines.finish(GtirbInstructionDecoder(self.module.isa))
+        if self.source_lines is not None:
+            self.source_lines.finish(GtirbInstructionDecoder(self.module.isa))
         # Last: a new section without addresses, after every rewrite.
         if self.options.enable_fault_training and not self.options.enable_fault_publishing:
             from teapot.preprocess.fault_sites import add_fault_site_table
