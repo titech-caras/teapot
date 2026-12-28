@@ -148,7 +148,7 @@ class RISCV64SkippedAnchorTests(unittest.TestCase):
             binary, ir, module = self.lift(root, END_SOURCE.format(escape="", after=""))
             self.assertEqual(subprocess.run(["qemu-riscv64", str(binary)], timeout=10).returncode, 36)
             # Default off: the strict rule refuses a base with no access.
-            with self.assertRaisesRegex(ValueError, "RV64_SKIPPED_ANCHOR: .*compared only: the opt-in"):
+            with self.assertRaisesRegex(ValueError, "RV64_SKIPPED_ANCHOR: .*compared only: --riscv64-compared-end-pointers"):
                 rebind_skipped_anchors(module, "__teapot_rv_anchor_test_")
             records = rebind_skipped_anchors(module, "__teapot_rv_anchor_test_", compared_end_pointers=True)
             self.assertEqual([(r["lifted_section"], r["section"], r["delta"], r["uses"]) for r in records],

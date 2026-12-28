@@ -190,7 +190,7 @@ def skipped_anchor_sites(module, decoder, arch):
 def owning_block(module, address, base, uses, facts, compared_end_pointers=False):
     """The data block of the lowest access through a base whose accesses are all in one printed data section.
 
-    Opt-in single-layout rule (compared_end_pointers; rewrite_components --riscv64-compared-end-pointers, default
+    Opt-in rule (compared_end_pointers; rewrite_components --riscv64-compared-end-pointers, default
     off): a base with no access that is only ever compared, as a loop end (GCC libarchive: one past
     `acl_posix_perm_map`, the last .rodata object), is owned by the one printed data block ending exactly at it that
     a PC-relative HI names in the base's function or in the code walked while the base is live."""
@@ -205,7 +205,7 @@ def owning_block(module, address, base, uses, facts, compared_end_pointers=False
             _fail(address, f"base {base:#x}: compared only, but {len(owners)} referenced data blocks end at it")
         _fail(address, f"base {base:#x}: no memory access through it, so no data section owns it"
                        + (f" (it escapes: {facts['escapes'][:3]})" if facts["escapes"] else "")
-                       + (" (compared only: the opt-in compared-end-pointer rule is off)" if compared_only else ""))
+                       + (" (compared only: --riscv64-compared-end-pointers accepts it)" if compared_only else ""))
     targets = sorted(base + use for use in uses)
     intervals = {interval for target in targets for interval in module.byte_intervals_on(target)}
     printed = [interval for interval in intervals

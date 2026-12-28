@@ -37,7 +37,6 @@ from teapot.configs.blacklist import is_blacklisted_function_name
 from teapot.configs.runtime import ROB_LEN, SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.arch import get_arch, module_isa_name
-from teapot.arch.aarch64.narrow_islands import WaiverAnchors, add_assumed_islands_option, merge_waivers, waiver_entry
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
 from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
@@ -310,28 +309,6 @@ def validate_object(path, component_id, expected_exports, expected_fdes,
         require(len(fdes) >= expected_fdes, "original unwind ranges were not reconstructed")
 
 
-GCC_RV_AUDITED_LIFT_SHA256 = '7397149a6b8c841111989a973ccbc367f7052ecc6c4bc1fab47ded71b31fe204'
-
-
-def validate_component_frontend(converter, module, item, lifted, diagnostics, allow_ambiguous_data_pointers):
-    proofs = converter.validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_data_pointers)
-    proved = sorted((row['auipc'], row['user'], 'multiple reaching definitions')
-                    for row in proofs or () if row['category'] == 'gcc-rv-numeric-auipc-user')
-    if not proved:
-        return proofs
-
-    # The scoped converter checks the ELF, stderr, real HI/LO expressions and
-    # numeric operands. Bind the intervening loop instructions and CFG to the
-    # audited lift too, before consuming its duplicate, serialized diagnostics.
-    table = module.aux_data.get('riscvUnresolvedPcrelReferences')
-    require(table is not None and table.type_name == 'sequence<tuple<uint64_t,uint64_t,string>>'
-            and sorted(table.data) == proved, 'RV64 unresolved PC-relative table differs from the proved warnings')
-    require(sha(lifted) == GCC_RV_AUDITED_LIFT_SHA256, 'RV64 numeric AUIPC proof requires the audited lift')
-    table.data = []
-    print(f'[teapot] validated {len(proved)} numeric RV64 uses against the audited lift', flush=True)
-    return proofs
-
-
 def convert_module(args, converter, module, item, priority, directory):
     """Make the lifted file a part of one program, before any rewriting. The changes are recorded in directory."""
     library_tls = None
@@ -379,19 +356,14 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     require(len(ir.modules) == 1, f"{item['path']}: DDisasm gave {len(ir.modules)} modules")
     module = ir.modules[0]
     isa, target = for_machine(item['machine'])
-    anchors = None
-    if getattr(args, 'aarch64_narrow_table_islands', False) and isa == 'ARM64':
-        # Bind this component's waiver entry (original ELF addresses, already in its cache key) and every block's
-        # original address to the untouched lift, before the converter or any pass moves code or data.
-        anchors = WaiverAnchors(module, key_data.get('context', {}).get('aarch64_narrow_table_waivers'))
     value_translation = None
     if args.instrumentation_options.aarch64_value_translation:
         from teapot.arch.aarch64.value_translation import ValueTranslation
         value_translation = ValueTranslation()
         value_translation.plan(module)
     pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
-    frontend_diagnostics = validate_component_frontend(converter, module, item, lifted,
-        (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
+    frontend_diagnostics = converter.validate_frontend_diagnostics(
+        module, item, (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
     cfi = module.aux_data.get("cfiDirectives")
     cfi_starts = {offset.element_id.address + offset.displacement
                   for offset, directives in (cfi.data.items() if cfi else ())
@@ -435,13 +407,10 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
             converter.reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
     context = LinkedComponent(component_id, selected_symbols, own_exports)
     pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
-                              runtime_contract=args.contract,
-                              narrow_table_candidates=anchors, value_translation=value_translation,
+                              runtime_contract=args.contract, value_translation=value_translation,
                               **(dict(riscv_profile='lp64-pure') if pure else {}))
     started = time.monotonic()
     pipeline.run()
-    waived = list(pipeline.narrow_table_islands.waivers.values()) if anchors else []
-    left_unclaimed = list(pipeline.narrow_table_islands.left_unclaimed) if anchors else []
     rewrite_seconds = time.monotonic() - started
     if isa == 'RISCV64':
         from teapot.arch.riscv64.skipped_anchors import PRINTER_SKIPPED_SECTIONS, remaining_skipped_highs
@@ -540,10 +509,6 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "files": {name: sha(directory / name) for name in recorded}}
     if compared_end_pointers:
         result['riscv64_compared_end_pointers'] = True
-    if waived:
-        result['aarch64_narrow_table_waivers'] = sorted(waived, key=lambda w: int(w['load'], 16))
-    if left_unclaimed:
-        result['aarch64_narrow_table_left_unclaimed'] = left_unclaimed
     dump(directory / "component.json", result)
     return result
 
@@ -552,11 +517,6 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
     # Provider names/types and dependency bytes affect the binding decision.
     # The executable's own bytes are deliberately not in a *library* key: a
     # different main with the same binding contract can reuse this exact object.
-    waivers = waiver_entry(getattr(args, 'aarch64_narrow_table_islands_assume_unproved', None), item['sha256'])
-    if waivers is not None:
-        context = dict(context, aarch64_narrow_table_waivers=waivers)    # only this component's key
-    if item['sha256'] in getattr(args, 'riscv64_compared_end_pointers', ()):
-        context = dict(context, riscv64_compared_end_pointers=True)    # only this component's key
     if getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure':
         context = dict(context, **converter.pure_cache_identity())
     bindings = component_bindings(item, converter, context)
@@ -644,21 +604,16 @@ def main():
                         help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
-    add_assumed_islands_option(parser)
     parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument('--aarch64-value-translation', action='store_true',
                         help='Leave AArch64 byte and halfword switch tables as they are; translate the loaded value.')
     parser.add_argument("--assume-private-jump-tables", action="store_true",
                         help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
-    parser.add_argument("--riscv64-compared-end-pointers", metavar="INPUT_SHA256", action="append", default=[],
-                        help="Single-layout opt-in (default off), per input ELF: rebind an RV64 base the lift bound to a "
-                             "printer-skipped section when it is only compared (a loop end pointer) to the one "
-                             "referenced data block ending at it. Repeat per ELF.")
+    parser.add_argument("--riscv64-compared-end-pointers", action="store_true",
+                        help="on RISC-V, take an address in a section that is not printed, and that is only compared "
+                             "(the end pointer of a loop), as the end of the data block in front of it")
     args = parser.parse_args()
-    args.aarch64_narrow_table_islands_assume_unproved = merge_waivers(args.aarch64_narrow_table_islands_assume_unproved)
-    if args.aarch64_narrow_table_islands_assume_unproved is not None and not args.aarch64_narrow_table_islands:
-        parser.error('--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands')
     if not 1 <= args.jobs <= 8:
         parser.error("--jobs must be 1..8")
     try:
@@ -757,17 +712,10 @@ def main():
                "dift_layout": args.mode_layout, 'isa': isa,
                'component_targets_sha256': sha(args.teapot / 'experiments/reusable_libraries/targets.py'),
                'pointer_contract_producer_sha256': sha(args.teapot / 'tools/sharedlib/aarch64_return_abi.py')}
-    if args.aarch64_narrow_table_islands_assume_unproved is not None:
-        unknown = set(args.aarch64_narrow_table_islands_assume_unproved['components']) - {
-            item['sha256'] for item in [executable, *selected] if item['machine'] == 'EM_AARCH64'}
-        require(not unknown, 'AArch64 narrow-table waivers name no AArch64 component of this closure: '
-                + ', '.join(sorted(unknown)))
     if args.riscv_profile == 'lp64-pure':
         context.update(converter.pure_cache_identity())
-    unknown = set(args.riscv64_compared_end_pointers) - {item['sha256'] for item in [executable, *selected]
-                                                          if item['machine'] == 'EM_RISCV'}
-    require(not unknown, '--riscv64-compared-end-pointers names no RV64 component of this closure: '
-            + ', '.join(sorted(unknown)))
+    if args.riscv64_compared_end_pointers:
+        context['riscv64_compared_end_pointers'] = True
     dump(args.out / "inputs.json", {"executable": executable, "selected": selected, "external": external})
     # Do the expensive reusable library work first. Keep final link order main,
     # then selected libraries, independently of the order of cache population.

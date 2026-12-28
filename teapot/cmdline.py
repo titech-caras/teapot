@@ -1,12 +1,10 @@
 import argparse
 import ctypes
 import gc
-import hashlib
 import logging
 import sys
 
 import gtirb
-from teapot.arch.aarch64.narrow_islands import WaiverAnchors, add_assumed_islands_option, merge_waivers, waiver_entry
 
 from teapot.arch import module_isa_name
 
@@ -162,10 +160,6 @@ def main():
     parser.add_argument('--aarch64-value-translation', action='store_true',
                         help='Prototype: leave byte and halfword jump tables as they are and translate the '
                              'loaded value through a private list per dispatch, instead of widening the tables.')
-    add_assumed_islands_option(parser)
-    parser.add_argument("--aarch64-narrow-table-islands-input-elf", metavar="ELF",
-                        help="The ELF the input GTIRB was lifted from; its sha256 selects the entry of "
-                             "--aarch64-narrow-table-islands-assume-unproved.")
     parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
                         help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
     parser.add_argument("--assume-private-jump-tables", action="store_true",
@@ -186,22 +180,7 @@ def main():
         )
         logging.getLogger("gtirb_rewriting").setLevel(logging.INFO)
 
-    waivers = None
-    args.aarch64_narrow_table_islands_assume_unproved = merge_waivers(args.aarch64_narrow_table_islands_assume_unproved)
-    if args.aarch64_narrow_table_islands_assume_unproved is not None:
-        if args.aarch64_narrow_table_islands_input_elf is None:
-            parser.error("--aarch64-narrow-table-islands-assume-unproved requires --aarch64-narrow-table-islands-input-elf")
-        with open(args.aarch64_narrow_table_islands_input_elf, "rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        waivers = waiver_entry(args.aarch64_narrow_table_islands_assume_unproved, digest)
-        if waivers is None:
-            parser.error(f"the waiver manifest has no entry for input ELF {digest}")
-
     ir = gtirb.IR.load_protobuf(args.input)
-    anchors = None
-    if args.aarch64_narrow_table_islands and any(m.isa == gtirb.Module.ISA.ARM64 for m in ir.modules):
-        # Original ELF addresses bound to the untouched input, before any pass moves code or data.
-        anchors = WaiverAnchors(ir.modules[0], waivers)
     value_translation = None
     if args.aarch64_value_translation:
         from teapot.arch.aarch64.value_translation import ValueTranslation
@@ -242,8 +221,7 @@ def main():
     refusals = (RuntimeContractError, RuntimeNameError, RiscvProfileError)
     try:
         pipeline = TeapotPipeline(ir, args.dift_layout, options, runtime_contract=runtime_contract,
-                                  riscv_profile=args.riscv_profile, narrow_table_candidates=anchors,
-                                  value_translation=value_translation)
+                                  riscv_profile=args.riscv_profile, value_translation=value_translation)
         pipeline.run()
     except refusals as error:
         sys.exit(f"teapot: {error}")

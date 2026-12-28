@@ -110,10 +110,7 @@ For another architecture, `--cc` names its GCC and `--external` its libraries, f
 
 `--enable-nested-speculation`, `--nested-density`, `--fault-continue`, `--fault-continue-secret-indirect`, `--transient-store-guard`, `--transient-store-guard-gated` and the options for AArch64 jump tables mean the same as in [docs/options.md](../../docs/options.md) and hold for all parts. Adaptive prechecks, source lines and the `--disable-…` options are not available.
 
-Two options accept something for one input file only and record it in `components.json`:
-
-- `--riscv64-compared-end-pointers SHA256`: in the RISC-V file with this SHA-256, an address that points into a section that is not printed, and that is only compared, is taken as the end of the data block in front of it.
-- `--aarch64-narrow-table-islands-assume-unproved FILE`: the list from `docs/options.md`; its entries name the file by SHA-256. `python3 tools/sharedlib/aarch64_waivers.py check FILE --elf PROGRAM` compares the addresses in the list with the program.
+`--riscv64-compared-end-pointers` answers the refusal `RV64_SKIPPED_ANCHOR … compared only`: an address that points into a section that is not printed, and that is only compared, is taken as the end of the data block in front of it, as in a loop over an array.
 
 ### Others
 

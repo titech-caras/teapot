@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import gtirb
 from elftools.elf.elffile import ELFFile
+from gtirb_rewriting._modify.edit import edit_byte_interval
 from teapot.arch.aarch64.architecture import AArch64Architecture
 from teapot.arch.aarch64.narrow_islands import NarrowTableIslands
 from teapot.arch.aarch64.narrow_lookup import original_lookups
@@ -266,3 +267,41 @@ class NarrowIslandTests(unittest.TestCase):
                     blob[stub+delta:stub+delta+4] = broken.to_bytes(4, 'little')
                     with self.assertRaisesRegex(ValueError, diagnostic):
                         audit_narrow_tables(ELFFile(BytesIO(blob)))
+
+
+class RefusedTablesTests(unittest.TestCase):
+    """What the islands cannot prove, they refuse; a scaled field that no table covers must not stay behind."""
+
+    @staticmethod
+    def residual_fixture(offsets):
+        # DDisasm can extend the table's symbolic run past its guarded extent, here two entries, over what follows.
+        _, module, data, cases = NarrowIslandTests().fixture()
+        base = data.symbolic_expressions[1].symbol2
+        sizes = module.aux_data['symbolicExpressionSizes'].data
+        for offset in offsets:
+            data.symbolic_expressions[offset] = gtirb.SymAddrAddr(4, 0, base, base)
+            sizes[gtirb.Offset(data, offset)] = 1
+        return module, data
+
+    def test_every_uncovered_field_is_named_by_its_original_address(self):
+        real = WidenAArch64ByteJumpTablesPass._widen
+
+        for offsets, moved, detail in (((2,), False, '$'), ((2,), True, '$'), ((2, 3), False, r' \(2 unclaimed fields: {}, {}\)$')):
+            with self.subTest(offsets=offsets, moved=moved):
+                module, data = self.residual_fixture(offsets)
+                named = detail.format(*(hex(data.address + offset) for offset in offsets))
+
+                def widen(self, module, *args, **kwargs):
+                    result = real(self, module, *args, **kwargs)
+                    if moved:  # Widening another table in front of the field moves it.
+                        edit_byte_interval(data, 2, 0, bytes(4))
+                    return result
+                with patch.object(WidenAArch64ByteJumpTablesPass, '_validate_base_uses',
+                                  side_effect=ValueError('unproved byte jump-table base exit')), \
+                        patch.object(WidenAArch64ByteJumpTablesPass, '_widen', widen), \
+                        self.assertRaisesRegex(ValueError, f'refused at {data.address + 2:#x}: no proved bounded lookup '
+                                                           'covers this field' + named):
+                    islands = NarrowTableIslands(AArch64Architecture.MAGIC_WORDS)
+                    WidenAArch64ByteJumpTablesPass(islands=islands).end_module(module, [])
+
+

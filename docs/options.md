@@ -40,8 +40,6 @@ Compilers store some switch tables as bytes or halfwords, which are too small fo
 | `--aarch64-value-translation` | Leaves the tables as they are and translates the value that was loaded. |
 | `--assume-private-jump-tables` | Widens also where the proof fails only because the table's address leaves the function, see [private-jump-tables.md](private-jump-tables.md). Unsafe if other code reads the table. |
 | `--aarch64-narrow-table-islands` | Keeps the narrow tables and sends the jumps through stubs within reach. |
-| `--aarch64-narrow-table-islands-assume-unproved FILE` | With the previous option: a list of tables in one certain program that are accepted without proof. |
-| `--aarch64-narrow-table-islands-input-elf ELF` | The program that this list belongs to. |
 
 ## Speed and safety on x86-64
 
