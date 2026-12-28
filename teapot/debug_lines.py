@@ -1,6 +1,6 @@
 """Carry ELF source lines through rewriting and emit GNU assembler directives.
 
-Offsets travel in the rewriter's existing, edit-aware comments table. Only after
+Offsets travel as marks on the instructions (teapot/utils/instruction_marks.py). Only after
 all instrumentation is finished do we split blocks to attach zero-byte symbols.
 No debug symbol can therefore change pass boundaries, liveness or patch placement.
 The post-print step uses those symbols, not old addresses or instruction sizes.
@@ -18,11 +18,12 @@ from pathlib import Path
 import gtirb
 from elftools.elf.elffile import ELFFile
 from gtirb_functions import Function
-from gtirb_rewriting import _auxdata_offsetmap
 from gtirb_rewriting._modify import make_modify_cache, split_block
 
+from teapot.utils.instruction_marks import add_marks, marked_instructions, remove_marks
 
-_TAG = "TEAPOT_SOURCE_LINE:"
+
+_TAG = "TEAPOT_SOURCE_LINE"
 _PREFIX = ".L__teapot_source_"
 _AUX = "teapotSourceLines"
 _MACHINES = {"x64": "EM_X86_64", "aarch64": "EM_AARCH64", "riscv64": "EM_RISCV"}
@@ -96,8 +97,7 @@ class SourceLines:
         self.locations = []
         if _AUX in module.aux_data or any(s.name.startswith(_PREFIX) for s in module.symbols):
             raise ValueError("source-line metadata is already present in this module")
-        comments = _auxdata_offsetmap.comments.get(module)
-        if comments and any(_TAG in value for value in comments.values()):
+        if any(marked_instructions(module, _TAG)):
             raise ValueError("source-line tracking is already present in this module")
 
         points = {}
@@ -138,7 +138,7 @@ class SourceLines:
 
         if not any(points.values()):
             raise ValueError("no DWARF source lines match decoded input instructions")
-        comments = _auxdata_offsetmap.comments.get_or_insert(module)
+        marks = []
         for block in sorted(points, key=lambda b: (b.address, b.uuid.int)):
             for offset, (size, location) in sorted(points[block].items()):
                 index = len(self.locations)
@@ -146,32 +146,19 @@ class SourceLines:
                 # Anchor the end to the *last byte of this instruction*, not
                 # the start of its successor: replacing that successor must
                 # not erase the end marker and leak this line into new code.
-                for side, at in ((0, offset), (1, offset + size - 1)):
-                    token = f"{_TAG}{index}:{side}"
-                    key = gtirb.Offset(block, at)
-                    existing = comments.get(key, "")
-                    comments[key] = existing + ("\n" if existing else "") + token
+                marks += [(block, offset, f"{_TAG}:{index}:0"), (block, offset + size - 1, f"{_TAG}:{index}:1")]
+        add_marks(module, marks)
 
     def finish(self, decoder):
         """Export labels after the last rewrite, leaving executable bytes alone."""
         module = self.module
-        comments = _auxdata_offsetmap.comments.get_or_insert(module)
         endpoints = {}
-        for key, value in tuple(comments.items()):
-            lines = value.splitlines()
-            tokens = [line for line in lines if line.startswith(_TAG)]
-            if not tokens:
-                continue
-            other = [line for line in lines if not line.startswith(_TAG)]
-            if other:
-                comments[key] = "\n".join(other)
-            else:
-                del comments[key]
-            block = key.element_id
-            if isinstance(block, gtirb.CodeBlock) and block.module is module:
-                for token in tokens:
-                    index, side = map(int, token[len(_TAG):].split(":"))
-                    endpoints.setdefault(index, {})[side] = (block, key.displacement + side)
+        for block, displacement, marks in marked_instructions(module, _TAG):
+            if block.module is module:
+                for mark in marks:
+                    _, index, side = mark.split(":")
+                    endpoints.setdefault(int(index), {})[int(side)] = (block, displacement + int(side))
+        remove_marks(module, _TAG)
 
         points = {}
         decoded = {}

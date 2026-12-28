@@ -15,6 +15,7 @@ from teapot.preprocess.contract_record import _new_interval
 from teapot.preprocess.copy_section import set_elf_section_properties
 from teapot.preprocess.fault_sites import MAGIC, HEADER_SIZE, TABLE_SECTION, PROTECTED_SECTION
 from teapot.preprocess.fault_windows import _external, _label, _relative, _splice_batch, _split_raw
+from teapot.utils.instruction_marks import marked_instructions, remove_marks
 
 
 @dataclass
@@ -54,7 +55,6 @@ def _scope(module, begin, end, index):
 
 
 def add_risc_fault_windows(module, section, text_bounds, reg_manager, isa, *, threshold=2, marker=b""):
-    from gtirb_rewriting import _auxdata_offsetmap
     if isa not in ("aarch64", "riscv64") or type(threshold) is not int or not 0 <= threshold <= 255:
         raise ValueError("unsupported RISC fault ISA/threshold")
     intervals = tuple(section.byte_intervals)
@@ -64,9 +64,7 @@ def add_risc_fault_windows(module, section, text_bounds, reg_manager, isa, *, th
         raise ValueError("input contains reserved RISC cold-stub scope metadata")
     interval = intervals[0]
     original_blocks = set(interval.blocks)
-    comments = _auxdata_offsetmap.comments.get(module)
-    original = set() if comments is None else {
-        (key.element_id, key.displacement) for key, value in comments.items() if INPUT_TAG in value.split("\n")}
+    original = {(block, displacement) for block, displacement, _ in marked_instructions(module, INPUT_TAG)}
     generated = {}
     for symbol in module.symbols:
         block = symbol.referent
@@ -268,12 +266,7 @@ def add_risc_fault_windows(module, section, text_bounds, reg_manager, isa, *, th
         for offset, size in ((12, 4), (48, 80)):
             gtirb.DataBlock(size=size, offset=begin + offset, byte_interval=table_interval)
     table_interval.contents = bytes(contents)
-    if comments is not None:
-        for key, value in tuple(comments.items()):
-            if INPUT_TAG in value.split("\n"):
-                remaining = "\n".join(v for v in value.split("\n") if v != INPUT_TAG)
-                if remaining: comments[key] = remaining
-                else: del comments[key]
+    remove_marks(module, INPUT_TAG)
     widened = sum(s.load.input_size == 2 for s in candidates)
     print(f"[teapot] adaptive {isa}: {len(records)} sites; {widened} widened loads/+{2 * widened} raw bytes; "
           f"rejections={refusals}; actual linked growth requires final ELF measurement", flush=True)

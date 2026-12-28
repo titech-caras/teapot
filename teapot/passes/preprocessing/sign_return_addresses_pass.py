@@ -16,7 +16,7 @@ from gtirb_capstone.instructions import GtirbInstructionDecoder
 from gtirb_rewriting import Patch, RewritingContext, patch_constraints
 
 from teapot.configs.blacklist import is_blacklisted_function, ifunc_resolver_index
-from teapot.passes.common.return_slot_analysis import ReturnSlotAnalysis, UnsupportedReturnSlot
+from teapot.passes.common.return_slot_analysis import ReturnSlotAnalysis, UnsupportedReturnSlot, frame_after
 
 PACIA_X30_SP = 0xdac103fe
 AUTIA_X30_SP = 0xdac113fe
@@ -240,7 +240,7 @@ class AArch64SignReturnAddressesPass:
             frame = incoming[block].copy()
             for inst in instructions[block]:
                 assignment = self.arch.stack_register_assignment(inst)
-                frame = self._frame_after(frame, self.arch.access_registers(self.arch.abi, inst, 1),
+                frame = frame_after(frame, self.arch.access_registers(self.arch.abi, inst, 1),
                                           assignment)
                 if (self.arch.abi.is_call_instruction(inst) or
                         (link in self.arch.access_registers(self.arch.abi, inst, 1) and
@@ -259,7 +259,7 @@ class AArch64SignReturnAddressesPass:
                 return "leaf proof: unreachable exit"
             final = frame.copy()
             for inst in instructions[block]:
-                final = self._frame_after(final, self.arch.access_registers(self.arch.abi, inst, 1),
+                final = frame_after(final, self.arch.access_registers(self.arch.abi, inst, 1),
                                           self.arch.stack_register_assignment(inst))
             if final[sp] != 0:
                 return "leaf proof: exit does not restore SP"
@@ -278,13 +278,3 @@ class AArch64SignReturnAddressesPass:
                     continue
                 return "x30 is read while holding the incoming return address"
         return None
-
-    @staticmethod
-    def _frame_after(frame, writes, assignment):
-        result = {reg: None if reg in writes else offset for reg, offset in frame.items()}
-        if assignment is not None:
-            dst, src, delta = assignment
-            if dst in frame:
-                source = frame.get(src)
-                result[dst] = None if source is None else source + delta
-        return result

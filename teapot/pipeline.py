@@ -52,6 +52,8 @@ from teapot.runtime_exports import runtime_owned_names
 from teapot.liveness import LivenessMetadataError, LiveRegisterManager
 from teapot.modes import validate_options
 from teapot.rewrite_state import RewriteState
+from teapot.passes.mixins.visitor_pass_mixin import block_order
+from teapot.utils.instruction_marks import mark_instructions
 from teapot.utils.layout import (
     TEAPOT_SECTION_ALIGNMENT, DeterministicLayoutPass, remember_input_order, set_interval_alignment)
 
@@ -714,8 +716,9 @@ class TeapotPipeline:
             self.text_section_start_symbol, self.text_section_end_symbol,
             self.transient_section_start_symbol, self.transient_section_end_symbol)
         if self.options.enable_fault_publishing:
-            from teapot.fault_x64 import mark_input
-            mark_input(self.transient_section, self.decoder)
+            from teapot.fault_x64 import INPUT_TAG
+            mark_instructions(self.module, sorted(self.transient_section.code_blocks, key=block_order),
+                              self.decoder, INPUT_TAG)
             # Only known old-value loads receive MEMLOG labels; ordinary
             # generated instructions are never inferred to be memlog accesses.
             object.__setattr__(self.arch, "fault_memlog_markers", True)

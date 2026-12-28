@@ -7,7 +7,8 @@ import gtirb
 from teapot.arch import AArch64Architecture, RISCV64Architecture
 from teapot.fault_risc import DEAD, DESTINATION, MEMLOG, origin_marker
 from teapot.fault_risc_assembly import AUX, _scope_markers
-from teapot.fault_x64 import mark_input
+from teapot.fault_x64 import INPUT_TAG
+from teapot.utils.instruction_marks import mark_instructions
 from teapot.liveness import LiveRegisterManager
 from teapot.preprocess.copy_section import create_section_bounds, set_elf_section_properties
 from teapot.preprocess.fault_risc_windows import add_risc_fault_windows
@@ -39,7 +40,7 @@ class RiscWindowEmissionTests(unittest.TestCase):
         if dead:
             live = (1 << len(registers)) - 1
             manager.masks[gtirb.Offset(block, alias_offset)] = live & ~(1 << registers.index(abi.get_register(scratch)))
-        mark_input(block.section, manager.decoder)
+        mark_instructions(module, block.section.code_blocks, manager.decoder, INPUT_TAG)
         bounds = create_section_bounds(block.section, "risc_fixture")
         return module, block.section, bounds, manager, code
 

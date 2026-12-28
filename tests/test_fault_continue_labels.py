@@ -363,7 +363,7 @@ class LabelOrderTests(unittest.TestCase):
         if not header.exists():
             self.skipTest("the matching libcheckpoint checkout is required")
         runtime = int(re.search(r"#define TEAPOT_FC_VERSION (\d+)", header.read_text())[1])
-        self.assertEqual((fault_continue.VERSION, contract_record.FAULT_CONTINUE_VERSION), (runtime, runtime))
+        self.assertEqual(fault_continue.VERSION, runtime)
 
     def _check(self, isa, values=None, **options):
         compiler, emulator, source, (bad, _, _), expected = CASES[isa]

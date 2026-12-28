@@ -297,10 +297,7 @@ class AnchorTransientPadsPass(Pass):
         self.originals = frozenset(originals) | self.padded
         self.anchored = 0
 
-    def marker_text(self):
-        if self.marker_assembly is not None:
-            return self.marker_assembly
-        return "".join(f"{self.directive} 0x{word:08x}\n" for word in self.marker_words)
+    marker_text = PadTransientTargetsPass.marker_text
 
     def marker_bytes(self):
         return b"".join(word.to_bytes(4, "little") for word in self.marker_words)

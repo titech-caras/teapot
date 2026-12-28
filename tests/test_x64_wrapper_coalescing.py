@@ -29,8 +29,9 @@ from teapot.arch.x64.abi import X64_WRAPPER_AREA
 from teapot.configs.runtime import SCRATCHPAD_SIZE
 from teapot.liveness import LiveRegisterManager
 from teapot.passes.transient.x64_wrapper_coalescing import (
-    UNRECOGNIZED, X64WrapperCoalescingPass, input_offsets, mark_input_instructions,
+    UNRECOGNIZED, X64WrapperCoalescingPass, input_offsets, INPUT_TAG,
 )
+from teapot.utils.instruction_marks import mark_instructions
 from test_live_register_preservation import make_module
 
 S = X64_WRAPPER_AREA.start           # the first slot
@@ -107,7 +108,7 @@ def coalesce(case, directory=None):
     section = block.section
     # As the pipeline does when it makes the transient copy.
     if case.marked:
-        mark_input_instructions(section, CachedGtirbInstructionDecoder(module.isa))
+        mark_instructions(module, section.code_blocks, CachedGtirbInstructionDecoder(module.isa), INPUT_TAG)
     if case.prepare is not None:
         case.prepare(module, block)
     passes = PassManager()
@@ -357,7 +358,7 @@ class CoalescingListingTests(unittest.TestCase):
         self.assertNotIn("comments", module.aux_data)
         ir, module, block, _, _ = make_module(X64Architecture(), gtirb.Module.ISA.X64, bytes.fromhex("bb01000000c3"))
         gtirb.Symbol(name="scratchpad", payload=gtirb.ProxyBlock(module=module), module=module)
-        mark_input_instructions(block.section, CachedGtirbInstructionDecoder(module.isa))
+        mark_instructions(module, block.section.code_blocks, CachedGtirbInstructionDecoder(module.isa), INPUT_TAG)
         passes = PassManager()
         passes.add(InsertPatches(block, [patch("mov rax, 1\n", clobbers=("rax",))]))
         passes.run(ir)

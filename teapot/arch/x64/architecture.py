@@ -13,6 +13,8 @@ from teapot.arch.x64.memlog import X64MemlogPatchesMixin
 from teapot.arch.x64.operands import X64OperandMixin
 from teapot.arch.x64.registers import X64RegisterMixin
 from teapot.arch.x64.runtime import X64RuntimeMixin
+from teapot.passes.mixins.visitor_pass_mixin import block_order
+from teapot.utils.instruction_marks import mark_instructions
 
 
 class X64Architecture(
@@ -79,8 +81,8 @@ class X64Architecture(
             enable_port_policy=options.enable_gadgets and options.enable_port_gadgets)]
 
     def mark_transient_input(self, section, decoder):
-        from teapot.passes.transient.x64_wrapper_coalescing import mark_input_instructions
-        mark_input_instructions(section, decoder)
+        from teapot.passes.transient.x64_wrapper_coalescing import INPUT_TAG
+        mark_instructions(section.module, sorted(section.code_blocks, key=block_order), decoder, INPUT_TAG)
 
     def transient_coalescing_passes(self, reg_manager, section, decoder):
         from gtirb_capstone.instructions import GtirbInstructionDecoder

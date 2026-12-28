@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 import gtirb
 from gtirb_rewriting.decoder import GtirbInstructionDecoder
-from teapot.fault_x64 import Address, decoder, scalar_access, select_window, guard_template, mark_input
+from teapot.fault_x64 import Address, decoder, scalar_access, select_window, guard_template, INPUT_TAG
+from teapot.utils.instruction_marks import mark_instructions
 from teapot.preprocess.fault_windows import add_fault_windows, wide_access, _splice_batch
 from teapot.preprocess.copy_section import set_elf_section_properties, create_section_bounds
 
@@ -268,7 +269,7 @@ class FaultWindowEmitterTests(unittest.TestCase):
         module.aux_data["elfSymbolInfo"] = gtirb.AuxData({symbol:(len(code),"FUNC","GLOBAL","DEFAULT",0)},
             "mapping<UUID,tuple<uint64_t,string,string,string,uint64_t>>")
         module.entry_point = block
-        mark_input(section,GtirbInstructionDecoder(module.isa))
+        mark_instructions(module,section.code_blocks,GtirbInstructionDecoder(module.isa),INPUT_TAG)
         if trailing_helper:
             interval.contents += bytes.fromhex("909090")
             interval.size += 3

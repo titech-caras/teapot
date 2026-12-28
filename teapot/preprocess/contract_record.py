@@ -18,6 +18,7 @@ import struct
 import gtirb
 
 from teapot.configs.runtime import ROB_LEN
+from teapot.preprocess import fault_continue
 from teapot.preprocess.copy_section import SHF_ALLOC, SHT_PROGBITS, set_elf_section_properties
 from teapot.riscv_profile import PURE
 from teapot.runtime_contract import CAPABILITIES
@@ -39,9 +40,7 @@ FAULT_SITES_OFFSET = ANCHOR_OFFSET + 8
 RECORD_HEADER_SIZE = FAULT_SITES_OFFSET + 8
 
 
-FAULT_CONTINUE_MAGIC = 0x43465054  # "TPFC"
 FAULT_CONTINUE_KIND = 3
-FAULT_CONTINUE_VERSION = 3  # the runtime's TEAPOT_FC_VERSION, as fault_continue.VERSION
 FAULT_CONTINUE_HEADER = struct.Struct("<IHHIIIIQ")  # magic, version, kind, header, count, flags, reserved, table
 _FAULT_CONTINUE_OPTIONS = ("enable_fault_continue", "enable_fault_continue_secret_indirect",
                            "enable_transient_store_guard")
@@ -110,7 +109,7 @@ def add_contract_record(module: gtirb.Module, contract, required_bits: int, opti
     if fault_continue_table is not None:
         fault_continue_offset = len(contents)
         contents += FAULT_CONTINUE_HEADER.pack(
-            FAULT_CONTINUE_MAGIC, FAULT_CONTINUE_VERSION, FAULT_CONTINUE_KIND,
+            fault_continue.MAGIC, fault_continue.VERSION, FAULT_CONTINUE_KIND,
             FAULT_CONTINUE_HEADER.size, 0, 0, 0, 0)
 
     section = gtirb.Section(

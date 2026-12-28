@@ -33,7 +33,8 @@ def decode(arch, isa, decoder, hex_bytes):
 class InputCommentTests(unittest.TestCase):
     def test_unmark_discards_empty_buckets_and_preserves_other_comments(self):
         from gtirb_rewriting import _auxdata_offsetmap
-        from teapot.preprocess.fault_continue import FC_INPUT_TAG, unmark_inputs
+        from teapot.preprocess.fault_continue import FC_INPUT_TAG
+        from teapot.utils.instruction_marks import remove_marks
 
         module = gtirb.Module(name="comments")
         comments = _auxdata_offsetmap.comments.get_or_insert(module)
@@ -45,7 +46,7 @@ class InputCommentTests(unittest.TestCase):
         other = gtirb.Offset(blocks[-1], 8)
         comments[other] = "unrelated"
 
-        unmark_inputs(module)
+        remove_marks(module, FC_INPUT_TAG)
 
         self.assertEqual(dict(comments), {mixed: "before\nafter", other: "unrelated"})
         # A truth test in every later split must not scan the removed tags'
@@ -53,7 +54,7 @@ class InputCommentTests(unittest.TestCase):
         self.assertEqual(list(comments.node_keys()), [blocks[-1]])
         del comments[mixed]
         del comments[other]
-        unmark_inputs(module)
+        remove_marks(module, FC_INPUT_TAG)
         self.assertEqual(list(comments.node_keys()), [])
         self.assertFalse(comments)
 

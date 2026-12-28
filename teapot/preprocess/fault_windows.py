@@ -17,6 +17,7 @@ from teapot.fault_x64 import (Address, Boundaries, interior_boundary, decoder, s
 from teapot.preprocess.contract_record import _new_interval
 from teapot.preprocess.copy_section import set_elf_section_properties
 from teapot.preprocess.fault_sites import MAGIC, HEADER_SIZE, TABLE_SECTION, PROTECTED_SECTION
+from teapot.utils.instruction_marks import marked_instructions, remove_marks
 from teapot.utils.layout import settle_layout
 
 
@@ -216,7 +217,6 @@ def _splice_batch(module, interval, edits, *, left=()):
 
 
 def add_fault_windows(module, section, text_bounds, *, threshold=2, marker=b""):
-    from gtirb_rewriting import _auxdata_offsetmap
     from capstone import x86_const as x
     if module.isa != gtirb.Module.ISA.X64: raise ValueError("adaptive prechecks currently require x64")
     if type(threshold) is not int or not 0 <= threshold <= 255: raise ValueError("invalid fault threshold")
@@ -224,9 +224,7 @@ def add_fault_windows(module, section, text_bounds, *, threshold=2, marker=b""):
     if len(intervals) != 1: raise ValueError("adaptive windows require one final copy interval")
     interval = intervals[0]; decode = decoder()
     module.aux_data.setdefault("symbolicExpressionSizes", gtirb.AuxData({}, "mapping<Offset,uint64_t>"))
-    comments = _auxdata_offsetmap.comments.get(module)
-    original = set() if comments is None else {
-        (key.element_id, key.displacement) for key, value in comments.items() if INPUT_TAG in value.split("\n")}
+    original = {(block, displacement) for block, displacement, _ in marked_instructions(module, INPUT_TAG)}
     memlog = {s.referent.address for s in module.symbols if s.name.startswith(MEMLOG_PREFIX)
               and isinstance(s.referent, gtirb.CodeBlock) and s.referent.section is section and not s.at_end}
     boundaries = {s.referent.address + (s.referent.size if s.at_end else 0)
@@ -461,12 +459,7 @@ def add_fault_windows(module, section, text_bounds, *, threshold=2, marker=b""):
             gtirb.DataBlock(size=4, offset=begin + 88, byte_interval=table_interval)
     table_interval.contents = bytes(contents)
     # These tags have served their purpose and should not leak into output.
-    if comments is not None:
-        for key, value in tuple(comments.items()):
-            if INPUT_TAG not in value.split("\n"): continue
-            rest = "\n".join(v for v in value.split("\n") if v != INPUT_TAG)
-            if rest: comments[key] = rest
-            else: del comments[key]
+    remove_marks(module, INPUT_TAG)
     print(f"[teapot] adaptive x64 sites: {len(records)} ({sum(s.widen for s in candidates)} widened), "
           f"{refused} unproved sites skipped", flush=True)
     return table

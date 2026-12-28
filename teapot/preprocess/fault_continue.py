@@ -24,13 +24,13 @@ import uuid
 
 import gtirb
 from gtirb_functions import Function
-from gtirb_rewriting import _auxdata_offsetmap
 from gtirb_rewriting._modify import make_modify_cache, split_block
 
 from teapot.preprocess.copy_section import SHF_ALLOC, SHT_PROGBITS, set_elf_section_properties
+from teapot.utils.instruction_marks import mark_instructions, marked_instructions, marks_at, remove_marks
 
 MAGIC = 0x43465054  # "TPFC"
-VERSION = 3
+VERSION = 3  # the runtime's TEAPOT_FC_VERSION
 HEADER_SIZE = 32
 SITE_ENTRY_SIZE = 32
 GEN_ENTRY_SIZE = 16
@@ -96,73 +96,28 @@ def _ordered_blocks(section):
 def mark_inputs(section, decoder) -> None:
     """Number every instruction of the just-made copy before any pass edits it.
 
-    The edit-aware comments table follows the instructions through inserts and
-    splits and drops the tag with deleted or replaced bytes, so later passes
-    cannot be mistaken for input.  The number is the copy order: a gap between
-    two surviving inputs means an input instruction was replaced in between.
-    This is a private tag: x64's coalescing pass removes its own
-    TEAPOT_TRANSIENT_INPUT tag and must not remove ours.
+    The number is the copy order: a gap between two surviving inputs means an
+    input instruction was replaced in between.
     """
-    comments = _auxdata_offsetmap.comments.get_or_insert(section.module)
-    index = 0
-    for block in _ordered_blocks(section):
-        offset = 0
-        for inst in decoder.get_instructions(block):
-            key = gtirb.Offset(block, offset)
-            existing = comments.get(key, "")
-            comments[key] = existing + ("\n" if existing else "") + f"{FC_INPUT_TAG}:{index}"
-            index += 1
-            offset += inst.size
+    mark_instructions(section.module, _ordered_blocks(section), decoder, FC_INPUT_TAG, numbered=True)
 
 
-def _input_index(value):
-    for line in value.split("\n"):
-        if line.startswith(FC_INPUT_TAG + ":"):
-            return int(line[len(FC_INPUT_TAG) + 1:])
-    return None
+def _number(mark):
+    return int(mark[len(FC_INPUT_TAG) + 1:])
 
 
 def input_offsets(module, section):
     """{block: {displacement: input number}} for the surviving input instructions."""
-    comments = _auxdata_offsetmap.comments.get(module)
     tags = {}
-    if not comments:
-        return tags
-    for key, value in comments.items():
-        block = key.element_id
-        if isinstance(block, gtirb.CodeBlock) and block.section is section:
-            index = _input_index(value)
-            if index is not None:
-                tags.setdefault(block, {})[key.displacement] = index
+    for block, displacement, marks in marked_instructions(module, FC_INPUT_TAG, section):
+        tags.setdefault(block, {})[displacement] = _number(marks[0])
     return tags
 
 
 def input_number(block, displacement):
     """The input number of the instruction at (block, displacement), or None for generated code."""
-    comments = _auxdata_offsetmap.comments.get(block.module)
-    value = comments.get(gtirb.Offset(block, displacement)) if comments else None
-    return _input_index(value) if value else None
-
-
-def unmark_inputs(module) -> None:
-    comments = _auxdata_offsetmap.comments.get(module)
-    if comments is None:
-        return
-    for key, value in tuple(comments.items()):
-        lines = value.split("\n")
-        rest = [line for line in lines if not line.startswith(FC_INPUT_TAG + ":")]
-        if len(rest) == len(lines):
-            continue
-        if rest:
-            comments[key] = "\n".join(rest)
-        else:
-            del comments[key]
-    # OffsetMapping retains empty per-block maps after deleting offsets.
-    # split_block tests the whole table's truth value at every anchor; an
-    # empty table with many retained blocks makes those tests quadratic.
-    for block in tuple(comments.node_keys()):
-        if not comments[block]:
-            del comments[block]
+    marks = marks_at(block.module, block, displacement, FC_INPUT_TAG)
+    return _number(marks[0]) if marks else None
 
 
 def _reg_name(inst, reg_id):
@@ -563,7 +518,7 @@ def add_fault_continue_table(module, section, decoder, arch, abi, *, secret_indi
     sites, gens = collect_sites(module, section, decoder, arch, abi)
     for site in sites:
         site.slot = (slots or {}).get(site.number, 0)
-    unmark_inputs(module)
+    remove_marks(module, FC_INPUT_TAG)
     if not sites:
         return None
 

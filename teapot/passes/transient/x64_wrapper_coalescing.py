@@ -9,11 +9,11 @@ its pads are anchored, from the decoded instructions and their symbolic
 operands:
 
 - Input instructions are barriers, before anything else is considered. The
-  pipeline tags every instruction of the copy when it makes the copy, in the
-  rewriter's edit-aware comments table (mark_input_instructions), so the tag
-  follows the instruction and inserted code has none. An instruction with a
-  tag, or with a live-register mask, is input. A missing mask proves nothing.
-  Without tags the round does nothing.
+  pipeline marks every instruction of the copy when it makes the copy
+  (teapot/utils/instruction_marks.py), so the mark follows the instruction and
+  inserted code has none. An instruction with a mark, or with a live-register
+  mask, is input. A missing mask proves nothing. Without marks the round does
+  nothing.
 - The spill area belongs to the runtime's scratchpad: the one module symbol of
   that name, undefined here. Without exactly one such symbol the round does
   nothing. A wrapper access is a MOV of a whole 64-bit register to or from a
@@ -48,10 +48,11 @@ from typing import Dict, List, Optional, Tuple
 import gtirb
 from capstone import CS_GRP_CALL, CS_GRP_INT, CS_GRP_IRET, CS_GRP_JUMP, CS_GRP_PRIVILEGE, CS_GRP_RET
 from capstone.x86 import X86_OP_MEM, X86_OP_REG, X86_REG_INVALID, X86_REG_RIP
-from gtirb_rewriting import Pass, _auxdata_offsetmap
+from gtirb_rewriting import Pass
 
 from teapot.arch.x64.abi import X64_WRAPPER_AREA
 from teapot.passes.mixins.visitor_pass_mixin import block_order
+from teapot.utils.instruction_marks import marked_instructions, remove_marks
 
 INPUT_TAG = "TEAPOT_TRANSIENT_INPUT"
 SPILL_SYMBOL = "scratchpad"
@@ -205,7 +206,7 @@ class X64WrapperCoalescingPass(Pass):
                 rewriting_ctx.delete_at(block, start, end - start)
 
     def end_module(self, module, functions) -> None:
-        unmark_input_instructions(module)
+        remove_marks(module, INPUT_TAG)
         print(f"[teapot] x64 wrapper coalescing: {self.statistics.summary()}", flush=True)
 
     @staticmethod
@@ -362,51 +363,11 @@ def _near_area(expression, spill: gtirb.Symbol) -> bool:
     return any(symbol is spill for symbol in expression.symbols)
 
 
-def mark_input_instructions(section: gtirb.Section, decoder) -> None:
-    """Tag each instruction of a just-made copy as input, in the edit-aware comments table.
-
-    The rewriter moves these entries with their instructions as it edits, drops
-    them with deleted or replaced bytes, and never adds them for inserted code.
-    """
-    comments = _auxdata_offsetmap.comments.get_or_insert(section.module)
-    for block in sorted(section.code_blocks, key=block_order):
-        offset = 0
-        for inst in decoder.get_instructions(block):
-            key = gtirb.Offset(block, offset)
-            existing = comments.get(key, "")
-            comments[key] = existing + ("\n" if existing else "") + INPUT_TAG
-            offset += inst.size
-
-
 def input_offsets(module: gtirb.Module, section: gtirb.Section) -> Dict[gtirb.CodeBlock, List[int]]:
-    """The tagged displacements of each of the section's blocks, sorted."""
-    comments = _auxdata_offsetmap.comments.get(module)
+    """The marked displacements of each of the section's blocks, sorted."""
     tags: Dict[gtirb.CodeBlock, List[int]] = {}
-    if not comments:
-        return tags
-    for key, value in comments.items():
-        block = key.element_id
-        if (isinstance(block, gtirb.CodeBlock) and block.section is section and
-                INPUT_TAG in value.split("\n")):
-            tags.setdefault(block, []).append(key.displacement)
+    for block, displacement, _ in marked_instructions(module, INPUT_TAG, section):
+        tags.setdefault(block, []).append(displacement)
     for displacements in tags.values():
         displacements.sort()
     return tags
-
-
-def unmark_input_instructions(module: gtirb.Module) -> None:
-    """Remove the input tags, keeping any other comment; drop the table if nothing is left."""
-    comments = _auxdata_offsetmap.comments.get(module)
-    if comments is None:
-        return
-    for key, value in tuple(comments.items()):
-        lines = value.split("\n")
-        if INPUT_TAG not in lines:
-            continue
-        rest = [line for line in lines if line != INPUT_TAG]
-        if rest:
-            comments[key] = "\n".join(rest)
-        else:
-            del comments[key]
-    if not comments:
-        module.aux_data.pop("comments", None)

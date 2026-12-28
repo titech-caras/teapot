@@ -183,16 +183,3 @@ def guard_template(address, window):
     relative(b"\xe9", "rollback")
     for at in (low_fail, high_fail): struct.pack_into("<i", code, at, fail - at - 4)
     return bytes(code), tuple(r for r in relocations if r[1] != "fail"), copy
-
-
-def mark_input(section, decoder):
-    # gtirb-rewriting's edit-aware offset map follows inserts and replacements.
-    from gtirb_rewriting import _auxdata_offsetmap
-    import gtirb
-    comments = _auxdata_offsetmap.comments.get_or_insert(section.module)
-    for block in sorted(section.code_blocks, key=lambda b: (b.offset, b.uuid.int)):
-        offset = 0
-        for insn in decoder.get_instructions(block):
-            key = gtirb.Offset(block, offset); old = comments.get(key, "")
-            comments[key] = old + ("\n" if old else "") + INPUT_TAG
-            offset += insn.size

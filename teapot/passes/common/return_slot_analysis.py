@@ -18,6 +18,18 @@ class ReturnSlotSite:
     poison: bool
 
 
+def frame_after(frame, writes, assignment):
+    """Stack offsets of the frame registers after an instruction: None if it wrote one in another way than by adding
+    a constant to a frame register."""
+    result = {reg: None if reg in writes else offset for reg, offset in frame.items()}
+    if assignment is not None:
+        dst, src, delta = assignment
+        if dst in frame:
+            source = frame.get(src)
+            result[dst] = None if source is None else source + delta
+    return result
+
+
 class ReturnSlotAnalysis:
     """Prove one explicit saved-return lifetime using instructions and the CFG.
 
@@ -118,7 +130,7 @@ class ReturnSlotAnalysis:
             block = queue.popleft()
             frame = incoming[block].copy()
             for index in range(len(instructions[block])):
-                frame = self._frame_after(frame, writes[block, index], assignments[block, index])
+                frame = frame_after(frame, writes[block, index], assignments[block, index])
             for target in successors[block]:
                 previous = incoming.get(target)
                 merged = frame.copy() if previous is None else {
@@ -133,7 +145,7 @@ class ReturnSlotAnalysis:
             for index in range(len(instructions[block])):
                 key = block, index
                 before[key] = frame
-                frame = self._frame_after(frame, writes[key], assignments[key])
+                frame = frame_after(frame, writes[key], assignments[key])
                 after[key] = frame
         if any(key not in before for key in saves + reloads):
             raise UnsupportedReturnSlot("unreachable save or reload")
@@ -219,15 +231,6 @@ class ReturnSlotAnalysis:
     def _pac(self, instruction) -> bool:
         return (self.accept_pac and instruction is not None and instruction.size == 4 and
                 self.arch.is_pac_word(int.from_bytes(instruction.bytes, "little")))
-
-    def _frame_after(self, frame, writes, assignment):
-        result = {reg: None if reg in writes else offset for reg, offset in frame.items()}
-        if assignment is not None:
-            dst, src, delta = assignment
-            if dst in frame:
-                source = frame.get(src)
-                result[dst] = None if source is None else source + delta
-        return result
 
     @staticmethod
     def _address(access, frame):
