@@ -33,8 +33,8 @@ The runtime reports that both checks are active and prints their counters at the
 [teapot-bti] active: 18 validated markers in normal and copied text, 131072 guarded bytes; range/return checks retained
 [teapot-bti-pac] active: FPAC present; signed return addresses enforced
 [teapot], Gadget Type, Gadget Address, Mem Access Address, Tag, Instruction Counter, Checkpoint Addresses
-[teapot], 41 KASPER_MDS, 0x244ee0, 0x300015557f8a4e0, 0x1, 0, 0x2313f0,
-[teapot], 42 KASPER_CACHE, 0x245094, 0x278440, 0x3, 0, 0x2313f0,
+[teapot], 41 KASPER_MDS, 0x244ee0, 0x400015557f8a4e0, 0x1, 0, 0x2313f0,
+[teapot], 42 KASPER_CACHE, 0x245094, 0x278a40, 0x3, 0, 0x2313f0,
 [teapot-bti-pac] exit: fpac rollbacks=0
 [teapot-bti] exit: malformed rollbacks=0 normal resumes=3
 read 2 bytes

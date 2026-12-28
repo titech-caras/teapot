@@ -71,8 +71,8 @@ The program behaves as before and writes its reports to `stderr`:
 <!-- output: x64 -->
 ```
 [teapot], Gadget Type, Gadget Address, Mem Access Address, Tag, Instruction Counter, Checkpoint Addresses
-[teapot], 41 KASPER_MDS, 0x212533, 0x502000000050, 0x1, 0, 0x2074cf,
-[teapot], 42 KASPER_CACHE, 0x21279a, 0x21df20, 0x3, 0, 0x2074cf,
+[teapot], 41 KASPER_MDS, 0x2129e3, 0x502000000050, 0x1, 0, 0x20756f,
+[teapot], 42 KASPER_CACHE, 0x212c4a, 0x21ea20, 0x3, 0, 0x20756f,
 read 2 bytes
 ```
 

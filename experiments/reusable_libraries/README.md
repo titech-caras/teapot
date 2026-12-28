@@ -57,8 +57,8 @@ PYTHONPATH=$TEAPOT python3 -m tools.sharedlib.validate_linked --inputs parts/inp
 <!-- output: x64 -->
 ```
 [teapot], Gadget Type, Gadget Address, Mem Access Address, Tag, Instruction Counter, Checkpoint Addresses
-[teapot], 42 KASPER_CACHE, 0x214a42, 0x224340, 0x3, 3, 0x20e3e6,
-[teapot], 41 KASPER_MDS, 0x2144b9, 0x502000000050, 0x1, 0, 0x20e432,
+[teapot], 42 KASPER_CACHE, 0x214f12, 0x224e40, 0x3, 3, 0x20e8b6,
+[teapot], 41 KASPER_MDS, 0x214989, 0x502000000050, 0x1, 0, 0x20e902,
 read 2 bytes
 ```
 
