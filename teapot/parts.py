@@ -66,8 +66,11 @@ class Plan:
         self._copy_offsets = [self.copies[block.uuid].offset for block in self.first]
         if self._copy_offsets != sorted(self._copy_offsets):
             raise PartError("the copy has another order than the code")
-        self.trampoline_slices = self._slices(self.trampolines, ".__trampoline_", pipeline.checkpoint_block_uuids)
-        self.counter_slices = self._slices(self.counters, ".__branch_counter_", pipeline.checkpoint_block_uuids)
+        checkpoints = pipeline.checkpoint_block_uuids
+        # On AArch64 and RISC-V, a trampoline begins with the code that restores two registers.
+        self.trampoline_slices = self._slices(self.trampolines, (".__trampoline_", ".__trampoline_landing_"),
+                                              checkpoints)
+        self.counter_slices = self._slices(self.counters, (".__branch_counter_",), checkpoints)
         self.shared = self._shared_symbols()
         self._owner = {block.uuid: self.part_of(block) for interval in (self.text, self.copy)
                        for block in interval.blocks}
@@ -117,17 +120,21 @@ class Plan:
             raise PartError("there is no place between two functions where a part could begin")
         return cuts
 
-    def _slices(self, interval, prefix, block_uuids):
-        """[(slice, part)] of an interval that has one entry for each checkpoint of the code."""
+    def _slices(self, interval, prefixes, block_uuids):
+        """[(slice, part)] of an interval that has one entry for each checkpoint of the code.
+
+        An entry begins at the first of the labels that carry the checkpoint's UUID.
+        """
         if interval is None or not interval.size:
             return []
-        owner = {generate_distinct_label_name(prefix, uuid): uuid for uuid in block_uuids}
+        owner = {generate_distinct_label_name(prefix, uuid): uuid for uuid in block_uuids for prefix in prefixes}
         blocks = {block.uuid: block for block in self.text.blocks}
-        starts = {}
+        first = {}
         for symbol in self.module.symbols:
             uuid = owner.get(symbol.name)
             if uuid is not None and isinstance(symbol.referent, gtirb.ByteBlock):
-                starts[symbol.referent.offset] = self.part_at(self.text, blocks[uuid].offset)
+                first[uuid] = min(first.get(uuid, interval.size), symbol.referent.offset)
+        starts = {offset: self.part_at(self.text, blocks[uuid].offset) for uuid, offset in first.items()}
         offsets = sorted(starts)
         if not offsets or offsets[0] != 0:
             raise PartError(f"section {interval.section.name} does not begin with an entry of a known checkpoint")
