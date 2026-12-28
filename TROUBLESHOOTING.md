@@ -2,6 +2,10 @@
 
 ## Rewriting
 
+**DDisasm: "refusing RISC-V lift: AUIPC at … through a stack spill", "copied AUIPC page at …"**
+
+The program keeps a part of an address in a stack slot or copies it, and DDisasm cannot see every use. Run it again with `--riscv-materialize-pages`; Teapot supports the result.
+
 **"relift the input with the supported DDisasm"**
 
 The GTIRB file has no live registers, or an older DDisasm wrote it. Disassemble the program again with the DDisasm version of the image. `python3 tools/mask_audit.py INPUT.gtirb` shows what Teapot sees. Background: [docs/internals.md](docs/internals.md#live-registers).
@@ -83,7 +87,7 @@ Something occupies the addresses that Teapot reserves for the labels.
 
 **The program crashes at once on AArch64 or RISC-V**
 
-First test an empty program with `-fsanitize=address` in the same way. If it crashes too, the ASan library is broken; Ubuntu's cross packages are, but the image has others in their place. [docs/architectures.md](docs/architectures.md) says where they come from.
+First test an empty program, built with `-fsanitize=address -no-pie`, with the same ASan library and the same emulator options. If it crashes too, the ASan library is broken or does not fit. Ubuntu's cross packages are broken; the image has others in their place, and [docs/architectures.md](docs/architectures.md) says where they come from. On AArch64 in the emulator, only `libasan.so.5` works with the reservation `-R 0x40000000000`; `libasan8` needs addresses above it.
 
 If the message is about a stack overflow in QEMU, raise the stack with `-s 33554432`.
 
