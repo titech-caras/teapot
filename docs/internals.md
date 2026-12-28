@@ -40,7 +40,7 @@ Every byte of memory and every general register has a label of eight bits; the b
 
 A check covers all 8-byte units (16 bytes with MTE) that an access touches, also when it is not aligned. The marks come from ASan's allocator, from Teapot at saved return addresses and stack canaries, and at the runtime's own data.
 
-Marks at return addresses are set after the return address was stored and removed before it is read again. On AArch64 and RISC-V this needs exactly one full save with matching reloads that Teapot can follow through the function; otherwise the function goes without, and a warning gives the reason. Exceptions and `longjmp` can leave marks behind.
+Marks at return addresses are set after the return address was stored and removed before it is read again. On AArch64 and RISC-V this needs exactly one full save with matching reloads that Teapot can follow through the function; otherwise the function goes without, and a warning gives the reason. On x64, GCC moves rare code of a function into a part of its own, `name.cold`. If the unwind information shows that such a part starts in the middle of the frame, or if there is none, it gets no mark. Exceptions and `longjmp` can leave marks behind.
 
 ## Names that the program must not use
 

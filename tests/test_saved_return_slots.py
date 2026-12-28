@@ -15,7 +15,8 @@ from teapot.utils.decoder import CachedGtirbInstructionDecoder
 from gtirb_rewriting import Assembler, PassManager
 
 from teapot.arch import AArch64Architecture, RISCV64Architecture, X64Architecture
-from teapot.passes.common.asan_stack_pass import AsanStackPass
+from teapot.arch.decoders import x64_decoder
+from teapot.passes.common.asan_stack_pass import AsanStackPass, mid_frame_entries
 from teapot.passes.common.return_slot_analysis import ReturnSlotAnalysis, UnsupportedReturnSlot
 from teapot.passes.preprocessing.import_symbols_pass import ImportSymbolsPass
 from test_live_register_preservation import make_module, symbol_references
@@ -49,6 +50,37 @@ class SavedReturnSlotTests(unittest.TestCase):
         visitor.visit_function(function)
         self.assertEqual(visitor.insert_at.call_count, 1)
         self.assertIs(visitor.insert_at.call_args.args[0], returning)
+
+    def test_x64_part_of_a_function_gets_no_return_address_mark(self):
+        # GCC's name.cold is entered with a jump from the middle of the function's frame. Its unwind
+        # information starts with that frame; a function's own starts with rsp + 8. Only without
+        # unwind information (None) does the name count.
+        arch = X64Architecture()
+        for name, rows, part in (
+                ("", [], False), ("", [(".cfi_offset", [3, -16])], False), (".cold", [], False),
+                ("", [(".cfi_def_cfa_offset", [144])], True), ("", [(".cfi_def_cfa", [6, 16])], True),
+                ("", [(".cfi_def_cfa_register", [6])], True),
+                ("", [(".cfi_escape", [0x0f, 3, 0x76, 0x78, 6])], True),
+                ("", None, False), (".cold", None, True)):
+            with self.subTest(name=name, rows=rows):
+                ir, module, block, abi, _ = make_module(arch, gtirb.Module.ISA.X64, b"\x90\xc3")
+                next(iter(block.references)).name += name
+                start = [(".cfi_startproc", []), (".cfi_def_cfa", [7, 8]), (".cfi_offset", [16, -8])]
+                module.aux_data["cfiDirectives"] = gtirb.AuxData(
+                    {} if rows is None else {gtirb.Offset(block, 0): [(*row, module.uuid) for row in start + rows]},
+                    "mapping<Offset,sequence<tuple<string,sequence<int64_t>,UUID>>>")
+                entries = mid_frame_entries(module)
+                self.assertEqual(entries, {block.uuid} if part else set())
+                passes = PassManager()
+                passes.add(ImportSymbolsPass(arch.checkpoint_lib_symbols()))
+                decoder = CachedGtirbInstructionDecoder(module.isa)
+                passes.add(AsanStackPass(LiveRegisterManager(module, abi, decoder), block.section, decoder, arch, False,
+                                         dift_layout=fixture_layout(arch.name), mid_frame_entries=entries))
+                with redirect_stdout(io.StringIO()):
+                    passes.run(ir)
+                marked = any(inst.mnemonic == "mov" and inst.op_str.endswith("0xff") for inst in
+                             x64_decoder().disasm(bytes(block.byte_interval.contents), 0))
+                self.assertEqual(marked, not part)
 
     def make_function(self, arch, chunks, edges=()):
         isa = gtirb.Module.ISA.ARM64 if arch.name == "aarch64" else gtirb.Module.ISA.ValidButUnsupported

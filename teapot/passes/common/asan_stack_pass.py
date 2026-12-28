@@ -15,6 +15,36 @@ from teapot.utils.misc import distinguish_edges
 from teapot.passes.common.return_slot_analysis import ReturnSlotAnalysis, UnsupportedReturnSlot
 from teapot.passes.common.canary_slot_analysis import CanarySlotAnalysis
 
+_X64_ENTRY_CFA = (7, 8)  # rsp + 8, behind the return address
+
+
+def mid_frame_entries(module):
+    """The uuids of x64 blocks that look like function entries in the middle of a frame.
+
+    GCC moves rare code of a function into a part of its own, `name.cold`, which the function
+    enters with a jump, so rsp need not be at a return address there. The part's unwind
+    information tells; without any, the name has to do."""
+    directives = module.aux_data.get("cfiDirectives")
+    found = {symbol.referent.uuid for symbol in module.symbols
+             if ".cold" in symbol.name and isinstance(symbol.referent, gtirb.CodeBlock)}
+    for offset, rows in (directives.data if directives is not None else {}).items():
+        if not any(name == ".cfi_startproc" for name, _, _ in rows):
+            continue
+        found.discard(offset.element_id.uuid)
+        cfa = _X64_ENTRY_CFA
+        for name, operands, _ in rows:
+            if name == ".cfi_def_cfa":
+                cfa = tuple(operands)
+            elif name == ".cfi_def_cfa_offset":
+                cfa = (cfa[0], operands[0])
+            elif name == ".cfi_def_cfa_register":
+                cfa = (operands[0], cfa[1])
+            elif name == ".cfi_escape" and operands[0] == 0x0f:  # DW_CFA_def_cfa_expression
+                cfa = None, None
+        if cfa != _X64_ENTRY_CFA:
+            found.add(offset.element_id.uuid)
+    return found
+
 
 class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
     section: gtirb.Section
@@ -22,13 +52,14 @@ class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
     def __init__(self, reg_manager: LiveRegisterManager,
                  section: gtirb.Section, decoder: GtirbInstructionDecoder, arch: Architecture,
                  insert_memlog: bool, *, dift_layout, tag_storage: str = ASAN_TAG_STORAGE_SHADOW,
-                 transient: bool = False, accept_pac: bool = False):
+                 transient: bool = False, accept_pac: bool = False, mid_frame_entries=frozenset()):
         RegInstAwarePassMixin.__init__(self, reg_manager, decoder)
         self.section = section
         self.arch = arch
         self.insert_memlog = insert_memlog
         self.transient = transient
         self.accept_pac = accept_pac
+        self.mid_frame_entries = mid_frame_entries
         self.dift_layout = dift_layout
         self.tag_storage = tag_storage
         self.coverage = Counter()
@@ -114,6 +145,8 @@ class AsanStackPass(VisitorPassMixin, RegInstAwarePassMixin):
 
         self.reg_manager.analyze(function)
         for block in function.get_entry_blocks():
+            if block.uuid in self.mid_frame_entries:
+                continue
             patch = self.arch.asan_stack_patch(
                 self.reg_manager.abi, poison=True,
                 insert_memlog=self.insert_memlog,

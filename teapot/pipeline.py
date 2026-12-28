@@ -13,7 +13,7 @@ from teapot.arch import get_arch
 from teapot.configs.blacklist import wrapper_destinations
 from teapot.configs.runtime import (
     ASAN_TAG_STORAGE_MTE, COVERAGE_HOOK_SYMBOLS, is_generated_name)
-from teapot.passes.common.asan_stack_pass import AsanStackPass
+from teapot.passes.common.asan_stack_pass import AsanStackPass, mid_frame_entries
 from teapot.passes.common.insert_checkpoints_pass import InsertCheckpointsPass
 from teapot.passes.preprocessing.create_trampolines_pass import CreateTrampolinesPass
 from teapot.passes.preprocessing.dift_ext_call_pass import DiftExtCallPass, ExternalCallTags
@@ -215,6 +215,7 @@ class TeapotPipeline:
         self.reg_manager = None
         self.component_guard_base = None
         self.checkpoint_df_blocks = set()
+        self.mid_frame_entries = set()
         self.checkpoint_vector_cases = None
         self.checkpoint_site_indices = {}
         self.rv_retry_loops = ()
@@ -319,6 +320,7 @@ class TeapotPipeline:
             from teapot.arch.x64.checkpoint_state import df_checkpoint_blocks
             self.checkpoint_df_blocks = df_checkpoint_blocks(self.module, self.decoder, self.abi)
             print(f'[teapot] DF-sensitive blocks: {len(self.checkpoint_df_blocks)}', flush=True)
+            self.mid_frame_entries = mid_frame_entries(self.module)
         # Teapot's manager refuses a lift without DDisasm's validated masks under
         # the flag rule (teapot/liveness.py); there is no analysis to fall back to.
         self.reg_manager = LiveRegisterManager(self.module, self.abi, self.decoder)
@@ -371,6 +373,10 @@ class TeapotPipeline:
         self.checkpoint_df_blocks |= {
             self.text_transient_mapping.code_blocks_map[uuid].uuid
             for uuid in tuple(self.checkpoint_df_blocks)
+            if uuid in self.text_transient_mapping.code_blocks_map}
+        self.mid_frame_entries |= {
+            self.text_transient_mapping.code_blocks_map[uuid].uuid
+            for uuid in tuple(self.mid_frame_entries)
             if uuid in self.text_transient_mapping.code_blocks_map}
         if self.checkpoint_vector_cases is not None:
             self.checkpoint_vector_cases.update({
@@ -866,7 +872,8 @@ class TeapotPipeline:
         if self.options.enable_asan:
             pass_manager.add(AsanStackPass(
                 self.reg_manager, self.text_section, self.decoder, self.arch, False,
-                dift_layout=self.dift_layout, tag_storage=self.runtime_contract.tag_storage))
+                dift_layout=self.dift_layout, tag_storage=self.runtime_contract.tag_storage,
+                mid_frame_entries=self.mid_frame_entries))
         if self.options.enable_indirect_transform:
             if self.options.enable_checkpoints:
                 pass_manager.add(TextSkippedTransformRestorePass(
@@ -904,7 +911,8 @@ class TeapotPipeline:
         if self.options.enable_asan:
             pass_manager.add(AsanStackPass(
                 self.reg_manager, self.transient_section, self.decoder, self.arch, self.options.enable_memlog,
-                dift_layout=self.dift_layout, tag_storage=self.runtime_contract.tag_storage, transient=True))
+                dift_layout=self.dift_layout, tag_storage=self.runtime_contract.tag_storage, transient=True,
+                mid_frame_entries=self.mid_frame_entries))
         # Speculative coverage only for a runtime that replays it into a fuzzer
         # (the contract's coverage mode); any other runtime discards the pushes.
         # Without them the guard section stays empty.
