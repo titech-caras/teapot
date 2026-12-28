@@ -40,13 +40,12 @@ class RuntimeExportTests(unittest.TestCase):
             for near in (name + "0", name[:-1], name.upper(), name.replace(edge, "middle")):
                 self.assertFalse(is_generated_name(near), near)
 
-    def test_runtime_and_rewriter_manifests_and_checkers_match(self):
+    def test_the_rewriter_reads_the_runtimes_own_manifest_and_checker(self):
         root = Path(__file__).resolve().parents[1]
         for suffix in ("py", "json"):
             with self.subTest(suffix=suffix):
-                self.assertEqual((root / "teapot" / f"runtime_exports.{suffix}").read_bytes(),
-                                 (root / "libcheckpoint/tools" / f"runtime_exports.{suffix}").read_bytes(),
-                                 "refresh both archive coverage and packaged refusal policy together")
+                self.assertTrue((root / "teapot" / f"runtime_exports.{suffix}").samefile(
+                    root / "libcheckpoint/tools" / f"runtime_exports.{suffix}"))
 
     def test_every_captured_name_is_refused_in_both_preflights(self):
         # Every literal export, not a hand-picked list. All names are checked

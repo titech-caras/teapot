@@ -10,6 +10,10 @@ The program keeps a part of an address in a stack slot or copies it, and DDisasm
 
 The GTIRB file has no live registers, or an older DDisasm wrote it. Disassemble the program again with the DDisasm version of the image. `python3 tools/mask_audit.py INPUT.gtirb` shows what Teapot sees. Background: [docs/internals.md](docs/internals.md#live-registers).
 
+**"No module named 'teapot.runtime_exports'"**
+
+The submodule `libcheckpoint` is missing. Run `git submodule update --init` in Teapot's checkout.
+
 **"does not match this rewrite", "capability …"**
 
 The runtime was built with other options than the rewrite needs. The message names the option to change.
