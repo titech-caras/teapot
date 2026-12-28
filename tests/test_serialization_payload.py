@@ -113,14 +113,15 @@ class SymbolStreamTests(unittest.TestCase):
  def test_bridge_restores_symbols_like_native_loader(self):
   # The payload-only export keeps symbols in protobuf (native loader); the
   # symbol stream must leave the loaded IR in the same state, block label order included.
-  tree=Path(__file__).parents[1];outputs=[]
+  outputs=[]
   with tempfile.TemporaryDirectory() as td:
    checker=Path(td)/'check';(Path(td)/'check.cpp').write_text(CHECKER)
    subprocess.run(['c++','-std=c++17','-O2','-DGTIRB_WRAP_UTILS_IN_NAMESPACE','-I/opt/teapot-frontend/include',str(Path(td)/'check.cpp'),'-L/opt/teapot-frontend/lib','-lgtirb','-o',str(checker)],check=True)
    for stream in (False,True):
     ir=symbol_fixture();work=Path(td)/str(stream);work.mkdir()
     compact,se=save_pprinter_input(ir,work/'test.gtirb',max_estimated_bytes=0,max_protobuf_bytes=0,stream_symbols=stream)
-    r=subprocess.run([sys.executable,str(tree/'teapot/components/printer_payload.py'),'--ir',str(compact),'--',str(checker),str(compact)],capture_output=True,text=True)
+    r=subprocess.run([sys.executable,'-m','teapot.components.printer_payload','--ir',str(compact),'--',checker.name,str(compact)],capture_output=True,text=True,
+                     env={**os.environ,'PATH':td+os.pathsep+os.environ['PATH']})  # by its name, as the documents call the printer
     self.assertEqual(r.returncode,0,r.stderr);outputs.append(r.stdout)
   self.assertEqual(outputs[0],outputs[1]);self.assertEqual(outputs[0].count(' ref '),4);self.assertIn('absolute 0 value 4660',outputs[0]);self.assertIn('a_end 1 ref 4112',outputs[0])
 

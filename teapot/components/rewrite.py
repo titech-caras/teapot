@@ -128,8 +128,7 @@ def print_component(args, item, ir, directory):
         recorded += [expression_sidecar.name, "printer-input.json"]
     payload = instrumented.with_suffix('.payload')
     if payload.exists():
-        printer = [sys.executable, Path(__file__).with_name('printer_payload.py'),
-                   '--ir', instrumented, '--', *printer]
+        printer = [sys.executable, '-m', 'teapot.components.printer_payload', '--ir', instrumented, '--', *printer]
     run(directory, "print", printer)
     if payload.exists():
         receipt = instrumented.with_suffix('.loader.json')
