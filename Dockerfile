@@ -133,6 +133,11 @@ RUN cmake -S /src/ddisasm -B /build/ddisasm -G Ninja \
 
 FROM --platform=linux/arm64 ubuntu:24.04 AS aarch64-mte-sysroot
 
+FROM scratch AS asan
+ADD --checksum=sha256:ec567fa7633add1150d10adbfbbb4fd4f5f5fe2aef914c3e5ddf629af70bff48 https://launchpad.net/ubuntu/+archive/primary/+files/libasan8_14.2.0-4ubuntu2~24.04.2_arm64.deb /
+ADD --checksum=sha256:72139dd6da25ac4a4a6bf3989f54d56b32303b2dc9378d03083edd9224cde636 https://launchpad.net/ubuntu/+archive/primary/+files/libasan8_14.2.0-4ubuntu2~24.04.2_riscv64.deb /
+ADD --checksum=sha256:150a7bed3817474fc2ab94734c9fc34525fdb4b83ec6358b5f5c6f0084d276ff https://launchpad.net/ubuntu/+archive/primary/+files/libasan5_9.4.0-1ubuntu1~20.04.2_arm64.deb /
+
 FROM --platform=linux/amd64 debian:trixie-slim AS qemu-user-mte
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -174,6 +179,18 @@ COPY --from=ddisasm-build /opt/teapot-frontend/ /opt/teapot-frontend/
 RUN for arch in x64 aarch64 riscv64; do ln -s ddisasm /opt/teapot-frontend/bin/ddisasm-$arch || exit 1; done
 COPY --from=aarch64-mte-sysroot / /opt/aarch64-mte-sysroot/
 COPY --from=qemu-user-mte /usr/bin/qemu-aarch64-static /usr/local/bin/qemu-aarch64-mte
+
+# Ubuntu's ASan libraries for the cross compilers crash when they start: they are
+# compiled without optimization, and there the assembler parts of the interceptors
+# put a variable into the read-only code. Take the libraries that Ubuntu builds for
+# the machines themselves. The one of GCC 9 is for Teapot's 42-bit layout on AArch64,
+# which the emulator needs; the newer library wants 48-bit addresses.
+COPY --from=asan / /tmp/asan/
+RUN for package in /tmp/asan/*.deb; do dpkg -x "$package" /tmp/asan/root || exit 1; done \
+    && cp /tmp/asan/root/usr/lib/aarch64-linux-gnu/libasan.so.[58].0.0 /usr/aarch64-linux-gnu/lib/ \
+    && ln -s libasan.so.5.0.0 /usr/aarch64-linux-gnu/lib/libasan.so.5 \
+    && cp /tmp/asan/root/usr/lib/riscv64-linux-gnu/libasan.so.8.0.0 /usr/riscv64-linux-gnu/lib/ \
+    && rm -r /tmp/asan
 
 COPY requirements.txt /tmp/teapot-requirements.txt
 RUN python3 -m venv /opt/venv \

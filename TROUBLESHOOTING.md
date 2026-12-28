@@ -83,7 +83,7 @@ Something occupies the addresses that Teapot reserves for the labels.
 
 **The program crashes at once on AArch64 or RISC-V**
 
-First test an empty program with `-fsanitize=address` in the same way. If it crashes too, the ASan library is broken; Ubuntu's cross packages are. [docs/architectures.md](docs/architectures.md) shows which ones work.
+First test an empty program with `-fsanitize=address` in the same way. If it crashes too, the ASan library is broken; Ubuntu's cross packages are, but the image has others in their place. [docs/architectures.md](docs/architectures.md) says where they come from.
 
 If the message is about a stack overflow in QEMU, raise the stack with `-s 33554432`.
 

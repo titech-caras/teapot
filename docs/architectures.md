@@ -7,10 +7,10 @@ The steps are those of the [README](../README.md), with other compilers and opti
 | x86-64 | | `X64EarlyRuntime.ld` | `-lasan` | the distribution's | |
 | AArch64, memory tags | `-DTEAPOT_AARCH64_TAG_STORAGE=mte` | `X64EarlyRuntime.ld` | `-Wl,--emit-relocs` | not used | `-R 0x40000000000` |
 | AArch64, hardware | `-DTEAPOT_DIFT_LAYOUT=aarch64-vma48` | `X64EarlyRuntime.ld` | `-Wl,--emit-relocs -lasan` | the distribution's | |
-| AArch64, emulator | | `X64EarlyRuntime.ld` | `-Wl,--emit-relocs`, ASan of GCC 9 | Ubuntu 20.04 | `-R 0x40000000000` |
-| RISC-V, hardware (Sv39) or emulator | `-DTEAPOT_DIFT_LAYOUT=riscv64-sv39` | `RISCV64EarlyRuntime.ld` | `-Wl,--no-relax -lasan` | Ubuntu's `riscv64` package | `-R 0x4000000000` |
+| AArch64, emulator | | `X64EarlyRuntime.ld` | `-Wl,--emit-relocs`, ASan of GCC 9 | in the image: `libasan.so.5` | `-R 0x40000000000` |
+| RISC-V, hardware (Sv39) or emulator | `-DTEAPOT_DIFT_LAYOUT=riscv64-sv39` | `RISCV64EarlyRuntime.ld` | `-Wl,--no-relax -lasan` | in the image; on hardware the distribution's | `-R 0x4000000000` |
 
-The ASan libraries of Ubuntu's cross compiler packages (`libasan8-arm64-cross`, `libasan8-riscv64-cross`) crash at the start of every program, also without Teapot. That is why the emulator recipes below take another one.
+The ASan libraries of Ubuntu's cross compiler packages (`libasan8-arm64-cross`, `libasan8-riscv64-cross`) crash at the start of every program, also without Teapot. The image has the libraries of Ubuntu's `arm64` and `riscv64` packages in their place. Outside the image, take `libasan8` of these architectures (and `libasan5` of Ubuntu 20.04 for the recipe with the emulator) as the [Dockerfile](../Dockerfile) does.
 
 `X64EarlyRuntime.ld` serves x86-64 and AArch64. The cross compilers find `lld` only with `-B/usr/lib/llvm-18/bin`.
 
@@ -44,25 +44,12 @@ If the rewritten program has more than 128 MB of code, add `-mno-fix-cortex-a53-
 
 On hardware with 48-bit addresses, which is the usual kernel setting, build the runtime with `-DTEAPOT_DIFT_LAYOUT=aarch64-vma48` and link with the distribution's `-lasan`. The program can be built in the image and copied to the machine.
 
-The emulator cannot leave free the addresses that this layout needs. It works with the 42-bit layout, which is the default, and the ASan library of GCC 9, which Ubuntu 20.04 still has:
+The emulator cannot leave free the addresses that this layout needs. It works with the 42-bit layout, which is the default, and the ASan library of GCC 9, which the image has as `libasan.so.5`:
 
 <!-- run: arm -->
 ```shell
 TEAPOT=/workspace/teapot
 mkdir -p /tmp/arm && cd /tmp/arm && cp /tmp/demo/demo.c .
-dpkg --add-architecture arm64
-sed -i 's/^Types: deb$/&\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
-cat > /etc/apt/sources.list.d/arm64.sources <<'END'
-Types: deb
-URIs: http://ports.ubuntu.com/ubuntu-ports
-Suites: focal focal-updates
-Components: main universe
-Architectures: arm64
-Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-END
-apt-get update && apt-get download libasan5:arm64 libgcc-9-dev:arm64
-for package in *.deb; do dpkg -x $package asan; done
-ASAN=$PWD/asan/usr/lib
 aarch64-linux-gnu-gcc -O2 -o demo demo.c
 cmake -S $TEAPOT/libcheckpoint -B runtime -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
     -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
@@ -73,11 +60,10 @@ teapot --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.in
 gtirb-pprinter --ir demo.inst.gtirb --asm demo.inst.S
 aarch64-linux-gnu-gcc -B/usr/lib/llvm-18/bin -fuse-ld=lld -no-pie -nostartfiles \
     -Wl,--emit-relocs -Wl,-T,$TEAPOT/scripts/X64EarlyRuntime.ld -o demo.inst demo.inst.S \
-    $ASAN/gcc/aarch64-linux-gnu/9/libasan_preinit.o -Lruntime -lcheckpoint $ASAN/aarch64-linux-gnu/libasan.so.5
+    $(aarch64-linux-gnu-gcc -print-file-name=libasan_preinit.o) -Lruntime -lcheckpoint -l:libasan.so.5
 python3 -m teapot.arch.aarch64.transfer_audit --strip-relocs demo.inst > audit.json
 printf '\x01\x40' > input
-qemu-aarch64 -R 0x40000000000 -s 33554432 -L /usr/aarch64-linux-gnu \
-    -E LD_LIBRARY_PATH=$ASAN/aarch64-linux-gnu ./demo.inst input
+qemu-aarch64 -R 0x40000000000 -s 33554432 -L /usr/aarch64-linux-gnu ./demo.inst input
 ```
 
 ## RISC-V
@@ -88,17 +74,6 @@ Link everything with `-Wl,--no-relax`.
 ```shell
 TEAPOT=/workspace/teapot
 mkdir -p /tmp/riscv && cd /tmp/riscv && cp /tmp/demo/demo.c .
-dpkg --add-architecture riscv64
-sed -i 's/^Types: deb$/&\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
-cat > /etc/apt/sources.list.d/riscv64.sources <<'END'
-Types: deb
-URIs: http://ports.ubuntu.com/ubuntu-ports
-Suites: noble noble-updates
-Components: main
-Architectures: riscv64
-Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-END
-apt-get update && apt-get download libasan8:riscv64 && dpkg -x libasan8_*_riscv64.deb asan
 riscv64-linux-gnu-gcc -O2 -o demo demo.c
 cmake -S $TEAPOT/libcheckpoint -B runtime -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
     -DCMAKE_C_COMPILER=riscv64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=riscv64-linux-gnu-g++ \
@@ -111,9 +86,10 @@ gtirb-pprinter --ir demo.inst.gtirb --asm demo.inst.S
 riscv64-linux-gnu-gcc -no-pie -nostartfiles -Wl,--no-relax -Wl,-T,$TEAPOT/scripts/RISCV64EarlyRuntime.ld \
     -o demo.inst demo.inst.S -Lruntime -lcheckpoint -lasan
 printf '\x01\x40' > input
-qemu-riscv64 -R 0x4000000000 -s 33554432 -L /usr/riscv64-linux-gnu \
-    -E LD_LIBRARY_PATH=$PWD/asan/usr/lib/riscv64-linux-gnu ./demo.inst input
+qemu-riscv64 -R 0x4000000000 -s 33554432 -L /usr/riscv64-linux-gnu ./demo.inst input
 ```
+
+If DDisasm refuses the program because of a spilled or copied AUIPC, use `ddisasm --riscv-materialize-pages`. It then relocates the address page that the AUIPC writes as a whole, and Teapot adds the instruction that this needs.
 
 ### RISC-V without floating point
 
