@@ -1,12 +1,14 @@
 """The changes that make a lifted file a part of one program. They come before the instrumentation."""
 from pathlib import Path
 
-import gtirb
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
+import gtirb
 
-from teapot.components.common import content_key, reject
+from teapot.components.common import content_key, dump, reject
 from teapot.components.elf_symbols import reconstructed_symbol_name, selected_version_name
+from teapot.components.tls import rewrite_library_tls
+from teapot.components.unwind import resolve_arm64_lsda_references
 from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import GOT_RELOCATIONS
 from teapot.preprocess.runtime_names import rename_local_runtime_symbols
 
@@ -321,3 +323,32 @@ def align_executable_preinit_array(module, item):
     # followed by runtime shadow setup and then ASan, regardless of link order.
     blocks[0].section.name = '.teapot_crt_preinit'
     return 1
+
+
+def convert_module(args, module, item, priority, directory):
+    """Make the lifted file a part of one program, before any rewriting. The changes are recorded in directory."""
+    library_tls = None
+    if item["role"] == "selected":
+        localize_private_library_definitions(module, item)
+        bind_executable_interpositions(module, item)
+        library_tls = rewrite_library_tls(module, item)
+    dump(directory / 'cfi-lsda-bindings.json', resolve_arm64_lsda_references(module, item))
+    validate_copy_forwarding(module, item)
+    align_executable_preinit_array(module, item)
+    version_bindings = (resolve_selected_symbol_versions(module, item, args.selected_sonames)
+                        if args.resolve_selected_versions else [])
+    dump(directory / "selected-version-bindings.json", version_bindings)
+    if args.preserve_selected_lifecycle:
+        dump(directory / "lifecycle.json", preserve_selected_lifecycle(module, item, priority))
+    return library_tls
+
+
+def order_startup_arrays(args, module, item, priority):
+    """Constructors of selected libraries run in the order of their dependencies; the inert .init and .fini stubs,
+    which printer_options leaves out, have no entry any more."""
+    if item["role"] == "selected" and not args.preserve_selected_lifecycle:
+        for section in module.sections:
+            if section.name in (".init_array", ".fini_array"):
+                section.name += ".{:05d}".format(priority)
+        module.aux_data.pop("elfDynamicInit", None)
+        module.aux_data.pop("elfDynamicFini", None)

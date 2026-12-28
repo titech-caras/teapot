@@ -6,8 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from teapot.components import inspection
-from teapot.components import driver
+from teapot.components import exports, inspection
 
 
 class ExecutableEntryBindingTests(unittest.TestCase):
@@ -22,13 +21,13 @@ class ExecutableEntryBindingTests(unittest.TestCase):
             subprocess.run(['aarch64-linux-gnu-gcc', '-O2', '-g', '-rdynamic', '-no-pie',
                             str(source), '-o', str(executable)], check=True)
             item = inspection.inspect(executable, 'executable', preserve_weak_imports=True)
-            entry = driver.executable_entry_exports(item)
+            entry = exports.executable_entry_exports(item)
             self.assertEqual(entry, frozenset({'_start'}))
-            bindings = driver.export_bindings(item, [], [])
+            bindings = exports.export_bindings(item, [], [])
             self.assertIn(('main', 'executable'), bindings)
             self.assertNotIn(('_start', 'executable'), bindings)
-            self.assertNotIn('_start', driver.exports(item))
-            self.assertIn('_start', driver.exports(item, functions_only=False))
+            self.assertNotIn('_start', exports.exports(item))
+            self.assertIn('_start', exports.exports(item, functions_only=False))
 
             importer_source = root / 'entry_import.c'
             importer_source.write_text('extern void _start(void);\nvoid entry_import(void) { _start(); }\n')
@@ -44,7 +43,7 @@ class ExecutableEntryBindingTests(unittest.TestCase):
                     selected, external = ([importer], []) if role == 'selected' else ([], [importer])
                     with self.assertRaisesRegex(RuntimeError,
                             '^selected/external input imports trusted executable entry: _start$'):
-                        driver.export_bindings(item, selected, external)
+                        exports.export_bindings(item, selected, external)
 
 
 if __name__ == '__main__':

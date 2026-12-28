@@ -4,7 +4,6 @@ import struct
 
 from teapot.components.common import ARCHITECTURES, reject
 
-
 CRT_WEAK = {'__gmon_start__', '_ITM_registerTMCloneTable',
             '_ITM_deregisterTMCloneTable', '__cxa_finalize'}
 # Known x64 glibc/GCC CRT bodies. Only RIP-relative operands and cross-function

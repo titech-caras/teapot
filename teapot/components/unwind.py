@@ -2,8 +2,8 @@
 import io
 import re
 
-import gtirb
 from elftools.elf.relocation import RelocationSection
+import gtirb
 
 from teapot.components.common import reject
 

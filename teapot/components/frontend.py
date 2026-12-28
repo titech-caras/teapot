@@ -3,13 +3,12 @@ from pathlib import Path
 import re
 import uuid
 
-import gtirb
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
+import gtirb
 
 from teapot.arch import module_isa_name
 from teapot.components.common import reject
-
 
 AMBIGUOUS_POINTER_WARNING = (
     'WARNING: Allowing ambiguous data pointers without relocation evidence. '

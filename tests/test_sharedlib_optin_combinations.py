@@ -2,8 +2,7 @@
 import copy
 import unittest
 
-from teapot.components import closure, common
-from teapot.components import driver
+from teapot.components import closure, common, exports
 
 
 def callback(**updates):
@@ -43,19 +42,19 @@ class ComposedWeakCallbackTests(unittest.TestCase):
             with self.subTest(lookup=lookup):
                 executable, selected, external = inputs(lookup)
                 with self.assertRaisesRegex(common.Unsupported, 'WEAK_BINDING'):
-                    driver.exports(executable)
+                    exports.exports(executable)
                 self.assertEqual(closure.validate_closure(executable, selected, external), ['libselected.so'])
                 self.assertTrue(executable['weak_callback_closure_validated'])
                 self.assertTrue(selected[0]['weak_callback_closure_validated'])
-                self.assertEqual(driver.export_bindings(executable, selected, external),
+                self.assertEqual(exports.export_bindings(executable, selected, external),
                                  [('application_callback', 'executable')])
                 self.assertEqual(executable['symbols'][0]['binding'], 'STB_WEAK')
                 ctx = {'bindings': [('application_callback', 'executable')],
                        'selected_libraries': [('libselected.so', '2' * 64)]}
-                self.assertEqual(driver.component_bindings(selected[0], ctx), ctx['bindings'])
+                self.assertEqual(exports.component_bindings(selected[0], ctx), ctx['bindings'])
                 selected[0]['weak_callback_closure_validated'] = False
                 with self.assertRaisesRegex(common.Unsupported, 'WEAK_BINDING'):
-                    driver.exports(selected[0])
+                    exports.exports(selected[0])
 
 if __name__ == '__main__':
     unittest.main()

@@ -8,7 +8,8 @@ To find gadgets in a program and its libraries, use the [component driver](compo
 | `closure.py` | whether program and libraries together define every name exactly once |
 | `frontend.py` | the call of DDisasm, and which of its warnings are harmless |
 | `conversion.py`, `unwind.py` | the changes that make a lifted library a part of the program |
-| `driver.py`, `identity.py`, `targets.py` | rewriting, the cache and the linker script |
+| `driver.py`, `rewrite.py`, `exports.py` | the command, and the rewriting of one part |
+| `identity.py`, `targets.py`, `layout.py` | cache key, properties of the architectures, linker script |
 | `link_objects.py` | small object files that the link needs beside the rewritten ones |
 | `validate_linked.py`, `linked_tls.py` | check of a linked, rewritten program |
 | `printer_payload.py` | starts the printer for parts above protobuf's limit of 2 GiB; works only in the image |

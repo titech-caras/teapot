@@ -7,13 +7,12 @@ from elftools.dwarf.callframe import FDE
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
-from teapot.riscv_profile import INTERPRETERS, PURE_ABI, validate_elf_header
 from teapot.components.closure import weak_callback_definition
 from teapot.components.common import ARCHITECTURES, Unsupported, reject, sha
 from teapot.components.elf_symbols import copy_relocation_symbol, dynamic_symbol_records, sym_record
 from teapot.components.startup import CRT_WEAK, StartupImage, validate_crt_callbacks, validate_x64_init_fini
 from teapot.components.tls import LIBRARY_TLS, library_tls_slots, tls_layout
-
+from teapot.riscv_profile import INTERPRETERS, PURE_ABI, validate_elf_header
 
 LOOKUP = {'dlopen', 'dlmopen', 'dlsym', 'dlvsym', 'dlclose', 'dlinfo',
           'dl_iterate_phdr', '__libc_dlopen_mode'}

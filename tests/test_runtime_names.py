@@ -26,7 +26,7 @@ from teapot.passes.preprocessing import import_symbols_pass
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.preprocess.runtime_names import (RuntimeNameError, WEAK_ANNOTATION_FUNCTIONS,
                                            refuse_runtime_names, rename_local_runtime_symbols)
-from teapot.components import conversion, driver as DRIVER
+from teapot.components import conversion, rewrite as component_rewrite
 from test_live_register_preservation import make_module
 from test_rewrite_reproducibility import VARIANTS
 from runtime_contract_support import fixture_contract, fixture_contract_path
@@ -587,14 +587,14 @@ def build_component(ir, role):
         rewritten.append(ir)
         raise Rewritten()
 
-    with tempfile.TemporaryDirectory() as directory, patch.object(DRIVER, "run"), \
-            patch.object(DRIVER.gtirb.IR, "load_protobuf", return_value=ir), \
-            patch.object(DRIVER, "validate_frontend_diagnostics", return_value=[]), \
-            patch.object(DRIVER, "TeapotPipeline", side_effect=rewrite_stub):
+    with tempfile.TemporaryDirectory() as directory, patch.object(component_rewrite, "run"), \
+            patch.object(gtirb.IR, "load_protobuf", return_value=ir), \
+            patch.object(component_rewrite, "validate_frontend_diagnostics", return_value=[]), \
+            patch.object(component_rewrite, "TeapotPipeline", side_effect=rewrite_stub):
         (Path(directory) / "lift").mkdir()
         (Path(directory) / "lift" / "stderr").write_text("")
         try:
-            DRIVER.build_component(args, component_item(role), {}, "a" * 64, frozenset(), 100,
+            component_rewrite.build_component(args, component_item(role), {}, "a" * 64, frozenset(), 100,
                                    Path(directory))
         except Rewritten:
             return rewritten[0]
@@ -603,7 +603,7 @@ def build_component(ir, role):
 
 class ComponentPreflightTests(unittest.TestCase):
     """The component driver runs the rewrite's complete preflight on the untouched lift, before its converter
-    renames and localizes symbols (teapot/components/driver.py)."""
+    renames and localizes symbols (teapot/components/rewrite.py)."""
 
     def test_public_weak_annotation_functions_pass_the_untouched_input_preflight(self):
         for name in sorted(WEAK_ANNOTATION_FUNCTIONS):

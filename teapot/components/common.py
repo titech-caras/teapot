@@ -5,7 +5,6 @@ from pathlib import Path
 import subprocess
 import time
 
-
 RELOCS_X64 = {1, 6, 7, 8}  # 64, GLOB_DAT, JUMP_SLOT, RELATIVE; COPY is resolved separately.
 ARCHITECTURES = {
     'EM_X86_64': {'name': 'x64', 'relocations': RELOCS_X64, 'copy': 5,

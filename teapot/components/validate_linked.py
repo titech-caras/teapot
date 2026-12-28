@@ -6,11 +6,11 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
+from teapot.arch.aarch64.transfer_audit import audit_binary
 from teapot.components.common import ARCHITECTURES, reject, sha
 from teapot.components.elf_symbols import copy_relocation_symbol, dynamic_symbol_records, executable_export_link_flags
 from teapot.components.linked_tls import fuzzer_archive_tls, validate_linked_library_tls, validate_linked_tls
 from teapot.configs.runtime import GENERATED_NAME_SUFFIXES
-from teapot.arch.aarch64.transfer_audit import audit_binary
 
 
 def copy_provider_aliases(copy, providers):

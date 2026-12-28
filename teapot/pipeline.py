@@ -175,7 +175,7 @@ def refuse_reserved_names(ir: gtirb.IR, options: "InstrumentationOptions", runti
     coverage hooks' import rule, the four public weak annotation fallbacks and the generated-name rule.
     TeapotPipeline.run does this before anything else.
     The component driver also does it on its untouched input, since its converter renames and localizes symbols
-    before the rewrite (teapot/components/driver.py)."""
+    before the rewrite (teapot/components/rewrite.py)."""
     arch = get_arch(ir.modules[0])
     mode = validate_options(options, arch.name, component=component)
     if mode.architecture is not None:

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from teapot.components import driver, elf_symbols
+from teapot.components import common, elf_symbols, exports, rewrite
 from frontend_diagnostic_support import component_frontend_fields
 
 
@@ -21,8 +21,8 @@ class LibraryBindingTests(unittest.TestCase):
             dict(symbol, name='private_unique')])
         self.assertEqual(elf_symbols.executable_export_link_flags(item),
                          ['--export-dynamic-symbol=unique_data'])
-        self.assertEqual(driver.exports(item), frozenset())
-        self.assertEqual(driver.exports(item, False), {'unique_data'})
+        self.assertEqual(exports.exports(item), frozenset())
+        self.assertEqual(exports.exports(item, False), {'unique_data'})
         self.assertEqual(elf_symbols.executable_export_link_flags(dict(item, role='selected')), [])
         for binding, section in [('STB_WEAK', 1), ('STB_LOOS', 'SHN_UNDEF')]:
             self.assertEqual(elf_symbols.executable_export_link_flags(dict(
@@ -41,21 +41,21 @@ class LibraryBindingTests(unittest.TestCase):
 
         def build(args, item, key, identity, selected, priority, directory):
             self.assertEqual(selected, {'api', 'callback'})
-            driver.dump(directory / 'key.json', key)
+            common.dump(directory / 'key.json', key)
             (directory / 'component.o').write_bytes(b'one instrumented library object')
             result = {'component_id': identity, 'coverage': False,
                       **component_frontend_fields(directory, item)}
-            result['files']['component.o'] = driver.sha(directory / 'component.o')
-            driver.dump(directory / 'component.json', result)
+            result['files']['component.o'] = common.sha(directory / 'component.o')
+            common.dump(directory / 'component.json', result)
             return result
 
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(driver, 'build_component', side_effect=build) as builder, \
-                patch.object(driver, 'validate_object'):
+                patch.object(rewrite, 'build_component', side_effect=build) as builder, \
+                patch.object(rewrite, 'validate_object'):
             args = SimpleNamespace(cache=Path(directory), allow_ambiguous_data_pointers=False, allow_runtime_symbol_lookup=False)
-            cold = driver.cached_component(args, item, context, set(), 100)
+            cold = rewrite.cached_component(args, item, context, set(), 100)
             other = dict(context, bindings=context['bindings'][:2] + [('unrelated_B', 'executable')])
-            original_sha = driver.sha
+            original_sha = common.sha
 
             def verify_with_another_reader(path):
                 lock_path = args.cache / (cold['component_id'] + '.lock')
@@ -64,16 +64,16 @@ class LibraryBindingTests(unittest.TestCase):
                     fcntl.flock(other_reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 return original_sha(path)
 
-            with patch.object(driver, 'sha', side_effect=verify_with_another_reader):
-                warm = driver.cached_component(args, item, other, set(), 100)
+            with patch.object(rewrite, 'sha', side_effect=verify_with_another_reader):
+                warm = rewrite.cached_component(args, item, other, set(), 100)
             self.assertFalse(cold['cache_hit'])
             self.assertTrue(warm['cache_hit'])
             self.assertEqual(cold['cache_path'], warm['cache_path'])
             self.assertEqual(builder.call_count, 1)
             # Moving a referenced callback out of the selected set changes the key.
             external = dict(context, bindings=[('api', 'libtest.so')])
-            self.assertNotEqual(driver.component_bindings(item, context),
-                                driver.component_bindings(item, external))
+            self.assertNotEqual(exports.component_bindings(item, context),
+                                exports.component_bindings(item, external))
 
     def test_versioned_import_binding_matches_selected_definition(self):
         symbol = dict(name='api', section='SHN_UNDEF', version='V1',
@@ -83,7 +83,7 @@ class LibraryBindingTests(unittest.TestCase):
         name = elf_symbols.selected_version_name('libprovider.so', 'api', 'V1')
         context = dict(selected_libraries=[('libprovider.so', 'bytes')],
                        bindings=[(name, 'libprovider.so'), ('api', 'executable')])
-        self.assertEqual(driver.component_bindings(item, context),
+        self.assertEqual(exports.component_bindings(item, context),
                          [(name, 'libprovider.so')])
 
     def test_versions_default_aliases_and_data_exports(self):
@@ -97,8 +97,8 @@ class LibraryBindingTests(unittest.TestCase):
                         dict(base, name='V1', type='STT_OBJECT', section='SHN_ABS')])
         functions = {elf_symbols.selected_version_name('libtest.so', 'api', version)
                      for version in ('V1', 'V2')} | {'api'}
-        self.assertEqual(driver.exports(item), functions)
-        self.assertEqual(driver.exports(item, False), functions | {'data'})
+        self.assertEqual(exports.exports(item), functions)
+        self.assertEqual(exports.exports(item, False), functions | {'data'})
 
 
 if __name__ == '__main__':

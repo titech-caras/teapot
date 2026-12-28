@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import gtirb
 
-from teapot.components import closure, driver, frontend, inspection, link_objects
+from teapot.components import closure, conversion, frontend, inspection, link_objects, rewrite
 
-STARTUP = Path(driver.__file__).resolve().parents[2] / 'scripts/RISCV64EarlyRuntime.ld'
+STARTUP = Path(__file__).resolve().parents[1] / 'scripts/RISCV64EarlyRuntime.ld'
 
 
 def link_converted(out, executable, selected, external, *, ddisasm, cc='gcc', **options):
@@ -31,12 +31,12 @@ def link_converted(out, executable, selected, external, *, ddisasm, cc='gcc', **
         priority = 100 + order.index(item['soname']) if item in selected else 0
         subprocess.run(frontend.frontend_argv(args, item, directory / 'lift.gtirb'), check=True, capture_output=True)
         ir = gtirb.IR.load_protobuf(directory / 'lift.gtirb')
-        library_tls.append(driver.convert_module(args, ir.modules[0], item, priority, directory))
-        driver.order_startup_arrays(args, ir.modules[0], item, priority)
+        library_tls.append(conversion.convert_module(args, ir.modules[0], item, priority, directory))
+        conversion.order_startup_arrays(args, ir.modules[0], item, priority)
         ir.save_protobuf(directory / 'converted.gtirb')
         assembly = directory / 'converted.S'
         subprocess.run(['gtirb-pprinter', '--ir', directory / 'converted.gtirb', '--asm', assembly,
-                        *(option for option in driver.printer_options(args, item) if option != '--layout')],
+                        *(option for option in rewrite.printer_options(args, item) if option != '--layout')],
                        check=True, capture_output=True)
         objects.append(directory / 'converted.o')
         subprocess.run([cc, '-c', assembly, '-o', objects[-1]], check=True, capture_output=True)

@@ -10,7 +10,7 @@ import gtirb
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
-from teapot.components import closure, common, conversion, driver, elf_symbols, inspection, validate_linked
+from teapot.components import closure, common, conversion, elf_symbols, exports, inspection, validate_linked
 from teapot.configs.runtime import is_generated_name
 
 
@@ -68,11 +68,11 @@ class ExecutablePreemptionTests(unittest.TestCase):
                         symbols=[copy.deepcopy(s) for s in definitions.values()])
             self.assertEqual(closure.validate_closure(main, [selected], []), ['libpreempt.so'])
             self.assertEqual(set(selected['executable_interpositions']), {'api', 'data'})
-            self.assertNotIn('api', driver.exports(selected))
-            self.assertNotIn('data', driver.exports(selected, False))
+            self.assertNotIn('api', exports.exports(selected))
+            self.assertNotIn('data', exports.exports(selected, False))
             context = dict(selected_libraries=[('libpreempt.so', 'bytes')],
                            bindings=[('api', 'executable'), ('call', 'libpreempt.so')])
-            self.assertIn(('api', 'executable'), driver.component_bindings(selected, context))
+            self.assertIn(('api', 'executable'), exports.component_bindings(selected, context))
 
             module = gtirb.Module(name='lib', isa=gtirb.Module.ISA.X64)
             gtirb.IR(modules=[module])

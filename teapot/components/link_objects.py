@@ -63,3 +63,18 @@ def build_library_tls_adapter(args, selected):
     obj = args.out / 'library-tls.o'
     run(args.out, 'compile-library-tls', [args.cc, '-c', source, '-o', obj])
     return obj
+
+
+def build_bti_startup(args):
+    # Preinit runs before any selected-library constructors. This entry prepares
+    # signals, BTI and PAC without enabling speculation or tainting argv; main
+    # retains its libcheckpoint_enable_aarch64_bti_pac call.
+    prepare = 'libcheckpoint_prepare_aarch64_bti_pac_components'
+    source = args.out / 'bti-startup.c'
+    source.write_text(f'extern void {prepare}(void);\n'
+                      '__attribute__((used, section(".preinit_array")))\n'
+                      'void (*const __teapot_bti_component_preinit)(void) =\n'
+                      f'    {prepare};\n')
+    obj = args.out / 'bti-startup.o'
+    run(args.out, 'compile-bti-startup', [args.cc, '-c', '-fno-pie', '-fno-pic', source, '-o', obj])
+    return obj

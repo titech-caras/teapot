@@ -97,7 +97,7 @@ class FaultEmissionTests(unittest.TestCase):
             add_contract_record(module, contract, required, options)
 
     def test_training_mode_has_a_different_anchor_and_component_cache_identity(self):
-        from teapot.components.driver import contract_identity
+        from teapot.components.identity import contract_identity
         def enable(data):
             data["abi"]["fault_training"] = 1
             data["capabilities"]["fault_training"] = True

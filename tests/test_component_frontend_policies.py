@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from teapot.components import driver
+from teapot.components import common, rewrite
 from frontend_diagnostic_support import component_frontend_fields
 from test_sharedlib_ambiguity_policy import args, item
 
@@ -24,17 +24,17 @@ class ComponentFrontendPoliciesTests(unittest.TestCase):
                 built.append(src['path'])
                 result = {'component_id': key, 'coverage': False,
                           **component_frontend_fields(directory, src, False)}
-                driver.dump(directory / 'key.json', key_data)
-                driver.dump(directory / 'component.json', result)
+                common.dump(directory / 'key.json', key_data)
+                common.dump(directory / 'component.json', result)
                 return result
-            with patch.object(driver, 'build_component', side_effect=build), \
-                    patch.object(driver, 'validate_object'):
-                cold = driver.cached_component(request, source, context, frozenset(), 0)
-                moved = driver.cached_component(request,
+            with patch.object(rewrite, 'build_component', side_effect=build), \
+                    patch.object(rewrite, 'validate_object'):
+                cold = rewrite.cached_component(request, source, context, frozenset(), 0)
+                moved = rewrite.cached_component(request,
                     dict(source, path='/elsewhere/libtest.so.1.2'), context, frozenset(), 0)
-                renamed = driver.cached_component(request,
+                renamed = rewrite.cached_component(request,
                     dict(source, path='/input/libtest.so.1'), context, frozenset(), 0)
-                warm = driver.cached_component(request,
+                warm = rewrite.cached_component(request,
                     dict(source, path='/input/libtest.so.1'), context, frozenset(), 0)
             self.assertFalse(cold['cache_hit'])
             self.assertTrue(moved['cache_hit'])

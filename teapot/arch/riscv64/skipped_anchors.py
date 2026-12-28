@@ -11,7 +11,7 @@ it: name it as a symbol of that data plus a delta, as GCC does.
 
 The skipped sections are a property of the print command, so the component
 driver, which owns that command, applies this before the rewrite
-(teapot/components/driver.py) and refuses a component
+(teapot/components/rewrite.py) and refuses a component
 that still has such a reference after it.
 """
 import gtirb

@@ -9,8 +9,7 @@ from unittest.mock import patch
 
 import gtirb
 
-from teapot.components import common, frontend
-from teapot.components import driver
+from teapot.components import common, frontend, rewrite
 from frontend_diagnostic_support import lift_record, component_frontend_fields
 
 
@@ -128,18 +127,18 @@ class AmbiguityCacheTests(unittest.TestCase):
             root = Path(temporary)
             keys = []
             def build(request, source, key_data, key, selected, priority, directory):
-                driver.dump(directory / 'key.json', key_data)
+                common.dump(directory / 'key.json', key_data)
                 result = {'component_id': key, 'coverage': False,
                           **component_frontend_fields(directory, source, request.allow_ambiguous_data_pointers)}
-                driver.dump(directory / 'component.json', result)
+                common.dump(directory / 'component.json', result)
                 return result
-            with patch.object(driver, 'build_component', side_effect=build), patch.object(driver, 'validate_object'):
+            with patch.object(rewrite, 'build_component', side_effect=build), patch.object(rewrite, 'validate_object'):
                 for policy in (False, True):
                     request = args(policy, root)
                     context = {'bindings': [], 'selected_libraries': [], 'runtime_contract': {'coverage': False},
                                'allow_ambiguous_data_pointers': policy}
-                    cold = driver.cached_component(request, source, context, frozenset(), 100)
-                    warm = driver.cached_component(request, source, context, frozenset(), 100)
+                    cold = rewrite.cached_component(request, source, context, frozenset(), 100)
+                    warm = rewrite.cached_component(request, source, context, frozenset(), 100)
                     keys.append(cold['component_id'])
                     self.assertFalse(cold['cache_hit'])
                     self.assertTrue(warm['cache_hit'])

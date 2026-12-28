@@ -5,7 +5,7 @@ SYMBOL_SUFFIX = "__teapot__"
 # The names of the symbols Teapot generates, which the input must not use: it
 # finds its symbols and refers to them by these names. Whole programs are
 # refused in TeapotPipeline (teapot/preprocess/runtime_names.py), components in
-# their driver (teapot/components/driver.py), by the
+# their driver (teapot/components/rewrite.py), by the
 # same rule (is_generated_name).
 GENERATED_NAME_INFIXES = (
     SYMBOL_SUFFIX,                # labels, copies, section and guard bounds, reference aliases

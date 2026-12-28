@@ -1,8 +1,8 @@
 """Thread-local variables: the layout of the program's block, and private variables of libraries that become a part of it."""
 import hashlib
 
-import gtirb
 from elftools.elf.relocation import RelocationSection
+import gtirb
 
 from teapot.components.common import content_key, reject
 

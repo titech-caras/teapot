@@ -162,7 +162,7 @@ class ExecutableTlsTests(unittest.TestCase):
 
 class MixedArchiveTlsTests(unittest.TestCase):
     def check_link(self, cc, isa, ld, initialized):
-        from teapot.components.driver import component_layout
+        from teapot.components.layout import component_layout
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
