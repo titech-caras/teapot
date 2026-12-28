@@ -53,8 +53,7 @@ def replay(arch, kind="text"):
     if kind == "text":
         return RISCV64TextDiftPropagationLLVMPass(*args, arch, **kwargs)
     return transient_replay_pass(
-        arch, *args, **kwargs, immediate=(kind == "eager"),
-        shadow_mapping_enforcement=(kind == "enforcing"))
+        arch, *args, **kwargs, immediate=(kind == "eager"))
 
 
 def conditional_zero(mnemonic, rd, rs1, rs2):
@@ -85,10 +84,10 @@ def build_effect(dift, inst):
         block, inst, 0, regs_read, regs_write,
         scratch_plan=dift._plan_scratch_registers(2), **options)
     body = "\n".join(dift.llvm_ir)
-    if getattr(dift, "shadow_mapping_enforcement", False):
+    if hasattr(dift, "_rebuild_replay_body"):
         rebuilt = dift._rebuild_replay_body(dift.effects)
         if body != rebuilt:
-            raise AssertionError("enforcing rebuild changed czero's captured-value rule")
+            raise AssertionError("the rebuilt body changed czero's captured-value rule")
         body = rebuilt
     parsed = optimized(dift, dift._format_llvm_ir(
         body, target_triple=dift.target_triple))

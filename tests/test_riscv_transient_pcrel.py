@@ -342,7 +342,7 @@ exercise_spill:
                  '-DCMAKE_C_COMPILER='+cc, '-DCMAKE_ASM_COMPILER='+cc,
                  '-DCHECKPOINT_ARCH=riscv64', '-DTEAPOT_DIFT_LAYOUT=riscv64-sv39',
                  '-DTEAPOT_ENABLE_COVERAGE=OFF', '-DTEAPOT_BUILD_NESTED_RUNTIME=OFF',
-                 '-DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON', '-DTEAPOT_ENABLE_DIFT_RUNTIME=OFF',
+                 '-DTEAPOT_ENABLE_DIFT_RUNTIME=OFF',
                  '-DBUILD_TESTING=OFF'])
             run(['cmake', '--build', runtime, '--target', 'checkpoint', '--parallel', '2'])
             run(['ddisasm', root/'original', '--ir', root/'lift.gtirb', '-j', '1'])

@@ -97,9 +97,11 @@ class RiscvPureProfileTests(unittest.TestCase):
     def contract(self, edit=None):
         def change(data):
             data['abi'].update(PURE_ABI)
+            data['capabilities'].update(riscv64_float_state=False)
+            data['capability_bits'] &= ~capability_bits({'riscv64_float_state'})
             if edit:
                 edit(data)
-        return load_runtime_contract(edited_contract(self.root, 'riscv64-nofp', change))
+        return load_runtime_contract(edited_contract(self.root, 'riscv64', change))
 
     def input(self):
         module, interval, _ = module_fixture()
@@ -126,8 +128,8 @@ class RiscvPureProfileTests(unittest.TestCase):
     def test_only_a_pure_runtime_does_without_float_state(self):
         module, _ = self.input(); arch = get_arch(module); abi = arch.register_abi(_ABIS)
         options = InstrumentationOptions()
-        with self.assertRaisesRegex(RuntimeContractError, 'floating-point'):
-            runtime_contract('riscv64-nofp').check(arch, abi, options)
+        bits, _ = runtime_contract('riscv64').check(arch, abi, options)
+        self.assertTrue(bits & capability_bits({'riscv64_float_state'}))
         contract = self.contract()
         self.assertEqual(contract.riscv_profile, PURE)
         bits, _ = contract.check(arch, abi, options)

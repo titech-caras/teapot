@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 
 from teapot.arch import AArch64Architecture, RISCV64Architecture, X64Architecture
-from teapot.arch.aarch64.bti import AArch64BTIArchitecture
+from teapot.arch.aarch64.bti_pac import AArch64BTIPACArchitecture
 
 
 class MainEnvpTests(unittest.TestCase):
@@ -32,9 +32,9 @@ class MainEnvpTests(unittest.TestCase):
             {patch}
             {jump}
             .global libcheckpoint_enable
-            .global libcheckpoint_enable_aarch64_bti
+            .global libcheckpoint_enable_aarch64_bti_pac
         libcheckpoint_enable:
-        libcheckpoint_enable_aarch64_bti:
+        libcheckpoint_enable_aarch64_bti_pac:
             {clobber}
             .section .note.GNU-stack,""
         """
@@ -66,7 +66,7 @@ class MainEnvpTests(unittest.TestCase):
                     ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"])
 
     def test_aarch64_bti_init(self):
-        self._check(AArch64BTIArchitecture(), "aarch64-linux-gnu-gcc",
+        self._check(AArch64BTIPACArchitecture(), "aarch64-linux-gnu-gcc",
                     ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"])
 
     def test_riscv64(self):

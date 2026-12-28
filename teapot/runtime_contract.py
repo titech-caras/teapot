@@ -60,17 +60,10 @@ from teapot.riscv_profile import DEFAULT, PURE, PURE_ABI
 
 SCHEMA = "libcheckpoint-runtime-contract"
 
-# Capability names in the bit order of runtime_contract.h.
-CAPABILITIES = ("nested", "aarch64_bti_pac", "dift_runtime", "x64_vector_full", "coverage",
-                "riscv64_float_state", "x64_vector_sse", "x64_vector_avx", "fault_training", "fault_publishing",
-                "shadow_mapping_enforcement", "hashed_nested", "fault_continue", "transient_store_guard")
-# A compatible pre-enforcement v2 contract remains eager. These facts are
-# required only when the new mode key is present; all fault ABI checks remain.
-SHADOW_MAPPING_ABI = {"shadow_registry.capacity": 64, "shadow_registry.entry_size": 24,
-                      "shadow_registry.start_offset": 0, "shadow_registry.end_offset": 8,
-                      "shadow_registry.rw_offset": 16, "memlog.capacity": 1048576,
-                      # runtime_contract.h: which side labels library calls. An older runtime lacks the field.
-                      "dift.library_label_rules": 2}
+# The bits of runtime_contract.h. 3, 6 and 7 belonged to capabilities that are gone.
+CAPABILITIES = {"nested": 0, "aarch64_bti_pac": 1, "dift_runtime": 2, "coverage": 4, "riscv64_float_state": 5,
+                "fault_training": 8, "fault_publishing": 9, "shadow_mapping_enforcement": 10, "hashed_nested": 11,
+                "fault_continue": 12, "transient_store_guard": 13}
 # Facts the runtime's build options choose; check() validates them against the
 # rewrite's options instead of a fixed value. The application ranges are the
 # runtime's (Teapot emits none of them) but belong to the fingerprint: the
@@ -80,7 +73,7 @@ SHADOW_MAPPING_ABI = {"shadow_registry.capacity": 64, "shadow_registry.entry_siz
 # exactly such a runtime (RuntimeContract.emits_coverage).
 _DIFT_RANGE_SLOTS = 5
 _CONFIGURED = ("isa", "dift.layout", "dift.xor_mask", "dift.asan_shadow_offset", "tag_storage",
-               "coverage", "fault_training", "fault_publishing", "shadow_mapping_enforcement", "dift.app_range_count",
+               "coverage", "fault_training", "fault_publishing", "dift.app_range_count",
                *(f"dift.app_range{index}.{end}" for index in range(_DIFT_RANGE_SLOTS)
                  for end in ("start", "end")))
 
@@ -112,7 +105,7 @@ def contract_anchor(version: int, fingerprint: str) -> str:
 
 
 def capability_bits(names) -> int:
-    return sum(1 << CAPABILITIES.index(name) for name in names)
+    return sum(1 << CAPABILITIES[name] for name in names)
 
 
 @dataclass(frozen=True)
@@ -155,10 +148,6 @@ class RuntimeContract:
         part of its fingerprint; nothing at run time changes it.
         """
         return bool(self.abi["coverage"])
-
-    @property
-    def shadow_mapping_enforcement(self) -> bool:
-        return bool(self.abi.get("shadow_mapping_enforcement", 0))
 
     def emits_coverage(self, options) -> bool:
         """Whether a rewrite with ``options`` for this runtime pushes coverage guards.
@@ -206,8 +195,6 @@ class RuntimeContract:
         pure = self.riscv_profile == PURE
         if pure:
             expected.update(PURE_ABI)
-        if "shadow_mapping_enforcement" in self.abi:
-            expected.update(SHADOW_MAPPING_ABI)
         expected.update({key: self.abi[key] for key in _CONFIGURED if key in self.abi})
         problems = []
         for key in sorted(set(expected) | set(self.abi)):
@@ -218,9 +205,7 @@ class RuntimeContract:
             elif self.abi[key] != expected[key]:
                 problems.append(f"abi.{key}: runtime {self.abi[key]!r}, Teapot emits {expected[key]!r}")
 
-        required = set()
-        if self.shadow_mapping_enforcement:
-            required.add("shadow_mapping_enforcement")
+        required = {"shadow_mapping_enforcement"}
         if options.enable_fault_training:
             required.add("fault_training")
         if options.enable_fault_publishing:
@@ -246,7 +231,6 @@ class RuntimeContract:
         if self.emits_coverage(options):
             required.add("coverage")
         remedies = {
-            "shadow_mapping_enforcement": "unchanged-tag elision needs -DTEAPOT_SHADOW_MAPPING_ENFORCEMENT=ON",
             "fault_training": "adaptive prechecks need -DTEAPOT_ENABLE_FAULT_TRAINING=ON",
             "fault_publishing": "adaptive prechecks need -DTEAPOT_ENABLE_FAULT_PUBLISHING=ON and fault training",
             "coverage": ("the module pushes speculative coverage guards, which only a runtime built "
@@ -254,15 +238,9 @@ class RuntimeContract:
             "aarch64_bti_pac": "the BTI+PAC mode needs a runtime built with -DTEAPOT_EXPERIMENTAL_AARCH64_BTI=ON",
             "dift_runtime": ("DIFT and the port-contention policies read the DIFT shadow, which a runtime "
                              "built with -DTEAPOT_ENABLE_DIFT_RUNTIME=OFF does not map"),
-            "riscv64_float_state": ("a rollback would not restore the floating-point registers and FCSR; "
-                                    "build the runtime with -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON"),
-            "fault_continue": ("the module carries a fault-continue table; build the runtime with "
-                               "-DTEAPOT_ENABLE_FAULT_CONTINUE=ON"),
-            "transient_store_guard": ("the module guards transient stores against runtime metadata; build the "
-                                      "runtime with -DTEAPOT_ENABLE_TRANSIENT_STORE_GUARD=ON"),
         }
         for capability in sorted(required - self.capabilities):
-            problems.append(f"capability {capability}: {remedies[capability]}")
+            problems.append(f"capability {capability}: {remedies.get(capability, 'every runtime for this Teapot has it')}")
         if problems:
             raise RuntimeContractError(
                 f"the runtime in {self.path} does not match this rewrite:\n  " + "\n  ".join(problems))
@@ -287,11 +265,20 @@ def expected_abi(arch, abi) -> dict:
         "fault_windows.version": 3 if arch.name == "x64" else 4,
         "fault_windows.entry_size": 128,
         "fault_windows.low_policy": 1,
+        "shadow_mapping_enforcement": 1,
+        "shadow_registry.capacity": 64,
+        "shadow_registry.entry_size": 24,
+        "shadow_registry.start_offset": 0,
+        "shadow_registry.end_offset": 8,
+        "shadow_registry.rw_offset": 16,
+        # Which side labels library calls, by the numbers of runtime_contract.h.
+        "dift.library_label_rules": 2,
         "word_size": 8,
         "little_endian": 1,
         "scratchpad.size": SCRATCHPAD_SIZE,
         "scratchpad.alignment": SCRATCHPAD_ALIGNMENT,
         "scratchpad.first_spill": SCRATCHPAD_FIRST_SPILL_OFFSET,
+        "memlog.capacity": 1048576,
         "memlog.entry_size": MEMORY_HISTORY_ENTRY_SIZE,
         "memlog.addr_offset": MEMORY_HISTORY_ADDR_OFFSET,
         "memlog.data_offset": MEMORY_HISTORY_DATA_OFFSET,
@@ -436,15 +423,10 @@ def load_runtime_contract(path) -> RuntimeContract:
     anchor = contract_anchor(version, fingerprint) + ("_hashed" if data["capabilities"].get("hashed_nested") else "")
     _require(data.get("anchor", anchor) == anchor,
              path, "the anchor symbol does not match the fingerprint")
-    names = set(CAPABILITIES[:11] if "shadow_mapping_enforcement" in abi else CAPABILITIES[:10])
-    if "hashed_nested" in data["capabilities"]:
-        names.add("hashed_nested")
-    optional = {"fault_continue", "transient_store_guard"}
-    unknown = set(data["capabilities"]) - set(CAPABILITIES)
-    extra = set(data["capabilities"]) - names - optional
-    missing = names - set(data["capabilities"])
-    _require(not unknown and not extra and not missing, path,
-             "unknown or missing capabilities: " + ", ".join(sorted(unknown | extra | missing)))
+    # Only the nested archive's file has hashed_nested.
+    unknown = (set(CAPABILITIES) ^ set(data["capabilities"])) - {"hashed_nested"}
+    _require(not unknown, path, f"unknown or missing capabilities: {', '.join(sorted(unknown))}. "
+                                "Use the Teapot and libcheckpoint versions pinned together")
     capabilities = frozenset(name for name, present in data["capabilities"].items() if present is True)
     if "nested_density_max" in data["runtime"]:
         _require("hashed_nested" in capabilities and data["runtime"]["nested_density_max"] in range(4), path,
@@ -456,11 +438,6 @@ def load_runtime_contract(path) -> RuntimeContract:
     # Both come from the archive's COVERAGE switch.
     _require(("coverage" in capabilities) == bool(abi["coverage"]), path,
              "the coverage capability disagrees with ABI field coverage")
-    if "shadow_mapping_enforcement" in abi:
-        _require(type(abi["shadow_mapping_enforcement"]) is int and abi["shadow_mapping_enforcement"] in (0, 1),
-                 path, "malformed ABI field shadow_mapping_enforcement (0 or 1)")
-        _require(("shadow_mapping_enforcement" in capabilities) == bool(abi["shadow_mapping_enforcement"]),
-                 path, "shadow mapping capability disagrees with ABI field shadow_mapping_enforcement")
     return RuntimeContract(
         path=str(path), archive=data["archive"], version=version, fingerprint=fingerprint,
         abi=MappingProxyType(dict(abi)), capabilities=capabilities,

@@ -1,4 +1,4 @@
-"""Opt-in, page-isolated BTI experiment; the ordinary architecture is unchanged.
+"""The BTI part of --target-identification aarch64-bti-pac (bti_pac.py), page-isolated.
 
 The runtime validates every possible aligned normal-text landing before it
 enables this path. Range checks remain, RET uses both marker words, and all
@@ -12,18 +12,6 @@ from teapot.arch.aarch64.architecture import AArch64Architecture
 class AArch64BTIArchitecture(AArch64Architecture):
     MAGIC_WORDS = (0xd50324df, AArch64Architecture.MAGIC_WORDS[1])  # bti jc + magic
     uses_bti_landing_checks = True
-
-    def checkpoint_lib_symbols(self):
-        return super().checkpoint_lib_symbols() + ["libcheckpoint_enable_aarch64_bti"]
-
-    def init_library_patch(self):
-        return self.constraints()(lambda ctx: """
-            stp x0, x1, [sp, #-32]!
-            stp x2, x30, [sp, #16]
-            bl libcheckpoint_enable_aarch64_bti
-            ldp x2, x30, [sp, #16]
-            ldp x0, x1, [sp], #32
-        """)
 
     def native_hint_passes(self, decoder):
         from teapot.passes.preprocessing.normalize_original_pac_bti_pass import (

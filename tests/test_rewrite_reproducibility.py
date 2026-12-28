@@ -104,7 +104,9 @@ class RewriteReproducibilityTests(unittest.TestCase):
                 code = assembler.finalize().text_section.data
                 block.byte_interval.contents = code
                 block.byte_interval.size = block.size = len(code)
-                for name in ("scratchpad", "dift_reg_tags", "dift_reg_queued_tags", "dift_reg_queue_pending", "old_rsp", "memory_history_top"):
+                for name in ("scratchpad", "dift_reg_tags", "dift_reg_queued_tags", "dift_reg_queue_pending", "old_rsp", "memory_history_top",
+                             "memory_history", "teapot_shadow_registry", "teapot_shadow_registry_count",
+                             "teapot_shadow_mapping_ready"):
                     gtirb.Symbol(name=name, payload=gtirb.ProxyBlock(module=module), module=module)
                 manager = LiveRegisterManager(module, abi)
                 for index, inst in enumerate(manager.decoder.get_instructions(block)):

@@ -1,4 +1,4 @@
-"""An enforcing replay keeps every eager-selected prefix and flush boundary."""
+"""The replay is priced without the test for unchanged labels; the body that is emitted has it."""
 from unittest.mock import patch
 import unittest
 
@@ -41,7 +41,7 @@ def register_names(registers):
 
 
 class ElisionSchedulingTests(unittest.TestCase):
-    def run_case(self, case, pressure, enforcing, *, immediate=False, pairs=False):
+    def run_case(self, case, pressure, *, immediate=False, pairs=False):
         kind, isa, policy_kind, directive, body = case
         arch = kind()
         if pairs and arch.name == 'aarch64':
@@ -68,8 +68,7 @@ class ElisionSchedulingTests(unittest.TestCase):
             module.aux_data['liveRegisterSets'].data[gtirb.Offset(block, inst.address-block.address)] = masks[pressure]
         memory = policy_kind(manager, block.section, manager.decoder, arch, dift_layout=fixture_layout(arch.name))
         replay = transient_replay_pass(arch, manager, block.section, manager.decoder,
-            memory_policy=memory, dift_layout=fixture_layout(arch.name),
-            shadow_mapping_enforcement=enforcing, immediate=immediate)
+            memory_policy=memory, dift_layout=fixture_layout(arch.name), immediate=immediate)
         selected, emitted, rebuilt = [], [], []
         original_select = replay._select_replay
         original_emit = replay._emit_replay
@@ -115,25 +114,19 @@ class ElisionSchedulingTests(unittest.TestCase):
                 patch.object(replay, '_emit_replay', side_effect=emit):
             passes.run(ir)
         self.assertEqual(len(selected), len(emitted))
-        self.assertEqual(len(rebuilt), len(selected) if enforcing else 0)
-        if enforcing:
-            self.assertTrue(any('@teapot_shadow_registry' in body for body in rebuilt))
-        return selected, emitted
+        self.assertEqual(len(rebuilt), len(selected))
+        self.assertTrue(any('@teapot_shadow_registry' in body for body in rebuilt))
 
-    def test_same_boundaries_prefixes_flushes_and_actual_allocation(self):
+    def test_pricing_changes_nothing_and_the_body_uses_the_recorded_captures(self):
         for case in CASES:
             for pressure in ('all-live', 'all-dead', 'isolated-dead', 'changing-pressure'):
                 with self.subTest(arch=case[0]().name, pressure=pressure):
-                    eager, _ = self.run_case(case, pressure, False)
-                    enforcing, _ = self.run_case(case, pressure, True)
-                    self.assertEqual(eager, enforcing)
+                    self.run_case(case, pressure)
 
-    def test_immediate_and_pair_capture_rebuilds_keep_boundaries(self):
+    def test_immediate_updates_and_pairs(self):
         for case in CASES:
             with self.subTest(arch=case[0]().name):
-                eager, _ = self.run_case(case, 'all-live', False, immediate=True, pairs=True)
-                enforcing, _ = self.run_case(case, 'all-live', True, immediate=True, pairs=True)
-                self.assertEqual(eager, enforcing)
+                self.run_case(case, 'all-live', immediate=True, pairs=True)
 
 
 if __name__ == '__main__':

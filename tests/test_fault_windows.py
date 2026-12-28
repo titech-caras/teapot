@@ -515,7 +515,6 @@ static const struct libcheckpoint_contract_record record={
     .anchor=LIBCHECKPOINT_CONTRACT_ANCHOR,.fault_sites=&__start_teapot_fault_sites};
 extern memory_history_t *memory_history_top;
 extern uintptr_t checkpoint_target_metadata[];
-extern uint64_t max_checkpoints;
 extern void poison_protected_zone(void);
 extern int checkpoint_rollback_probe(void);
 extern void report_before_check(void);
@@ -557,7 +556,7 @@ int main(int argc,char **argv) {
     checkpoint_target_metadata[CHECKPOINT_TARGET_FIXED_REG1_SOURCE/8]=UINTPTR_MAX;
     libcheckpoint_enabled=true;setup_signal_handler();poison_protected_zone();
     for (unsigned iteration=0;iteration<4;iteration++) {
-        branch_site=(struct teapot_nested_site){0};max_checkpoints=MAX_CHECKPOINTS;step=0;
+        branch_site=(struct teapot_nested_site){0};step=0;
         assert(checkpoint_cnt==0 && word==0x5555);
         assert(checkpoint_rollback_probe()==1);
         assert(checkpoint_cnt==0 && word==0x5555 && !in_restore_memlog);

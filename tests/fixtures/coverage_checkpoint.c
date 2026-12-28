@@ -17,7 +17,6 @@
 #include <sys/mman.h>
 #include "checkpoint.h"
 
-extern uint64_t max_checkpoints;
 extern memory_history_t *memory_history_top;
 extern uint32_t *guard_list_top;
 /* The guard section of the probes' module, three guards (the generated assembly). */
@@ -127,7 +126,6 @@ int main(void) {
         event_count = normal_events = 0;
         expected_direction = i % 2;
         checkpoint_cnt = 0;
-        max_checkpoints = MAX_CHECKPOINTS;
         instruction_cnt = 0;
         memory_history_top = memory_history;
         guard_list_top = guard_list;

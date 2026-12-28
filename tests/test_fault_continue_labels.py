@@ -416,8 +416,7 @@ class LabelOrderTests(unittest.TestCase):
             (root / "harness.c").write_text(HARNESS)
             mask = contract.dift_layout().xor_mask
             run(compiler, "-std=gnu11", "-O1", "-static", "-no-pie", "-fno-stack-protector", "-w", f"-DBAD_ID={bad}",
-                f"-DDIFT_XOR_MASK={mask:#x}ULL", "-DTEAPOT_SHADOW_MAPPING_ENFORCEMENT=1",
-                "-DTEAPOT_X64_VECTOR_MODE=0", "-DENABLE_FAULT_CONTINUE", f"-I{RUNTIME / 'include'}", "-I.",
+                f"-DDIFT_XOR_MASK={mask:#x}ULL", f"-I{RUNTIME / 'include'}", "-I.",
                 "harness.c", "symbols.c", str(RUNTIME / "src/fault_continue.c"), "out.o", "-o", "check")
             # QEMU returns from a signal with the SVE record's vectors, Linux with the FPSIMD record's,
             # which the handler writes: take a CPU without SVE.

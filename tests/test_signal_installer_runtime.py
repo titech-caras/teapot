@@ -39,7 +39,7 @@ class SignalInstallerRuntimeTests(unittest.TestCase):
                             '-DCMAKE_ASM_COMPILER=riscv64-linux-gnu-gcc',
                             '-DCMAKE_C_FLAGS=-march=rv64gc -mabi=lp64d',
                             '-DCMAKE_ASM_FLAGS=-march=rv64gc -mabi=lp64d',
-                            '-DTEAPOT_DIFT_LAYOUT=riscv64-sv39', '-DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON',
+                            '-DTEAPOT_DIFT_LAYOUT=riscv64-sv39',
                             '-DCMAKE_CROSSCOMPILING_EMULATOR=qemu-riscv64;-L;/usr/riscv64-linux-gnu']
                 nm = 'riscv64-linux-gnu-nm'
             self.run_checked(command)

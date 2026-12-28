@@ -11,7 +11,7 @@ from teapot.configs.blacklist import DIFT_WRAPPER_FUNCTIONS, MAPPING_WRAPPER_FUN
 
 class DiftExtCallVersionTests(unittest.TestCase):
     def test_mapping_import_identities_cover_data_and_constructor_references(self):
-        for enabled in (False, True):
+        for wrap_dift in (False, True):
             for proxy in (False, True):
                 module = gtirb.Module(name="mapping-imports")
                 text = gtirb.Section(name=".text", module=module)
@@ -24,13 +24,13 @@ class DiftExtCallVersionTests(unittest.TestCase):
                 _auxdata.elf_symbol_versions.set(module, ({}, {}, versions))
                 for i, symbol in enumerate(imports):
                     interval.symbolic_expressions[i*8] = gtirb.SymAddrConst(0, symbol)
-                transform = DiftExtCallPass(text, None, wrap_dift_calls=False, enforce_mappings=enabled)
+                transform = DiftExtCallPass(text, None, wrap_dift_calls=wrap_dift)
                 transform.begin_module(module, [], None)  # no direct-call/CFG traversal
                 transform.end_module(module, [])
                 for i, (name, symbol) in enumerate(zip(MAPPING_WRAPPER_FUNCTIONS, imports)):
                     self.assertIs(interval.symbolic_expressions[i*8].symbol, symbol)
-                    self.assertEqual(symbol.name, MAPPING_WRAPPER_FUNCTIONS[name] if enabled else name)
-                    self.assertEqual(symbol in versions, not enabled)
+                    self.assertEqual(symbol.name, MAPPING_WRAPPER_FUNCTIONS[name])
+                    self.assertNotIn(symbol, versions)
 
     def test_mapping_definitions_common_and_unrelated_vm_imports_are_unchanged(self):
         module = gtirb.Module(name="mapping-definitions")
@@ -42,7 +42,7 @@ class DiftExtCallVersionTests(unittest.TestCase):
         unrelated = [gtirb.Symbol(name=name, payload=gtirb.ProxyBlock(module=module), module=module)
                      for name in unrelated_names]
         _auxdata.elf_symbol_info.set(module, {common: (8, "OBJECT", "GLOBAL", "DEFAULT", 0xfff2)})
-        transform = DiftExtCallPass(text, None, enforce_mappings=True)
+        transform = DiftExtCallPass(text, None)
         transform.begin_module(module, [], None)
         transform.symbols_to_rename.update((defined, common, *unrelated))
         transform.end_module(module, [])

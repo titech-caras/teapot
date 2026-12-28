@@ -11,6 +11,7 @@ import unittest
 from teapot.arch import X64Architecture, AArch64Architecture, RISCV64Architecture
 from tag_store_diagnostic import COUNTERS, FIELDS, WIDTHS, counting_replay
 from llvm_support import optimized
+from tag_elision_support import EMPTY_REGISTRY
 
 
 class TagStoreDiagnosticTests(unittest.TestCase):
@@ -47,7 +48,7 @@ class TagStoreDiagnosticTests(unittest.TestCase):
                 self.assertEqual(sum('load volatile i64' in line and '!alias.scope !0' in line
                                      for line in raw.splitlines()), 1)
                 source = SOURCE.replace('@COUNTERS@', str(COUNTERS))
-                (root/'fixture.c').write_text(source)
+                (root/'fixture.c').write_text(source + EMPTY_REGISTRY)
                 cc = 'gcc' if arch.name == 'x64' else arch.name + '-linux-gnu-gcc'
                 self.assertIsNotNone(shutil.which(cc), cc)
                 flags = ['-march=rv64gc', '-mabi=lp64d', '-Wl,--no-relax'] if arch.name == 'riscv64' else []

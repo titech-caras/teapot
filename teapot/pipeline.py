@@ -156,9 +156,6 @@ class InstrumentationOptions:
 def runtime_imports(arch, runtime_contract, options=None):
     """The runtime names Teapot's code refers to, which ImportSymbolsPass imports."""
     symbols = [*arch.checkpoint_lib_symbols(), runtime_contract.anchor]
-    if runtime_contract.shadow_mapping_enforcement:
-        symbols += ["teapot_shadow_registry", "teapot_shadow_registry_count",
-                    "teapot_shadow_mapping_ready", "teapot_shadow_register_owned", "memory_history"]
     if options is not None and options.enable_transient_store_guard:
         from teapot.passes.transient.gadget_policy.store import GUARD_SYMBOLS
         symbols += [*GUARD_SYMBOLS, "restore_checkpoint_SIGSEGV"]
@@ -169,7 +166,7 @@ def runtime_names(arch, runtime_contract, options):
     """Every name by which the rewritten program refers to the runtime, which the program must not use: the
     imports and the wrappers DiftExtCallPass redirects external calls to."""
     return [*runtime_imports(arch, runtime_contract, options),
-            *wrapper_destinations(options.enable_dift, runtime_contract.shadow_mapping_enforcement).values()]
+            *wrapper_destinations(options.enable_dift).values()]
 
 
 def refuse_reserved_names(ir: gtirb.IR, options: "InstrumentationOptions", runtime_contract,
@@ -834,7 +831,6 @@ class TeapotPipeline:
         pass_manager.add(DiftExtCallPass(
             self.text_section, self.decoder,
             wrap_dift_calls=self.options.enable_dift,
-            enforce_mappings=self.runtime_contract.shadow_mapping_enforcement,
             linked_function_symbols=(self.linked_component.linked_function_symbols
                                      if self.linked_component else ())))
         self._run_pass_manager(pass_manager, "dift-ext-calls")
@@ -942,7 +938,6 @@ class TeapotPipeline:
                 self.arch, self.reg_manager, self.transient_section, self.decoder,
                 dift_layout=self.dift_layout, insert_memlog=self.options.enable_memlog,
                 memory_policy=memory_policy, port_policy=port_policy, extra_policies=extra_policies,
-                shadow_mapping_enforcement=self.runtime_contract.shadow_mapping_enforcement,
                 immediate=not self.options.lazy_transient_dift)
             if self.options.enable_fault_continue:
                 replay.fault_continue_slots = self.fault_continue_slots

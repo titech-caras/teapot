@@ -1,8 +1,4 @@
-"""Archived pre-enforcement runtime contracts, retained for eager fallback.
-
-test_runtime_contract.py validates the current runtime's exact ABI extension
-of these legacy fixtures and separately tests enforcing/capability=0 modes.
-"""
+"""Contract files of runtimes for the tests; test_runtime_contract.py compares them with libcheckpoint/."""
 from pathlib import Path
 
 from teapot.runtime_contract import load_runtime_contract
@@ -13,10 +9,8 @@ _DEFAULT_RUNTIME = {"x64": "x64", "aarch64": "aarch64", "riscv64": "riscv64"}
 
 
 def fixture_contract_path(name: str, *, nested: bool = False) -> Path:
-    """A fixture runtime's contract file: x64, aarch64, aarch64-bti, aarch64-mte, riscv64 (with
-    the FP state, which RISC-V rewrites with checkpoints need) or riscv64-nofp (without it); and
-    x64-coverage, aarch64-coverage and riscv64-coverage, the default ones built for a fuzzer
-    (-DTEAPOT_ENABLE_COVERAGE=ON)."""
+    """A fixture runtime's contract file: x64, aarch64, aarch64-bti, aarch64-mte or riscv64; and x64-coverage,
+    aarch64-coverage and riscv64-coverage, built for a fuzzer (-DTEAPOT_ENABLE_COVERAGE=ON)."""
     return FIXTURES / f"{name}{'-nested' if nested else ''}.contract.json"
 
 

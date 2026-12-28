@@ -8,7 +8,11 @@ The GTIRB file has no live registers, or an older DDisasm wrote it. Disassemble 
 
 **"does not match this rewrite", "capability …"**
 
-The runtime was built with other options than the rewrite needs. The message names the option to change. On RISC-V it is usually `-DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON`.
+The runtime was built with other options than the rewrite needs. The message names the option to change.
+
+**"unknown or missing capabilities"**
+
+The contract file comes from an older or newer runtime than this Teapot is made for. Build the `libcheckpoint` that Teapot's checkout contains, and link the program with it.
 
 **The rewrite seems to hang at `InsertCheckpointsPass` 100 %**
 

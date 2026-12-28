@@ -16,7 +16,6 @@
 #include "nested_policy.h"
 #include "signal_handler.h"
 
-extern uint64_t max_checkpoints;
 extern memory_history_t *memory_history_top;
 extern uint32_t *guard_list_top;
 uint32_t __guard_start__teapot__[1], __guard_end__teapot__[1];
@@ -51,7 +50,6 @@ static void run(probe_fn probe) {
     memset(snapshots, 0xee, sizeof snapshots);
     memset(entries, 0xee, sizeof entries);
     checkpoint_cnt = 1;
-    max_checkpoints = MAX_CHECKPOINTS;
     instruction_cnt = 0;
     memory_history_top = memory_history;
     guard_list_top = guard_list;

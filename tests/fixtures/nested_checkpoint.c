@@ -5,7 +5,6 @@
 #include <sys/mman.h>
 #include "checkpoint.h"
 
-extern uint64_t max_checkpoints;
 extern memory_history_t *memory_history_top;
 extern uint32_t *guard_list_top;
 uint32_t __guard_start__teapot__[1], __guard_end__teapot__[1];
@@ -74,7 +73,6 @@ int main(void) {
         visits = 0;
         expected_direction = i % 2;
         checkpoint_cnt = 0;
-        max_checkpoints = MAX_CHECKPOINTS;
         instruction_cnt = 17;
         memory_history_top = memory_history;
         guard_list_top = guard_list;

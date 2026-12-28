@@ -3,6 +3,7 @@ import json
 from contextlib import redirect_stderr
 from dataclasses import replace
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -19,7 +20,7 @@ from teapot.preprocess.contract_record import (
     ANCHOR_OFFSET, NOTE_OWNER, NOTE_SECTION, NOTE_TYPE_RECORD, RECORD_AUX_DATA, RECORD_HEADER_SIZE,
     RECORD_KIND_MODULE, RECORD_MAGIC, RECORD_SECTION, add_contract_record)
 from teapot.runtime_contract import (
-    RuntimeContractError, SHADOW_MAPPING_ABI, abi_fingerprint, capability_bits, contract_anchor, load_runtime_contract)
+    CAPABILITIES, RuntimeContractError, abi_fingerprint, capability_bits, contract_anchor, load_runtime_contract)
 from runtime_contract_support import FIXTURES, fixture_contract, fixture_contract_path, runtime_contract
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,87 +44,52 @@ def edited_contract(directory, name, edit, *, refingerprint=True):
     return path
 
 
-def with_shadow_enforcement(data, mode):
-    data["abi"].update(SHADOW_MAPPING_ABI, shadow_mapping_enforcement=mode)
-    data["capabilities"].update(shadow_mapping_enforcement=bool(mode))
-    data["capability_bits"] = capability_bits(name for name, enabled in data["capabilities"].items() if enabled)
-
-
 class RuntimeContractLoadTests(unittest.TestCase):
-    def test_enforcement_preserves_fault_modes_and_only_current_v2_fallback(self):
+    def test_capability_bits_are_those_of_the_runtime(self):
+        header = (ROOT / "libcheckpoint/include/runtime_contract.h")
+        if not header.is_file():
+            self.skipTest("requires the libcheckpoint checkout")
+        bits = dict(re.findall(r"^#define LIBCHECKPOINT_CAPABILITY_(\w+) +(0x[0-9a-f]+)", header.read_text(), re.M))
+        self.assertEqual({name.lower(): int(value, 16) for name, value in bits.items()},
+                         {name: 1 << bit for name, bit in CAPABILITIES.items()})
+
+    def test_fault_modes(self):
         with tempfile.TemporaryDirectory() as directory:
             for name in ("x64", "aarch64", "riscv64"):
                 arch, abi = arch_and_abi(name)
-                for mode in (None, 0, 1):
-                    for training, publishing in ((0, 0), (1, 0), (1, 1)):
-                        def combined(data):
-                            data["abi"].update(fault_training=training, fault_publishing=publishing)
-                            data["capabilities"].update(fault_training=bool(training), fault_publishing=bool(publishing))
-                            if mode is not None:
-                                with_shadow_enforcement(data, mode)
-                            data["capability_bits"] = capability_bits(
-                                key for key, present in data["capabilities"].items() if present)
-                        with self.subTest(isa=name, mode=mode, training=training, publishing=publishing):
-                            contract = load_runtime_contract(edited_contract(directory, name, combined))
-                            self.assertEqual(len(contract.capabilities & {"fault_training", "fault_publishing"}),
-                                             training + publishing)
-                            bits, _ = contract.check(arch, abi, InstrumentationOptions(
-                                enable_fault_training=bool(training), enable_fault_publishing=bool(publishing)))
-                            self.assertEqual(bits & 0x700, (training << 8) | (publishing << 9) | (bool(mode) << 10))
-                for change in (
-                    lambda data: data["abi"].update({"fault_windows.version": 0}),
-                    lambda data: data["abi"].update({"fault_sites.header_size": 0}),
-                    lambda data: data["abi"].update({"shadow_registry.capacity": 64}),
-                ):
-                    with self.subTest(isa=name, malformed=True):
-                        contract = load_runtime_contract(edited_contract(directory, name, change))
-                        with self.assertRaises(RuntimeContractError):
-                            contract.check(arch, abi, InstrumentationOptions())
+                for training, publishing in ((0, 0), (1, 0), (1, 1)):
+                    def combined(data):
+                        data["abi"].update(fault_training=training, fault_publishing=publishing)
+                        data["capabilities"].update(fault_training=bool(training), fault_publishing=bool(publishing))
+                        data["capability_bits"] = capability_bits(
+                            key for key, present in data["capabilities"].items() if present)
+                    with self.subTest(isa=name, training=training, publishing=publishing):
+                        contract = load_runtime_contract(edited_contract(directory, name, combined))
+                        self.assertEqual(len(contract.capabilities & {"fault_training", "fault_publishing"}),
+                                         training + publishing)
+                        bits, _ = contract.check(arch, abi, InstrumentationOptions(
+                            enable_fault_training=bool(training), enable_fault_publishing=bool(publishing)))
+                        self.assertEqual(bits & 0x700, training << 8 | publishing << 9 | 1 << 10)
                 for change in (
                     lambda data: data.update(version=1),
                     lambda data: data["capabilities"].pop("fault_training"),
-                    lambda data: data["capabilities"].update(shadow_mapping_enforcement=False),
                     lambda data: data["abi"].update(fault_publishing=1),
                 ):
                     with self.subTest(isa=name, incompatible=True), self.assertRaises(RuntimeContractError):
                         load_runtime_contract(edited_contract(directory, name, change))
 
-    def test_enforcement_mode_requires_matching_capability_and_complete_abi(self):
+    def test_a_runtime_without_enforced_mappings_is_refused(self):
         arch, abi = arch_and_abi("x64")
-        options = InstrumentationOptions()
-        legacy = fixture_contract("x64")
-        self.assertFalse(legacy.shadow_mapping_enforcement)
+        fields = ("shadow_mapping_enforcement", "shadow_registry.capacity", "shadow_registry.entry_size",
+                  "shadow_registry.start_offset", "shadow_registry.end_offset", "shadow_registry.rw_offset",
+                  "memlog.capacity", "dift.library_label_rules")
         with tempfile.TemporaryDirectory() as directory:
-            modes = []
-            for mode in (0, 1):
-                contract = load_runtime_contract(edited_contract(directory, "x64",
-                    lambda data: with_shadow_enforcement(data, mode)))
-                modes.append(contract)
-                bits, _ = contract.check(arch, abi, options)
-                self.assertEqual(contract.shadow_mapping_enforcement, bool(mode))
-                self.assertEqual(bool(bits & 0x400), bool(mode))
-            self.assertNotEqual(modes[0].fingerprint, modes[1].fingerprint)
-            self.assertNotEqual(legacy.fingerprint, modes[1].fingerprint)
-            for edit in (lambda data: data["abi"].update(shadow_mapping_enforcement=2),
-                         lambda data: data["abi"].update(shadow_mapping_enforcement=0)):
-                def mismatch(data):
-                    with_shadow_enforcement(data, 1)
-                    edit(data)
-                with self.assertRaisesRegex(RuntimeContractError, "shadow_mapping_enforcement"):
-                    load_runtime_contract(edited_contract(directory, "x64", mismatch))
-            for key in SHADOW_MAPPING_ABI:
-                def mismatch(data):
-                    with_shadow_enforcement(data, 1)
-                    data["abi"][key] += 1
-                contract = load_runtime_contract(edited_contract(directory, "x64", mismatch))
-                with self.assertRaisesRegex(RuntimeContractError, key.replace(".", r"\.")):
-                    contract.check(arch, abi, options)
-            def incomplete(data):
-                with_shadow_enforcement(data, 1)
-                data["abi"].pop("shadow_registry.capacity")
-            contract = load_runtime_contract(edited_contract(directory, "x64", incomplete))
-            with self.assertRaisesRegex(RuntimeContractError, "shadow_registry.capacity"):
-                contract.check(arch, abi, options)
+            for key in fields:
+                for change in (lambda data: data["abi"].update({key: data["abi"][key] + 1}),
+                               lambda data: data["abi"].pop(key)):
+                    contract = load_runtime_contract(edited_contract(directory, "x64", change))
+                    with self.subTest(key=key), self.assertRaisesRegex(RuntimeContractError, key.replace(".", r"\.")):
+                        contract.check(arch, abi, InstrumentationOptions())
 
     def test_fixtures_load_with_their_fingerprints(self):
         for path in sorted(FIXTURES.glob("*.contract.json")):
@@ -184,7 +150,7 @@ class RuntimeContractCheckTests(unittest.TestCase):
                     contract = runtime_contract(name, nested=nested)
                     bits, layout = contract.check(arch, abi, options)
                     self.assertEqual(layout.name, contract.abi["dift.layout"])
-                    expected = {"dift_runtime"} | ({"nested", "hashed_nested"} if nested else set())
+                    expected = {"dift_runtime", "shadow_mapping_enforcement"} | ({"nested", "hashed_nested"} if nested else set())
                     expected |= ({"aarch64_bti_pac"} if options.target_identification == "aarch64-bti-pac"
                                  else set())
                     expected |= {"riscv64_float_state"} if isa == "riscv64" else set()
@@ -207,6 +173,8 @@ class RuntimeContractCheckTests(unittest.TestCase):
         self.assertRefused("aarch64", options,
                            r"abi\.target_metadata\.scratch_reg: runtime 56, Teapot emits 24",
                            edit=lambda data: data["abi"].update({"target_metadata.scratch_reg": 56}))
+        self.assertRefused("aarch64", options, r"abi\.aarch64\.shadow_stack\.size: runtime 4194304, Teapot emits 8388608",
+                           edit=lambda data: data["abi"].update({"aarch64.shadow_stack.size": 4194304}))
         self.assertRefused("riscv64", options, r"abi\.dift\.reg\.t0: runtime 6, Teapot emits 5",
                            edit=lambda data: data["abi"].update({"dift.reg.t0": 6}))
         self.assertRefused("x64", options, r"abi\.future\.field: the runtime has 1, which this Teapot does not know",
@@ -227,10 +195,10 @@ class RuntimeContractCheckTests(unittest.TestCase):
         # The x64 and AArch64 port-contention policies read the DIFT shadow without
         # DIFT propagation too; the RISC-V one reads register tags only.
         bits, _ = runtime_contract("x64").check(arch, abi, InstrumentationOptions(enable_dift=False))
-        self.assertEqual(bits, capability_bits({"dift_runtime"}))
+        self.assertEqual(bits, capability_bits({"dift_runtime", "shadow_mapping_enforcement"}))
         riscv, riscv_abi = arch_and_abi("riscv64")
         bits, _ = runtime_contract("riscv64").check(riscv, riscv_abi, InstrumentationOptions(enable_dift=False))
-        self.assertEqual(bits, capability_bits({"riscv64_float_state"}))
+        self.assertEqual(bits, capability_bits({"riscv64_float_state", "shadow_mapping_enforcement"}))
 
     def test_application_range_fields_are_checked_on_load(self):
         cases = (
@@ -251,17 +219,17 @@ class RuntimeContractCheckTests(unittest.TestCase):
 
     def test_riscv_checkpoints_need_the_float_state(self):
         # Without the FP state a rollback leaves the FP registers and FCSR as the
-        # speculative path left them; nothing proves a module free of them.
-        self.assertRefused("riscv64-nofp", InstrumentationOptions(),
-                           "capability riscv64_float_state: a rollback would not restore the floating-point "
-                           "registers and FCSR; build the runtime with -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON",
-                           isa="riscv64")
+        # speculative path left them. Only an lp64-pure runtime does without.
+        def without(data):
+            data["capabilities"].update(riscv64_float_state=False)
+            data["capability_bits"] &= ~capability_bits({"riscv64_float_state"})
+        self.assertRefused("riscv64", InstrumentationOptions(), "capability riscv64_float_state", edit=without)
         riscv, abi = arch_and_abi("riscv64")
-        bits, _ = runtime_contract("riscv64").check(riscv, abi, InstrumentationOptions())
-        self.assertTrue(bits & capability_bits({"riscv64_float_state"}))
-        # Without checkpoints nothing rolls back.
-        bits, _ = runtime_contract("riscv64-nofp").check(riscv, abi, InstrumentationOptions(enable_checkpoints=False))
-        self.assertFalse(bits & capability_bits({"riscv64_float_state"}))
+        needed = capability_bits({"riscv64_float_state"})
+        for checkpoints in (True, False):  # without checkpoints nothing rolls back
+            bits, _ = runtime_contract("riscv64").check(
+                riscv, abi, InstrumentationOptions(enable_checkpoints=checkpoints))
+            self.assertEqual(bits & needed, needed if checkpoints else 0)
 
     def test_application_ranges_are_fingerprinted(self):
         # The ranges come from the runtime and enter the fingerprint, so an archive
@@ -361,7 +329,6 @@ class NestedDensityContractTests(unittest.TestCase):
         from teapot import cmdline
         for arguments, manifest, expected in (
                 (["--nested-density", "0"], "x64", "needs libcheckpoint_nested_hashed.contract.json"),
-                (["--nested-density", "1"], "x64-nested", "maximum of 0"),
                 (["--nested-density", "4"], "x64-nested", "invalid choice"),
         ):
             argv = ["teapot", "missing-input", "output", "--runtime-contract", str(fixture_contract_path(manifest))]
@@ -374,9 +341,7 @@ class NestedDensityContractTests(unittest.TestCase):
 
     def test_density_record_encoding(self):
         for name, isa in ISAS.items():
-            # Exercise the wire format independently of the installed schedules.
             contract = fixture_contract(name, nested=True)
-            contract = replace(contract, runtime={**contract.runtime, "nested_density_max": 3})
             bits = capability_bits({"nested", "hashed_nested"})
             records = {}
             for density in (None, 0, 1, 2, 3):
@@ -400,7 +365,10 @@ class NestedDensityContractTests(unittest.TestCase):
 
     def test_density_requires_nesting_and_runtime_support(self):
         arch, abi = arch_and_abi("x64")
-        nested = fixture_contract("x64", nested=True)
+        capable = fixture_contract("x64", nested=True)
+        self.assertEqual(capable.runtime["nested_density_max"], 3)
+        nested = replace(capable, runtime={name: value for name, value in capable.runtime.items()
+                                           if name != "nested_density_max"})
         options = InstrumentationOptions()
         for density in (None, 0):
             nested.check(arch, abi, replace(options, nested_density=density))
@@ -410,8 +378,6 @@ class NestedDensityContractTests(unittest.TestCase):
         for density in (1, 2, 3):
             with self.subTest(density=density), self.assertRaisesRegex(RuntimeContractError, "maximum of 0"):
                 nested.check(arch, abi, replace(options, nested_density=density))
-        # A current hashed archive implements densities 0..3.
-        capable = replace(nested, runtime={**nested.runtime, "nested_density_max": 3})
         for density in (None, 0, 1, 2, 3):
             capable.check(arch, abi, replace(options, nested_density=density))
         for density in (-1, 4, 1.0, True, "0"):
@@ -504,7 +470,7 @@ class ContractRecordTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("cmake") and (ROOT / "libcheckpoint/CMakeLists.txt").is_file(),
                      "requires CMake and the libcheckpoint checkout")
 class FixtureRegenerationTests(unittest.TestCase):
-    """Keep legacy fixtures frozen; validate the current extension of each ABI."""
+    """The fixtures are contract files of the runtime in libcheckpoint/."""
 
     CONFIGURATIONS = {
         "x64": ("gcc", "x86_64", []),
@@ -513,14 +479,12 @@ class FixtureRegenerationTests(unittest.TestCase):
                         ["-DTEAPOT_DIFT_LAYOUT=aarch64-vma42", "-DTEAPOT_EXPERIMENTAL_AARCH64_BTI=ON"]),
         "aarch64-mte": ("aarch64-linux-gnu-gcc", "aarch64",
                         ["-DTEAPOT_DIFT_LAYOUT=aarch64-vma42", "-DTEAPOT_AARCH64_TAG_STORAGE=mte"]),
-        "riscv64": ("riscv64-linux-gnu-gcc", "riscv64", ["-DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON"]),
-        "riscv64-nofp": ("riscv64-linux-gnu-gcc", "riscv64", []),
+        "riscv64": ("riscv64-linux-gnu-gcc", "riscv64", []),
         # The runtimes built for a fuzzer.
         "x64-coverage": ("gcc", "x86_64", ["-DTEAPOT_ENABLE_COVERAGE=ON"]),
         "aarch64-coverage": ("aarch64-linux-gnu-gcc", "aarch64",
                              ["-DTEAPOT_DIFT_LAYOUT=aarch64-vma42", "-DTEAPOT_ENABLE_COVERAGE=ON"]),
-        "riscv64-coverage": ("riscv64-linux-gnu-gcc", "riscv64",
-                             ["-DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON", "-DTEAPOT_ENABLE_COVERAGE=ON"]),
+        "riscv64-coverage": ("riscv64-linux-gnu-gcc", "riscv64", ["-DTEAPOT_ENABLE_COVERAGE=ON"]),
     }
 
     def test_fixtures_match_the_runtime(self):
@@ -545,16 +509,6 @@ class FixtureRegenerationTests(unittest.TestCase):
                         archive = "libcheckpoint_nested_hashed" if nested else "libcheckpoint"
                         generated = json.loads((Path(directory) / f"{archive}.contract.json").read_text())
                         fixture = json.loads(fixture_contract_path(name, nested=nested).read_text())
-                        # These archived fixtures deliberately exercise old-runtime
-                        # eager fallback. Current builds add exactly this extension.
-                        fixture["abi"].update(SHADOW_MAPPING_ABI, shadow_mapping_enforcement=1)
-                        fixture["capabilities"].update(fault_training=False, fault_publishing=False,
-                                                       shadow_mapping_enforcement=True,
-                                                       fault_continue=False, transient_store_guard=False)
-                        fixture["runtime"]["signal_installer_coverage"] = 1
-                        if nested:
-                            fixture["runtime"]["nested_density_max"] = 3
-                        fixture["fingerprint"] = abi_fingerprint(fixture["abi"])
                         for field in ("version", "fingerprint", "abi", "capabilities", "runtime"):
                             self.assertEqual(generated[field], fixture[field],
                                              f"{name}{' nested' if nested else ''}: {field}; regenerate "

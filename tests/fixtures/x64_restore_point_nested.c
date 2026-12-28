@@ -16,7 +16,6 @@
 #include "checkpoint.h"
 #include "nested_policy.h"
 
-extern uint64_t max_checkpoints;
 extern memory_history_t *memory_history_top;
 extern uint32_t *guard_list_top;
 uint32_t __guard_start__teapot__[1], __guard_end__teapot__[1];
@@ -48,7 +47,6 @@ static void run(probe_fn probe, uint64_t start, uint64_t *counters, uint64_t *fl
     for (unsigned i = 0; i < SLOTS; ++i) trace[i] = ftrace[i] = UNSET;
     /* Start at depth one. Each checkpoint in the fixture has its own branch site. */
     checkpoint_cnt = 1;
-    max_checkpoints = MAX_CHECKPOINTS;
     instruction_cnt = start;
     memory_history_top = memory_history;
     guard_list_top = guard_list;

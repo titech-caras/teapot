@@ -53,7 +53,7 @@ class RuntimeExportTests(unittest.TestCase):
         # even when that architecture/mode would not import the symbol.
         names = runtime_owned_names()
         self.assertIn("teapot_fault_x64_mprotect", names)
-        self.assertEqual(sum(name.startswith("teapot_fault_") for name in names), 23)
+        self.assertEqual(sum(name.startswith("teapot_fault_") for name in names), 22)
         self.assertTrue({"teapot_fault_risc_policy", "teapot_fault_risc_copied_kernel",
                          "teapot_shadow_registry", "teapot_shadow_registry_count",
                          "teapot_shadow_mapping_ready", "teapot_shadow_register_owned"} <= set(names))

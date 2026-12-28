@@ -50,7 +50,8 @@ class ReplayEffect:
 
 class TransientDiftReplayMixin:
     REPLAY_SYMBOLS = TextDiftLLVMBase.REPLAY_SYMBOLS | {
-        "memory_history_top", "dift_reg_queued_tags", "dift_reg_queue_pending"}
+        "memory_history", "memory_history_top", "dift_reg_queued_tags", "dift_reg_queue_pending",
+        "teapot_shadow_registry", "teapot_shadow_registry_count", "teapot_shadow_mapping_ready"}
     # --fault-continue: {input instruction number: scratchpad byte offset of the slot capturing the
     # address of its memory operand}.  The runtime points a dropped store's slot at a dummy, so its
     # replay writes the label there instead of the store's shadow, and a continued load's slot at a
@@ -71,7 +72,7 @@ class TransientDiftReplayMixin:
 
     def __init__(self, reg_manager, section, decoder, arch, *, dift_layout,
                  insert_memlog=True, memory_policy=None, port_policy=None, extra_policies=(),
-                 immediate=False, shadow_mapping_enforcement=False):
+                 immediate=False):
         # The x64 text class deliberately disables history. Here the shared
         # initializer enables it, while retaining the target-specific operand
         # model, address capture and register-preserving replay wrapper.
@@ -81,11 +82,6 @@ class TransientDiftReplayMixin:
         self.extra_policies = extra_policies
         self.port_policy = port_policy
         self.immediate = immediate
-        self.shadow_mapping_enforcement = shadow_mapping_enforcement
-        if shadow_mapping_enforcement:
-            self.REPLAY_SYMBOLS = self.REPLAY_SYMBOLS | {
-                "teapot_shadow_registry", "teapot_shadow_registry_count",
-                "teapot_shadow_mapping_ready", "memory_history"}
 
     def _reset(self):
         super()._reset()
@@ -212,8 +208,6 @@ class TransientDiftReplayMixin:
         emitter._elision_pricing = False
         for effect in effects:
             recipe = effect.recipe
-            if recipe is None:
-                raise ValueError('enforcing replay has no captured builder recipe')
             emitter.scratchpad_offset = recipe.capture_start
             emitter._queue_apply_requested = recipe.queue_apply
             emitter._source_tag_requested = recipe.source_tag
@@ -227,16 +221,14 @@ class TransientDiftReplayMixin:
         if not self.effects:
             return
         required = len(self.effects) if required_prefix is None else required_prefix
-        index, offset, count, assembly, registers, plan = self._select_replay(
-            block, function, inst_idx, required)
-        if self.shadow_mapping_enforcement:
-            body = self._rebuild_replay_body(self.effects[:count])
-            assembly = self._extract_function_asm(self._compile_llvm_assembly(
-                self._format_llvm_ir(body, target_triple=self.target_triple)))
-            # Never use the cheaper pricing body's clobber/scratch set to emit
-            # the actual body. Only its prefix, boundary and live set survive.
-            assembly, registers, _ = self._allocate_replay_scratch(
-                assembly, self._get_register_usage(assembly), plan.live_registers)
+        index, offset, count, _, _, plan = self._select_replay(block, function, inst_idx, required)
+        body = self._rebuild_replay_body(self.effects[:count])
+        assembly = self._extract_function_asm(self._compile_llvm_assembly(
+            self._format_llvm_ir(body, target_triple=self.target_triple)))
+        # Never use the cheaper pricing body's clobber/scratch set to emit
+        # the actual body. Only its prefix, boundary and live set survive.
+        assembly, registers, _ = self._allocate_replay_scratch(
+            assembly, self._get_register_usage(assembly), plan.live_registers)
         self._emit_replay(block, function, index, offset, assembly, registers, plan)
         self.effects = self.effects[count:]
         if not self.effects:
@@ -339,20 +331,19 @@ class TransientDiftReplayMixin:
     def _build_dift_patch(self, block, inst, inst_offset, regs_read, regs_write, **kwargs):
         start = len(self.llvm_ir)
         capture_start = self.scratchpad_offset
-        # Capture allocation and pending state follow the old eager builder.
-        # No elided IR is generated until _select_replay has frozen a prefix.
-        self._elision_pricing = self.shadow_mapping_enforcement
+        # The body for pricing has no test for unchanged labels: that is
+        # generated once _select_replay has frozen a prefix.
+        self._elision_pricing = True
         self._fc_operands = tuple(op for op in (kwargs.get('mem_write'), kwargs.get('mem_read')) if op is not None)
         try:
             patch = super()._build_dift_patch(block, inst, inst_offset, regs_read, regs_write, **kwargs)
         finally:
             self._elision_pricing = False
             self._fc_operands = ()
-        recipe = (ReplayRecipe(
+        recipe = ReplayRecipe(
             (block, inst, inst_offset, frozenset(regs_read), frozenset(regs_write)), tuple(kwargs.items()),
             capture_start, self.scratchpad_offset, getattr(self, '_queue_apply_requested', True),
             getattr(self, '_source_tag_requested', False))
-            if self.shadow_mapping_enforcement else None)
         self.pending_registers.update(regs_write)
         self.pending_memory |= kwargs['mem_write'] is not None
         self.effects.append(ReplayEffect(
@@ -367,9 +358,6 @@ class TransientDiftReplayMixin:
 @memory_history_top = external dso_local global ptr
 @dift_reg_queued_tags = external dso_local global [{DIFT_REG_TAGS_SIZE} x i8]
 @dift_reg_queue_pending = external dso_local global i8
-"""
-        if self.shadow_mapping_enforcement:
-            globals += """
 @teapot_shadow_registry = external dso_local global [64 x [3 x i64]]
 @teapot_shadow_registry_count = external dso_local global i64
 @teapot_shadow_mapping_ready = external dso_local global i64
@@ -440,15 +428,14 @@ class TransientDiftReplayMixin:
         self._label(label + "_done")
 
     def _shadow_store_noop_proof(self, address, width):
-        """Prove a full chunk in the enforcing runtime's normal-RW DIFT registry.
+        """Whether the chunk lies in the runtime's registry of readable and writable label memory.
 
-        Only the fingerprinted enforcing contract enables this provider. The
-        single-owner program rule excludes unmediated mapping mutations. The
-        runtime registry records successful anonymous private RW DIFT mappings,
-        not merely startup observations or arbitrary protected storage. Legacy
-        contracts emit exactly the preceding eager path.
+        The program cannot change these mappings behind the runtime's back:
+        its mapping calls go to wrappers that refuse it. The registry records
+        successful anonymous private mappings, not merely startup observations
+        or arbitrary protected storage.
         """
-        if not self.shadow_mapping_enforcement or getattr(self, '_elision_pricing', False):
+        if getattr(self, '_elision_pricing', False):
             return None
         index = self._get_tempval()
         next_index = self._get_tempval()

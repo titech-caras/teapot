@@ -17,26 +17,23 @@ class DiftExtCallPass(VisitorPassMixin):
     symbols_to_rename: Set[gtirb.Symbol]
 
     def __init__(self, section: gtirb.Section, decoder: GtirbInstructionDecoder,
-                 wrap_dift_calls: bool = True, enforce_mappings: bool = False,
-                 linked_function_symbols=frozenset()):
+                 wrap_dift_calls: bool = True, linked_function_symbols=frozenset()):
         self.section = section
         self.decoder = decoder
         self.wrap_dift_calls = wrap_dift_calls
-        self.enforce_mappings = enforce_mappings
         self.linked_function_symbols = frozenset(linked_function_symbols)
         self.symbols_to_rename = set()
 
     def begin_module(self, module: gtirb.Module, functions, rewriting_ctx: RewritingContext) -> None:
         super().begin_module(module, functions, rewriting_ctx)
 
-        if self.enforce_mappings:
-            # Bind import identities, not only direct-call instructions. This
-            # includes constructor/blacklist references and data-held function
-            # pointers. Runtime objects are not rewritten, so their original
-            # libc binding is distinct from these renamed application imports.
-            for symbol in module.symbols:
-                if symbol.name in MAPPING_WRAPPER_FUNCTIONS and _undefined(module, symbol):
-                    self.symbols_to_rename.add(symbol)
+        # Bind import identities, not only direct-call instructions. This
+        # includes constructor/blacklist references and data-held function
+        # pointers. Runtime objects are not rewritten, so their original
+        # libc binding is distinct from these renamed application imports.
+        for symbol in module.symbols:
+            if symbol.name in MAPPING_WRAPPER_FUNCTIONS and _undefined(module, symbol):
+                self.symbols_to_rename.add(symbol)
 
         self.visit_functions(functions, self.section)
 
@@ -45,7 +42,7 @@ class DiftExtCallPass(VisitorPassMixin):
         forwarding = symbol_forwarding.data if symbol_forwarding is not None else {}
         symbol_versions = module.aux_data.get('elfSymbolVersions')
         version_entries = symbol_versions.data[2] if symbol_versions is not None else {}
-        destinations = wrapper_destinations(self.wrap_dift_calls, self.enforce_mappings)
+        destinations = wrapper_destinations(self.wrap_dift_calls)
         for forwarded_sym in {forwarding.get(sym, sym) for sym in self.symbols_to_rename}:
             # A PLT/forwarding edge can target this module's own definition.
             # Renaming it destroys the public export and rewrites every reference.

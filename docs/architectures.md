@@ -8,7 +8,7 @@ The steps are those of the [README](../README.md), with other compilers and opti
 | AArch64, memory tags | `-DTEAPOT_AARCH64_TAG_STORAGE=mte` | `X64EarlyRuntime.ld` | `-Wl,--emit-relocs` | not used | `-R 0x40000000000` |
 | AArch64, hardware | `-DTEAPOT_DIFT_LAYOUT=aarch64-vma48` | `X64EarlyRuntime.ld` | `-Wl,--emit-relocs -lasan` | the distribution's | |
 | AArch64, emulator | | `X64EarlyRuntime.ld` | `-Wl,--emit-relocs`, ASan of GCC 9 | Ubuntu 20.04 | `-R 0x40000000000` |
-| RISC-V, hardware (Sv39) or emulator | `-DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON -DTEAPOT_DIFT_LAYOUT=riscv64-sv39` | `RISCV64EarlyRuntime.ld` | `-Wl,--no-relax -lasan` | Ubuntu's `riscv64` package | `-R 0x4000000000` |
+| RISC-V, hardware (Sv39) or emulator | `-DTEAPOT_DIFT_LAYOUT=riscv64-sv39` | `RISCV64EarlyRuntime.ld` | `-Wl,--no-relax -lasan` | Ubuntu's `riscv64` package | `-R 0x4000000000` |
 
 The ASan libraries of Ubuntu's cross compiler packages (`libasan8-arm64-cross`, `libasan8-riscv64-cross`) crash at the start of every program, also without Teapot. That is why the emulator recipes below take another one.
 
@@ -82,7 +82,7 @@ qemu-aarch64 -R 0x40000000000 -s 33554432 -L /usr/aarch64-linux-gnu \
 
 ## RISC-V
 
-`TEAPOT_ENABLE_RISCV_FLOAT_STATE=ON` lets a rollback restore the floating-point registers; the rewriter refuses a runtime without it. Link everything with `-Wl,--no-relax`.
+Link everything with `-Wl,--no-relax`.
 
 <!-- run: rv -->
 ```shell
@@ -103,7 +103,7 @@ riscv64-linux-gnu-gcc -O2 -o demo demo.c
 cmake -S $TEAPOT/libcheckpoint -B runtime -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
     -DCMAKE_C_COMPILER=riscv64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=riscv64-linux-gnu-g++ \
     -DCMAKE_ASM_COMPILER=riscv64-linux-gnu-gcc \
-    -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON -DTEAPOT_DIFT_LAYOUT=riscv64-sv39
+    -DTEAPOT_DIFT_LAYOUT=riscv64-sv39
 cmake --build runtime --target checkpoint -j4
 ddisasm --ir demo.gtirb demo
 python3 -m teapot.cmdline --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.inst.gtirb
@@ -117,7 +117,7 @@ qemu-riscv64 -R 0x4000000000 -s 33554432 -L /usr/riscv64-linux-gnu \
 
 ### RISC-V without floating point
 
-Programs built for the integer calling convention LP64 on a CPU without floating-point registers need a compiler and an ASan library for LP64, and a runtime with `-DTEAPOT_RISCV_PROFILE=lp64-pure -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=OFF`. Link with `-Wl,--no-relax -Wl,-z,separate-code`, then check the program and the libraries that you built:
+Programs built for the integer calling convention LP64 on a CPU without floating-point registers need a compiler and an ASan library for LP64, and a runtime with `-DTEAPOT_RISCV_PROFILE=lp64-pure`. Link with `-Wl,--no-relax -Wl,-z,separate-code`, then check the program and the libraries that you built:
 
 ```shell
 python3 -m teapot.riscv_pure_link --objdump riscv64-linux-gnu-objdump demo.inst libasan.so.8

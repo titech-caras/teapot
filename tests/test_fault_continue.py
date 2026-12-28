@@ -249,8 +249,7 @@ class HandlerTests(unittest.TestCase):
         if not (RUNTIME / "include/fault_continue.h").exists():
             self.skipTest("the matching libcheckpoint checkout is required")
         include = [str(RUNTIME / "include")]
-        defines = ["-DDIFT_XOR_MASK=0x300000000000ULL", "-DTEAPOT_SHADOW_MAPPING_ENFORCEMENT=1",
-                   "-DTEAPOT_X64_VECTOR_MODE=0", "-DENABLE_FAULT_CONTINUE"]
+        defines = ["-DDIFT_XOR_MASK=0x300000000000ULL"]
         source = r'''
 #define _GNU_SOURCE
 #include "fault_continue.h"

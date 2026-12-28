@@ -173,7 +173,6 @@ def contract_identity(contract):
     # components push coverage guards (components always enable gadgets); it is
     # spelled out so that keys and manifests show it.
     result = {"version": contract.version, "fingerprint": contract.fingerprint, "coverage": contract.coverage,
-            "shadow_mapping_enforcement": contract.shadow_mapping_enforcement,
             "fault_sites_version": contract.abi["fault_sites.version"],
             "fault_training_capable": "fault_training" in contract.capabilities,
             "fault_publishing_capable": "fault_publishing" in contract.capabilities,
@@ -513,7 +512,6 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
               "version_namesakes": item.get("version_namesakes", []),
               "riscv_anchor_rebinds": anchor_rebinds,
               "guard_count": guard_count, "coverage": coverage,
-              "shadow_mapping_enforcement": args.contract.shadow_mapping_enforcement,
               "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",
               "liveness_contract": "standalone-ddisasm-abi-v1; missing instruction masks all-live",
               "files": {name: sha(directory / name) for name in recorded}}
@@ -732,12 +730,9 @@ def main():
 
 def build_bti_startup(args):
     # Preinit runs before any selected-library constructors. This entry prepares
-    # the signal/BTI machinery (and, in PAC mode, PAC activation) without
-    # enabling speculation or tainting argv; main retains the existing
-    # libcheckpoint_enable_aarch64_bti[_pac] call.
-    prepare = ('libcheckpoint_prepare_aarch64_bti_pac_components'
-               if args.target_identification == 'aarch64-bti-pac'
-               else 'libcheckpoint_prepare_aarch64_bti_components')
+    # signals, BTI and PAC without enabling speculation or tainting argv; main
+    # retains its libcheckpoint_enable_aarch64_bti_pac call.
+    prepare = 'libcheckpoint_prepare_aarch64_bti_pac_components'
     source = args.out / 'bti-startup.c'
     source.write_text(f'extern void {prepare}(void);\n'
                       '__attribute__((used, section(".preinit_array")))\n'

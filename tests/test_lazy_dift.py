@@ -17,6 +17,7 @@ from teapot.passes.transient.gadget_policy.mem_operand.x64 import X64TransientMe
 from test_live_register_preservation import make_module
 from runtime_contract_support import fixture_layout
 from llvm_support import optimized
+from tag_elision_support import EMPTY_REGISTRY
 
 
 class LazyDiftTests(unittest.TestCase):
@@ -141,7 +142,7 @@ int main(void) {
             # Validate the exact extractor too: no hidden runtime calls/pools.
             replay._extract_function_asm(replay.target_machine.emit_assembly(ir))
             (root/'replay.o').write_bytes(replay.target_machine.emit_object(ir))
-            (root/'check.c').write_text(source)
+            (root/'check.c').write_text(source + EMPTY_REGISTRY)
             flags = ['-march=rv64gc', '-mabi=lp64d', '-Wl,--no-relax'] if arch.name == 'riscv64' else []
             result = subprocess.run([cc, '-O2', '-no-pie', *flags, root/'check.c', root/'replay.o',
                                      '-o', root/'check'], capture_output=True, text=True)

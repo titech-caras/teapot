@@ -131,7 +131,12 @@ COMMON_CHECKPOINT_LIB_SYMBOLS = [
     "report_gadget_TARGET",
 
     "checkpoint_target_metadata",
+    "memory_history",
     "memory_history_top",
+    "teapot_shadow_registry",
+    "teapot_shadow_registry_count",
+    "teapot_shadow_mapping_ready",
+    "teapot_shadow_register_owned",
     "guard_list_top",
     "instruction_cnt",
 

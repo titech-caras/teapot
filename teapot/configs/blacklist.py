@@ -111,15 +111,13 @@ DIFT_WRAPPER_FUNCTIONS = frozenset(
     name[:-len(DIFT_WRAPPER_SUFFIX)] for name in runtime_owned_names() if name.endswith(DIFT_WRAPPER_SUFFIX))
 
 
-def wrapper_destinations(wrap_dift_calls: bool, enforce_mappings: bool = False) -> dict:
+def wrapper_destinations(wrap_dift_calls: bool) -> dict:
     """The runtime wrappers DiftExtCallPass redirects external calls to: {callee: wrapper}.
 
     The rewritten program imports them from the runtime, so the program must
     not use their names (teapot/preprocess/runtime_names.py).
     """
-    destinations = dict(RUNTIME_WRAPPER_FUNCTIONS)
-    if enforce_mappings:
-        destinations.update(MAPPING_WRAPPER_FUNCTIONS)
+    destinations = {**RUNTIME_WRAPPER_FUNCTIONS, **MAPPING_WRAPPER_FUNCTIONS}
     if wrap_dift_calls:
         for name in sorted(DIFT_WRAPPER_FUNCTIONS):
             destinations.setdefault(name, name + DIFT_WRAPPER_SUFFIX)

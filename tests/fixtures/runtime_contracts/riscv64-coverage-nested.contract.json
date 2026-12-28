@@ -2,8 +2,8 @@
   "schema": "libcheckpoint-runtime-contract",
   "version": 2,
   "archive": "libcheckpoint_nested_hashed.a",
-  "fingerprint": "84707cc11ee10150",
-  "anchor": "__libcheckpoint_contract_v2_84707cc11ee10150_hashed",
+  "fingerprint": "29c6a4a172846c1f",
+  "anchor": "__libcheckpoint_contract_v2_29c6a4a172846c1f_hashed",
   "abi": {
     "branch_counter.width": 4,
     "checkpoint.reg.x1": 0,
@@ -61,6 +61,7 @@
     "dift.arg5": 15,
     "dift.asan_shadow_offset": 57266208768,
     "dift.layout": "riscv64-sv48",
+    "dift.library_label_rules": 2,
     "dift.queue_pending_size": 8,
     "dift.queued_tags_alignment": 16,
     "dift.reg.a0": 10,
@@ -124,6 +125,7 @@
     "isa": "riscv64",
     "little_endian": 1,
     "memlog.addr_offset": 0,
+    "memlog.capacity": 1048576,
     "memlog.data_offset": 8,
     "memlog.data_width": 8,
     "memlog.entry_size": 24,
@@ -133,6 +135,12 @@
     "scratchpad.first_spill": 524288,
     "scratchpad.riscv64_original_tp": 1015808,
     "scratchpad.size": 1048576,
+    "shadow_mapping_enforcement": 1,
+    "shadow_registry.capacity": 64,
+    "shadow_registry.end_offset": 8,
+    "shadow_registry.entry_size": 24,
+    "shadow_registry.rw_offset": 16,
+    "shadow_registry.start_offset": 0,
     "tag_storage": "shadow",
     "target_metadata.branch_counter": 16,
     "target_metadata.fixed_reg0_source": 32,
@@ -143,34 +151,33 @@
     "target_metadata.trampoline": 0,
     "word_size": 8
   },
-  "capability_bits": 2301,
+  "capability_bits": 15413,
   "capabilities": {
     "nested": true,
     "aarch64_bti_pac": false,
     "dift_runtime": true,
-    "x64_vector_full": true,
     "coverage": true,
     "riscv64_float_state": true,
-    "x64_vector_sse": true,
-    "x64_vector_avx": true,
     "fault_training": false,
     "fault_publishing": false,
-    "hashed_nested": true
+    "shadow_mapping_enforcement": true,
+    "hashed_nested": true,
+    "fault_continue": true,
+    "transient_store_guard": true
   },
   "runtime": {
+    "signal_installer_coverage": 1,
     "max_checkpoints": 6,
     "mem_history_len": 1048576,
     "guard_list_len": 1048576,
     "checkpoint_metadata_size": 512,
     "target_metadata_size": 64,
     "verbose": 0,
-    "time": 0,
-    "branch_exec_count": 1
+    "nested_density_max": 3
   },
   "provenance": {
     "compiler": "GNU 13.3.0",
     "build_type": "Release",
-    "x64_vector_state": "auto",
     "dift_layout": "riscv64-sv48"
   }
 }

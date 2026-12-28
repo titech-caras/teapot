@@ -68,7 +68,7 @@ def module_contract(contract, required_bits: int, options, component_id=None) ->
         "version": contract.version,
         "fingerprint": contract.fingerprint,
         "anchor": contract.anchor,
-        "requirements": [name for bit, name in enumerate(CAPABILITIES) if required_bits >> bit & 1],
+        "requirements": [name for name, bit in CAPABILITIES.items() if required_bits >> bit & 1],
         "abi": dict(contract.abi),
         # coverage: whether this module pushes the speculative coverage guards.
         "policy": {"rob_len": ROB_LEN, "options": recorded_options, "coverage": contract.emits_coverage(options),
@@ -93,9 +93,9 @@ def _new_interval(module, section, contents):
 def add_contract_record(module: gtirb.Module, contract, required_bits: int, options,
                         component_id=None, *, fault_sites=None, fault_continue_table=None) -> gtirb.DataBlock:
     contract.check_nested_density(options.nested_density)
-    if options.nested_density and not required_bits & (1 << CAPABILITIES.index("hashed_nested")):
+    if options.nested_density and not required_bits & 1 << CAPABILITIES["hashed_nested"]:
         raise ValueError("an extended density record requires the hashed_nested capability")
-    required = bool(required_bits & (1 << CAPABILITIES.index("fault_training")))
+    required = bool(required_bits & 1 << CAPABILITIES["fault_training"])
     if required != (fault_sites is not None) or required != options.enable_fault_training:
         raise ValueError("fault table, option and runtime capability disagree")
     anchor = next(module.symbols_named(contract.anchor), None)

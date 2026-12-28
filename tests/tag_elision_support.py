@@ -8,6 +8,13 @@ from teapot.passes.transient.lazy_dift import transient_replay_pass
 from llvm_support import optimized
 
 
+# For harnesses of replays that log and write every label: an empty registry of label memory.
+EMPTY_REGISTRY = """
+uint64_t teapot_shadow_registry[64][3], teapot_shadow_registry_count, teapot_shadow_mapping_ready;
+unsigned char memory_history[1];
+"""
+
+
 def owned_fixture_proof(self, address, width):
     # The C harness owns anonymous private RW memory, is single-threaded, and
     # does not change its proven range's protections until rollback completes.
@@ -32,6 +39,8 @@ def replay_for(arch, *, proof=False):
     if proof:
         replay._shadow_store_noop_proof = MethodType(owned_fixture_proof, replay)
         replay.REPLAY_SYMBOLS = replay.REPLAY_SYMBOLS | {'tag_elision_bounds'}
+    else:  # every store is logged and written
+        replay._shadow_store_noop_proof = lambda address, width: None
     replay._reset()
     return replay
 
