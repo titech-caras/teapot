@@ -7,9 +7,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import gtirb_rewriting
-import teapot
-
 from teapot.components import common, identity, rewrite
 from runtime_contract_support import runtime_contract
 from frontend_diagnostic_support import component_frontend_fields
@@ -130,26 +127,13 @@ class CacheIdentityTests(unittest.TestCase):
                 entries[name] = built["cache_path"]
             self.assertNotEqual(entries["x64"], entries["x64-coverage"])
 
-    def test_import_must_match_declared_source(self):
+    def test_a_changed_source_file_changes_the_key(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            actual, claimed = root / 'installed', root / 'checkout'
-            actual.mkdir()
-            claimed.mkdir()
-            init = actual / '__init__.py'
-            init.write_text('implementation = 1\n')
-            (claimed / '__init__.py').write_text('implementation = 2\n')
-            package = SimpleNamespace(__file__=str(init), __name__='fixture')
-            with self.assertRaisesRegex(RuntimeError, 'outside declared source'):
-                identity.imported_package_hash(package, claimed)
-            key = identity.imported_package_hash(package, actual)
-            init.write_text('implementation = 3\n')
-            self.assertNotEqual(key, identity.imported_package_hash(package, actual))
-
-    def test_checkout_and_site_packages_harness_paths(self):
-        for package in (teapot, gtirb_rewriting):
-            root = Path(package.__file__).resolve().parent
-            with self.subTest(package=package.__name__):
-                self.assertEqual(identity.imported_package_hash(package, root),
-                                 identity.imported_package_hash(package, root.parent))
-                self.assertIn('__init__.py', identity.imported_package_hash(package, root))
+            source = Path(directory) / 'package' / 'module.py'
+            source.parent.mkdir()
+            source.write_text('implementation = 1\n')
+            key = identity.tree_hash(source.parent)
+            self.assertEqual(list(key), ['module.py'])
+            self.assertEqual(key, identity.tree_hash(source.parent))
+            source.write_text('implementation = 2\n')
+            self.assertNotEqual(key, identity.tree_hash(source.parent))

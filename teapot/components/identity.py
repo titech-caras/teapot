@@ -47,21 +47,6 @@ def tree_hash(root):
             for path in sorted(root.rglob("*.py")) if path.is_file()}
 
 
-def imported_package_hash(package, declared_root):
-    """Hash the code actually imported, and reject a contradictory CLI pin.
-
-    Both a checkout root and a site-packages/package directory are accepted.
-    Paths are provenance checks, not key material: equal code remains portable.
-    """
-    origin = Path(package.__file__).resolve()
-    root = Path(declared_root).resolve()
-    try:
-        origin.relative_to(root)
-    except ValueError:
-        raise RuntimeError(f'{package.__name__} imported from {origin}, '
-                           f'outside declared source {root}; set PYTHONPATH')
-    return tree_hash(origin.parent)
-
 # Python packages that shape the instrumented output, by distribution and import name.
 OUTPUT_PACKAGES = (("llvmlite", "llvmlite"), ("mcasm", "mcasm"), ("capstone", "capstone"),
                    ("gtirb-capstone", "gtirb_capstone"), ("gtirb-functions", "gtirb_functions"),

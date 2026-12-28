@@ -16,17 +16,17 @@ import teapot
 
 from teapot import cli_options
 from teapot.arch import get_arch
-from teapot.components.rewrite import cached_component
 from teapot.components.closure import validate_closure
 from teapot.components.common import dump
 from teapot.components.elf_symbols import executable_export_link_flags
 from teapot.components.exports import export_bindings
-from teapot.components.identity import (contract_identity, dependency_versions, imported_package_hash, link_facts,
-                                        native_tool_identity, portable_identity, pure_cache_identity, python_identity,
-                                        toolchain_identity, tree_hash)
+from teapot.components.identity import (contract_identity, dependency_versions, link_facts, native_tool_identity,
+                                        portable_identity, pure_cache_identity, python_identity, toolchain_identity,
+                                        tree_hash)
 from teapot.components.inspection import inspect
 from teapot.components.layout import component_layout
 from teapot.components.link_objects import build_bti_startup, build_library_tls_adapter, build_lifecycle_dispatcher
+from teapot.components.rewrite import cached_component
 from teapot.components.targets import for_machine, target_for
 from teapot.configs.blacklist import is_blacklisted_function_name
 from teapot.configs.runtime import ROB_LEN
@@ -42,7 +42,6 @@ def parse_arguments():
     parser.add_argument("--external", action="append", default=[], type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--cache", required=True, type=Path)
-    parser.add_argument("--rewriting", required=True, type=Path)
     parser.add_argument("--runtime-contract", required=True, type=Path,
                         help="the lib<archive>.contract.json beside the libcheckpoint archive of the final link. Address "
                              "layout, tag storage, RISC-V profile, coverage and nested speculation follow it")
@@ -99,10 +98,8 @@ def tool_identities(args):
 
 def main():
     parser, args = parse_arguments()
-    source_hashes = {
-        'teapot': tree_hash(Path(teapot.__file__).resolve().parent),
-        'rewriting': imported_package_hash(gtirb_rewriting, args.rewriting),
-    }
+    source_hashes = {name: tree_hash(Path(package.__file__).resolve().parent)
+                     for name, package in (("teapot", teapot), ("rewriting", gtirb_rewriting))}
     # Identify every tool and library that shapes the output, with its shared
     # libraries, before creating --out: an LLVM, assembler or frontend upgrade
     # must not reuse old components, and a failure here leaves nothing behind.

@@ -10,7 +10,6 @@ import unittest
 
 import capstone
 import gtirb
-import gtirb_rewriting
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
@@ -57,7 +56,6 @@ int main(void) {
                 externals += ["--external", run(["gcc", "-print-file-name=" + library])]
             run([sys.executable, "-m", "teapot.components",
                  "--executable", original, "--out", component, "--cache", root / "cache",
-                 "--rewriting", Path(gtirb_rewriting.__file__).parent,
                  "--runtime-contract", runtime / "libcheckpoint.contract.json",
                  "--ddisasm", shutil.which("ddisasm"), "--pprinter", shutil.which("gtirb-pprinter"),
                  "--cc", "gcc", "--jobs", "1", "--preserve-weak-imports", *externals])

@@ -8,7 +8,6 @@ import sys
 import tempfile
 import unittest
 
-import gtirb_rewriting
 from elftools.elf.elffile import ELFFile
 
 
@@ -70,7 +69,6 @@ int main(void) {
                 external += ['--external', run(['gcc', '-print-file-name='+library])]
             run([sys.executable, '-m', 'teapot.components',
                  '--executable', original, '--out', component, '--cache', root/'cache',
-                 '--rewriting', Path(gtirb_rewriting.__file__).parent,
                  '--runtime-contract', runtime/'libcheckpoint.contract.json',
                  '--ddisasm', shutil.which('ddisasm'), '--pprinter', shutil.which('gtirb-pprinter'),
                  '--cc', 'gcc', '--jobs', '1', '--preserve-weak-imports', *external])

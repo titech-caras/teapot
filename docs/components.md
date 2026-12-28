@@ -46,8 +46,7 @@ python3 -m teapot.components \
     --executable app --select libtable.so \
     --external /lib/x86_64-linux-gnu/libc.so.6 --external /lib64/ld-linux-x86-64.so.2 \
     --runtime-contract runtime/libcheckpoint.contract.json --cache cache --out parts \
-    --ddisasm ddisasm --pprinter gtirb-pprinter \
-    --rewriting $(python3 -c 'import gtirb_rewriting; print(gtirb_rewriting.__path__[0])')
+    --ddisasm ddisasm --pprinter gtirb-pprinter
 gcc -fuse-ld=lld -no-pie -nostartfiles -Wl,-T,parts/layout.ld -o app.inst parts/*.o -Lruntime -lcheckpoint -lasan
 python3 -m teapot.components.validate_linked --inputs parts/inputs.json app.inst
 ./app.inst input
@@ -105,7 +104,7 @@ For another architecture, `--cc` names its GCC and `--external` its libraries, f
 
 ### Others
 
-`--jobs N` (1 to 8, default 2) is the number of threads of DDisasm. `--ddisasm`, `--pprinter` and `--cc` name the tools; their contents are part of the cache key. `--rewriting` says where gtirb-rewriting has to come from; the driver refuses to start if Python found it in another place.
+`--jobs N` (1 to 8, default 2) is the number of threads of DDisasm. `--ddisasm`, `--pprinter` and `--cc` name the tools; their contents are part of the cache key. Teapot and gtirb-rewriting are the ones that Python imports.
 
 ## Fuzzing
 
