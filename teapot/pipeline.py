@@ -212,6 +212,7 @@ class TeapotPipeline:
         self.runtime_contract = runtime_contract
         self.reg_manager = None
         self.component_guard_base = None
+        self.part = None  # teapot/parts.py
         self.checkpoint_df_blocks = set()
         self.mid_frame_entries = set()
         self.checkpoint_vector_cases = None
@@ -854,7 +855,7 @@ class TeapotPipeline:
                                          if self.linked_component else ()),
                 potential_targets=self.state.potential_targets.require("the text indirect-branch transform"),
                 flags_dead_blocks=self.state.flags_dead_blocks.require("the text indirect-branch transform"),
-                state=self.state)
+                state=self.state, part=self.part)
         if target_transform is not None:
             # Every legal normal target address must start with the full
             # marker, not just a separately rewritten component's exports.

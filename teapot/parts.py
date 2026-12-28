@@ -1,0 +1,408 @@
+"""One program in several parts: each process instruments the functions of its part and keeps nothing else.
+
+A rewrite needs about 90 KB of memory for every instruction, and nearly all of it in the two large rounds, which
+change one function at a time. So the steps that need the whole program run once (TeapotPipeline.prepare). Then a
+process is forked for each part. It runs the rounds for its own functions, with the whole program still in view, cuts
+its part out of the module and finishes it. The results are linked like the components of a program.
+
+A part owns a run of functions that are neighbours in the input, their copies for wrong paths, their trampolines and
+their branch counters. The first part also owns everything that is not made of such functions: data, .init and so on.
+What one part uses from another gets a name that is hidden outside the program.
+"""
+import bisect
+from dataclasses import replace
+import hashlib
+from typing import NamedTuple
+
+import gtirb
+from gtirb_functions import Function
+
+from teapot.utils.misc import generate_distinct_label_name
+
+SHARED_PREFIX = "__teapot_part_"
+
+
+class PartError(ValueError):
+    """This program cannot be rewritten in several parts."""
+
+
+class Slice(NamedTuple):
+    start: int
+    end: int
+
+
+def _text_blocks(interval):
+    return sorted((block for block in interval.blocks if isinstance(block, gtirb.CodeBlock) and block.size),
+                  key=lambda block: (block.offset, block.size, block.uuid.int))
+
+
+def _single_interval(section):
+    intervals = [interval for interval in section.byte_intervals if interval.size]
+    if len(intervals) > 1:
+        raise PartError(f"section {section.name} has {len(intervals)} byte intervals, one is needed")
+    return intervals[0] if intervals else next(iter(section.byte_intervals), None)
+
+
+class Plan:
+    """Who owns what. Made once, between TeapotPipeline.prepare and the rounds."""
+
+    def __init__(self, pipeline, count):
+        if count < 2:
+            raise PartError("a program is cut into at least two parts")
+        if pipeline.linked_component is None:
+            raise PartError("parts are linked like components and need a component identity")
+        self.module = pipeline.module
+        self._identity = pipeline.linked_component.component_id
+        self.text, self.copy = (_single_interval(section) for section in
+                                (pipeline.text_section, pipeline.transient_section))
+        self.trampolines, self.counters = (_single_interval(section) for section in
+                                           (pipeline.trampoline_section, pipeline.branch_counter_section))
+        self.copies = pipeline.text_transient_mapping.code_blocks_map
+        self.functions = [function for function in Function.build_functions(self.module)]
+        # The first block of each part except the first one. Offsets change during the rounds, blocks stay.
+        self.first = self._cuts(count)
+        self.count = len(self.first) + 1
+        self._text_offsets = [block.offset for block in self.first]
+        self._copy_offsets = [self.copies[block.uuid].offset for block in self.first]
+        if self._copy_offsets != sorted(self._copy_offsets):
+            raise PartError("the copy has another order than the code")
+        self.trampoline_slices = self._slices(self.trampolines, ".__trampoline_", pipeline.checkpoint_block_uuids)
+        self.counter_slices = self._slices(self.counters, ".__branch_counter_", pipeline.checkpoint_block_uuids)
+        self.shared = self._shared_symbols()
+        self._owner = {block.uuid: self.part_of(block) for interval in (self.text, self.copy)
+                       for block in interval.blocks}
+        self._function = {}
+        for function in self.functions:
+            for block in function.get_all_blocks():
+                self._function.setdefault(block.uuid, function)
+
+    def component_id(self, number):
+        return hashlib.sha256(f"{self._identity} part {number} of {self.count}".encode()).hexdigest()
+
+    def _cuts(self, count):
+        """Places where a part may begin, one near each multiple of the average size.
+
+        No function lies on both sides, and control does not run from one side into the other, not even after a call
+        that the lift takes for one that never returns: the pad for its return is inserted at the end of the caller.
+        """
+        blocks = _text_blocks(self.text)
+        spans = sorted((min(b.offset for b in own), max(b.offset + b.size for b in own)) for own in (
+            [b for b in function.get_all_blocks() if b.byte_interval is self.text and b.size]
+            for function in self.functions) if own)
+        by_offset = {}
+        for block in blocks:
+            by_offset.setdefault(block.offset, block)
+        places, reached = [], 0
+        ends = [(block.offset + block.size, block) for block in blocks]
+        ends.sort(key=lambda end: end[0])
+        for start, end in spans:
+            if start >= reached and start and start in by_offset:
+                index = bisect.bisect_right(ends, start, key=lambda item: item[0]) - 1
+                before = ends[index][1] if index >= 0 else None
+                calls = before is not None and any(
+                    edge.label.type in (gtirb.Edge.Type.Call, gtirb.Edge.Type.Fallthrough)
+                    for edge in before.outgoing_edges)
+                if not calls and by_offset[start].uuid in self.copies:
+                    places.append(by_offset[start])
+            reached = max(reached, end)
+        cuts, offsets = [], [block.offset for block in places]
+        for number in range(1, count):
+            wanted = self.text.size * number // count
+            index = bisect.bisect_left(offsets, wanted)
+            near = min((i for i in (index - 1, index) if 0 <= i < len(places)),
+                       key=lambda i: abs(offsets[i] - wanted), default=None)
+            if near is not None and (not cuts or offsets[near] > cuts[-1].offset):
+                cuts.append(places[near])
+        if not cuts:
+            raise PartError("there is no place between two functions where a part could begin")
+        return cuts
+
+    def _slices(self, interval, prefix, block_uuids):
+        """[(slice, part)] of an interval that has one entry for each checkpoint of the code."""
+        if interval is None or not interval.size:
+            return []
+        owner = {generate_distinct_label_name(prefix, uuid): uuid for uuid in block_uuids}
+        blocks = {block.uuid: block for block in self.text.blocks}
+        starts = {}
+        for symbol in self.module.symbols:
+            uuid = owner.get(symbol.name)
+            if uuid is not None and isinstance(symbol.referent, gtirb.ByteBlock):
+                starts[symbol.referent.offset] = self.part_at(self.text, blocks[uuid].offset)
+        offsets = sorted(starts)
+        if not offsets or offsets[0] != 0:
+            raise PartError(f"section {interval.section.name} does not begin with an entry of a known checkpoint")
+        return [(Slice(start, end), starts[start]) for start, end in zip(offsets, [*offsets[1:], interval.size])]
+
+    def part_at(self, interval, offset):
+        """The part that owns the byte, as long as nothing was inserted."""
+        if interval is self.text:
+            return bisect.bisect_right(self._text_offsets, offset)
+        if interval is self.copy:
+            return bisect.bisect_right(self._copy_offsets, offset)
+        for whole, slices in ((self.trampolines, getattr(self, "trampoline_slices", ())),
+                              (self.counters, getattr(self, "counter_slices", ()))):
+            if interval is whole and slices:
+                index = bisect.bisect_right(slices, offset, key=lambda item: item[0].start) - 1
+                return slices[index][1]
+        return 0
+
+    def part_of(self, node):
+        """The part that owns a block; None for something outside the program."""
+        if not isinstance(node, gtirb.ByteBlock) or node.byte_interval is None:
+            return None
+        return self.part_at(node.byte_interval, node.offset)
+
+    def function_of(self, block):
+        return self._function.get(block.uuid)
+
+    def part_of_original(self, block):
+        """The part of a block that existed when the plan was made, also while code is being inserted."""
+        return self._owner.get(block.uuid)
+
+    def _shared_symbols(self):
+        """{symbol: its name between the parts} for every symbol that another part than its own uses."""
+        users = {}
+        for interval in self.module.byte_intervals:
+            for offset, expression in interval.symbolic_expressions.items():
+                part = self.part_at(interval, offset)
+                for symbol in expression.symbols:
+                    users.setdefault(symbol, set()).add(part)
+        cfi = self.module.aux_data.get("cfiDirectives")
+        for offset, directives in (cfi.data.items() if cfi is not None else ()):
+            part = self.part_of(offset.element_id)
+            for _, _, reference in directives:
+                symbol = self.module.ir.get_by_uuid(getattr(reference, "uuid", reference))
+                if isinstance(symbol, gtirb.Symbol):
+                    users.setdefault(symbol, set()).add(part)
+        crossing = [symbol for symbol, parts in users.items()
+                    if self.part_of(symbol.referent) is not None and parts - {self.part_of(symbol.referent)}]
+        crossing.sort(key=lambda symbol: (symbol.name, symbol.uuid.bytes))
+        return {symbol: f"{SHARED_PREFIX}{number}__teapot__" for number, symbol in enumerate(crossing)}
+
+
+class Part:
+    """One part, in the process that makes it."""
+
+    def __init__(self, plan, number):
+        self.plan, self.number = plan, number
+        self.entries = {}  # label after a pad -> its name between the parts, for callers in other parts
+
+    def owns(self, block):
+        """Before the cut."""
+        return self.plan.part_of_original(block) == self.number
+
+    @staticmethod
+    def _entry_name(block):
+        return SHARED_PREFIX + "entry_" + block.uuid.hex + "__teapot__"
+
+    def entry_symbol(self, block):
+        """The label after the pad of a block in another part."""
+        return _external(self.plan.module, self._entry_name(block))
+
+    def share_entry(self, label, block):
+        """The label after the pad of an own block: other parts may use it."""
+        if any(self.plan.part_of_original(edge.source) not in (None, self.number) for edge in block.incoming_edges):
+            self.entries[label] = self._entry_name(block)
+
+    def restrict_functions(self):
+        """The passes visit the functions of these tables."""
+        aux = self.plan.module.aux_data
+        own = {function.uuid for function in self.plan.functions
+               if any(self.owns(block) for block in function.get_all_blocks())}
+        for name in ("functionEntries", "functionBlocks", "functionNames"):
+            table = aux.get(name)
+            if table is not None:
+                table.data = {key: value for key, value in table.data.items() if getattr(key, "uuid", key) in own}
+
+
+def rewrite_part(pipeline, plan, number):
+    """The rest of a rewrite for one part, after TeapotPipeline.prepare. Not to be undone: fork before."""
+    pipeline.part = part = Part(plan, number)
+    pipeline.linked_component = replace(pipeline.linked_component, component_id=plan.component_id(number))
+    pipeline.component_guard_base.name = pipeline.linked_component.guard_base_name
+    part.restrict_functions()
+    pipeline.rewrite()
+    _cut(pipeline, part)
+    pipeline.finish()
+
+
+def _external(module, name):
+    """An undefined symbol for something in another part."""
+    existing = next(module.symbols_named(name), None)
+    if existing is not None:
+        return existing
+    symbol = gtirb.Symbol(name=name, payload=gtirb.ProxyBlock(module=module), module=module)
+    module.aux_data["elfSymbolInfo"].data[symbol] = (0, "NOTYPE", "GLOBAL", "HIDDEN", 0)
+    return symbol
+
+
+class _Moves:
+    """Where the bytes of the kept slices of an interval go."""
+
+    def __init__(self, slices):
+        self.slices, self.shifts, self.size = list(slices), [], 0
+        for start, end in self.slices:
+            self.shifts.append(self.size - start)
+            self.size += end - start
+        self.starts = [start for start, _ in self.slices]
+
+    def __call__(self, offset):
+        index = bisect.bisect_right(self.starts, offset) - 1
+        if index < 0 or offset >= self.slices[index].end:
+            return None
+        return offset + self.shifts[index]
+
+
+def _reduce(interval, moves):
+    """Leave only the kept slices. Blocks outside are detached, those inside keep their identity."""
+    expressions = {}
+    for offset, expression in interval.symbolic_expressions.items():
+        place = moves(offset)
+        if place is not None:
+            expressions[place] = expression
+    contents = b"".join(bytes(interval.contents[start:end]) for start, end in moves.slices)
+    for block in list(interval.blocks):
+        place = moves(block.offset)
+        if place is None:
+            block.byte_interval = None
+        else:
+            block.offset = place
+    interval.contents = contents
+    interval.size = interval.initialized_size = len(contents)
+    interval.symbolic_expressions = expressions
+
+
+def _is_gone(node):
+    return isinstance(node, gtirb.Node) and not isinstance(node, (gtirb.Module, gtirb.IR)) and node.module is None
+
+
+def _cut(pipeline, part):
+    """Reduce the module to one part and give what the parts share its common name."""
+    plan, number, module = part.plan, part.number, pipeline.module
+    last = number == plan.count - 1
+
+    def own_slice(interval, first):
+        return [Slice(first[number - 1].offset if number else 0, interval.size if last else first[number].offset)]
+    slices = {
+        plan.text: own_slice(plan.text, plan.first),
+        plan.copy: own_slice(plan.copy, [plan.copies[block.uuid] for block in plan.first]),
+        plan.trampolines: [piece for piece, owner in plan.trampoline_slices if owner == number],
+        plan.counters: [piece for piece, owner in plan.counter_slices if owner == number],
+    }
+    # The labels of the section bounds are blocks without a size; they go to the new ends.
+    bounds = [symbol.referent for symbol in pipeline.local_section_bounds]
+    for block in bounds:
+        block.byte_interval = None
+    moves = {interval: _Moves(pieces) for interval, pieces in slices.items() if interval is not None}
+    for interval, move in moves.items():
+        _reduce(interval, move)
+    for block, interval, at_end in zip(bounds, (plan.text, plan.text, plan.copy, plan.copy), (0, 1, 0, 1)):
+        block.offset = interval.size if at_end else 0
+        block.byte_interval = interval
+    if number:
+        kept = {interval.section for interval in moves} | {pipeline.guard_section}
+        for section in [section for section in module.sections if section not in kept]:
+            module.sections.discard(section)
+    if module.entry_point is not None and _is_gone(module.entry_point):
+        module.entry_point = None
+    _reduce_tables(module, moves)
+    _share_symbols(pipeline, part)
+    _reduce_cfg(module)
+    pads = pipeline.state.pads.require("the cut into parts")
+    alive = {block.uuid for block in module.code_blocks}
+    pipeline.state.pads.replace(type(pads)(*(frozenset(blocks & alive) for blocks in (
+        pads.padded_blocks, pads.copy_blocks, pads.resumptions))))
+    pipeline.checkpoint_block_uuids &= alive
+    pipeline._refresh_register_analysis()
+
+
+def _reduce_tables(module, moves):
+    """Drop the entries of what is gone, and move those that name a place in a reduced interval."""
+    for name, table in list(module.aux_data.items()):
+        data = table.data
+        if not isinstance(data, dict) or not data:
+            continue
+        kept = {}
+        for key, value in data.items():
+            if isinstance(key, gtirb.Offset):
+                if key.element_id in moves:
+                    place = moves[key.element_id](key.displacement)
+                    if place is None:
+                        continue
+                    key = gtirb.Offset(key.element_id, place)
+                elif _is_gone(key.element_id):
+                    continue
+            elif _is_gone(key) and not isinstance(key, gtirb.Symbol):
+                continue
+            if isinstance(value, set) and any(isinstance(item, gtirb.Node) for item in value):
+                value = {item for item in value if not _is_gone(item)}
+            kept[key] = value
+        if len(kept) != len(data) or name in ("symbolicExpressionSizes", "functionBlocks", "functionEntries"):
+            table.data = kept
+
+
+def _share_symbols(pipeline, part):
+    plan, module = part.plan, pipeline.module
+    info = module.aux_data["elfSymbolInfo"].data
+    forwarding = module.aux_data.get("symbolForwarding")
+    forwarding = forwarding.data if forwarding is not None else {}
+    names = dict(plan.shared)
+    names.update(part.entries)
+    replaced = {}
+
+    def replacement(symbol):
+        """The symbol to use for one that this part does not define."""
+        if not _is_gone(symbol.referent):
+            return symbol
+        if symbol not in replaced:
+            if symbol in forwarding:  # to a library or to the loader's copy: the printer writes that name
+                symbol.referent = gtirb.ProxyBlock(module=module)
+                replaced[symbol] = symbol
+            elif symbol in names:
+                replaced[symbol] = _external(module, names[symbol])
+            else:
+                raise PartError(f"part {part.number} uses {symbol.name}, which its owner does not share")
+        return replaced[symbol]
+
+    for interval in module.byte_intervals:
+        for offset, expression in list(interval.symbolic_expressions.items()):
+            if not any(_is_gone(symbol.referent) for symbol in expression.symbols):
+                continue
+            if isinstance(expression, gtirb.SymAddrConst):
+                new = gtirb.SymAddrConst(expression.offset, replacement(expression.symbol), expression.attributes)
+            else:
+                # The assembler can write A - B for an A elsewhere only if B is a label of the same section.
+                base = expression.symbol2.referent
+                if (_is_gone(base) or getattr(base, "byte_interval", None) is not interval or expression.scale != 1):
+                    raise PartError(f"the difference {expression.symbol1.name} - {expression.symbol2.name} spans "
+                                    "two parts")
+                new = gtirb.SymAddrAddr(expression.scale, expression.offset, replacement(expression.symbol1),
+                                        expression.symbol2, expression.attributes)
+            interval.symbolic_expressions[offset] = new
+    cfi = module.aux_data.get("cfiDirectives")
+    for offset, directives in (cfi.data.items() if cfi is not None else ()):
+        for index, (directive, operands, reference) in enumerate(directives):
+            symbol = module.ir.get_by_uuid(getattr(reference, "uuid", reference))
+            if isinstance(symbol, gtirb.Symbol) and _is_gone(symbol.referent):
+                directives[index] = (directive, operands, replacement(symbol))
+    for symbol in [symbol for symbol in module.symbols if _is_gone(symbol.referent)]:
+        module.symbols.discard(symbol)
+        info.pop(symbol, None)
+        forwarding.pop(symbol, None)
+    for symbol, name in names.items():
+        if symbol.module is module and isinstance(symbol.referent, gtirb.ByteBlock):
+            alias = gtirb.Symbol(name=name, payload=symbol.referent, at_end=symbol.at_end, module=module)
+            info[alias] = (0, "NOTYPE", "GLOBAL", "HIDDEN", 0)
+
+
+def _reduce_cfg(module):
+    cfg = module.ir.cfg
+    elsewhere = None
+    for edge in list(cfg):
+        if _is_gone(edge.source):
+            cfg.discard(edge)
+        elif _is_gone(edge.target):
+            if elsewhere is None:
+                elsewhere = gtirb.ProxyBlock(module=module)
+            cfg.discard(edge)
+            cfg.add(gtirb.Edge(edge.source, elsewhere, edge.label))

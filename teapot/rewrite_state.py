@@ -29,6 +29,13 @@ class Product(Generic[T]):
         self._state, self._value = self._DONE, value
         return value
 
+    def replace(self, value: T) -> T:
+        """A smaller result, when a rewrite goes on with a part of the program."""
+        if self._state != self._DONE:
+            raise RuntimeError(f"{self.name} is {self._state}")
+        self._value = value
+        return value
+
     def disable(self, reason: str):
         if self._state != self._NOT_RUN:
             raise RuntimeError(f"{self.name} was already {self._state}")

@@ -11,6 +11,7 @@ from gtirb_capstone.instructions import GtirbInstructionDecoder
 from teapot.arch.architecture import Architecture
 from teapot.configs.blacklist import is_blacklisted_function
 from teapot.passes.mixins import VisitorPassMixin
+from teapot.passes.mixins.visitor_pass_mixin import block_order
 from teapot.datacls.copied_section_mapping import CopiedSectionMapping
 from teapot.configs.runtime import SYMBOL_SUFFIX
 from teapot.utils.misc import distinguish_edges, generate_distinct_label_name
@@ -41,7 +42,7 @@ class TextIndirectBranchTransformPass(VisitorPassMixin):
                  decoder: GtirbInstructionDecoder, arch: Architecture,
                  reg_manager: LiveRegisterManager = None, landing_pad_targets=None,
                  required_target_symbols=(), potential_targets=frozenset(),
-                 flags_dead_blocks=frozenset(), state=None):
+                 flags_dead_blocks=frozenset(), state=None, part=None):
         self.text_section = text_section
         # The rewrite's state (teapot/rewrite_state.py), which receives the
         # marked targets and the direct-entry pads.
@@ -60,11 +61,15 @@ class TextIndirectBranchTransformPass(VisitorPassMixin):
                            "moved-by-rewriter": 0}
         # Label base name -> the direct call and jump operands that should skip that pad.
         self.direct_entries = {}
+        self.entry_blocks = {}
+        # The same for pads in other parts of the program (teapot/parts.py): symbol -> operands.
+        self.entries_elsewhere = {}
         # Symbols naming a block padded at its start; the pipeline checks at the
         # end that each still names a marker.
         self.marked_symbols = []
 
         self.decoder = decoder
+        self.part = part  # teapot/parts.py
 
     def begin_module(self, module: gtirb.Module, functions, rewriting_ctx: RewritingContext) -> None:
         super().begin_module(module, functions, rewriting_ctx)
@@ -73,6 +78,8 @@ class TextIndirectBranchTransformPass(VisitorPassMixin):
         self.direct_entries = {}
         self.marked_symbols = []
         self.visit_functions(functions, self.text_section)
+        if self.part is not None:
+            self._find_entries_of_other_parts()
         counts = ", ".join(f"{name} {count}" for name, count in self.pad_counts.items() if count)
         print(f"[teapot] normal-text pads: {counts}", flush=True)
 
@@ -129,7 +136,7 @@ class TextIndirectBranchTransformPass(VisitorPassMixin):
         pads: a branch relaxed into an indirect one must land on the pad again.
         """
         direct_entry_pads = {}
-        if not self.direct_entries:
+        if not self.direct_entries and not self.entries_elsewhere:
             return direct_entry_pads
         labels = {}
         for symbol in module.symbols:
@@ -137,9 +144,12 @@ class TextIndirectBranchTransformPass(VisitorPassMixin):
                 # The assembler adds a per-patch suffix to local labels.
                 end = symbol.name.rindex(SYMBOL_SUFFIX) + len(SYMBOL_SUFFIX)
                 labels[symbol.name[:end]] = symbol
-        targets = {}
+        targets = {id(expression): (expression, label)
+                   for label, expressions in self.entries_elsewhere.items() for expression in expressions}
         for base, expressions in self.direct_entries.items():
             label = labels[base]
+            if self.part is not None:
+                self.part.share_entry(label, self.entry_blocks[base])
             for expression in expressions:
                 targets[id(expression)] = (expression, label)
         moved = 0
@@ -274,19 +284,59 @@ class TextIndirectBranchTransformPass(VisitorPassMixin):
         # Distinct blocks may have overlapping addresses. JALR clears bit zero.
         return not block.address <= (target.address & ~1) < block.address + block.size
 
-    def visit_code_block(self, block: gtirb.CodeBlock, function: Function = None):
+    def _pad_reason(self, block):
+        """Why the block needs a pad, or None; and its incoming indirect edges."""
         incoming_edges = list(block.incoming_edges)
-        non_fallthrough_edges, fallthrough_edges = distinguish_edges(incoming_edges)
-
-        required_entry = any(symbol.name in self.required_target_symbols for symbol in block.references)
-        indirect_edges = [e for e in non_fallthrough_edges
+        indirect_edges = [e for e in distinguish_edges(incoming_edges)[0]
                           if e.label.type in (gtirb.cfg.Edge.Type.Call, gtirb.cfg.Edge.Type.Branch)
                           and not e.label.direct]
-        reason = ("exported" if required_entry else
+        reason = ("exported" if any(symbol.name in self.required_target_symbols for symbol in block.references) else
                   "indirect-edge" if indirect_edges else
                   # Sometimes GTIRB doesn't detect indirect branches
                   "no-predecessor" if len(incoming_edges) == 0 else
                   "potential" if block.uuid in self.potential_targets else None)
+        return reason, indirect_edges
+
+    def _find_entries_of_other_parts(self):
+        """Direct transfers of this part into another one skip the pad there, too, if its owner puts a label after it.
+
+        The owner decides that in visit_code_block. The same questions have the same answers here, because nothing has
+        been inserted yet.
+        """
+        plan = self.part.plan
+        callers = {}
+        for interval in self.text_section.byte_intervals:
+            for source in interval.blocks:
+                if isinstance(source, gtirb.CodeBlock) and self.part.owns(source):
+                    for edge in source.outgoing_edges:
+                        if (edge.label is not None and edge.label.direct and
+                                edge.label.type in (gtirb.cfg.Edge.Type.Call, gtirb.cfg.Edge.Type.Branch) and
+                                isinstance(edge.target, gtirb.CodeBlock) and
+                                edge.target.section is self.text_section and not self.part.owns(edge.target)):
+                            callers.setdefault(edge.target, []).append(source)
+        for block in sorted(callers, key=block_order):
+            function = plan.function_of(block)
+            if function is None or is_blacklisted_function(function, getattr(self, "ifunc_resolver_index", None)):
+                continue
+            expressions = {id(expression): expression for expression in map(self._direct_operand, callers[block])
+                           if isinstance(expression, gtirb.SymAddrConst) and expression.offset == 0 and
+                           expression.symbol.referent is block and not expression.symbol.at_end}
+            if (not expressions or self._pad_reason(block)[0] is None or
+                    self.rewriting_ctx.resolve_insert_location(block, 0) != (block, 0)):
+                continue
+            if self.arch.indirect_transform_uses_live_registers() and self.reg_manager is not None:
+                self.reg_manager.analyze(function)
+            patch = self._indirect_transform_target_patch(
+                next(iter(expressions.values())).symbol, function, block, 0, block.uuid,
+                flags_live=block.uuid not in self.flags_dead_blocks)
+            if not _rewriter_wraps(patch.constraints):
+                self.entries_elsewhere[self.part.entry_symbol(block)] = list(expressions.values())
+
+    def visit_code_block(self, block: gtirb.CodeBlock, function: Function = None):
+        incoming_edges = list(block.incoming_edges)
+        fallthrough_edges = distinguish_edges(incoming_edges)[1]
+        reason, indirect_edges = self._pad_reason(block)
+        required_entry = reason == "exported"
         if self._preserve_lrsc(block) and block.uuid not in self.arch.lrsc_heads:
             if required_entry or any(not self._pcrel_jump_misses(e.source, block) for e in indirect_edges):
                 raise ValueError("indirect entry inside an RV64 LR/SC retry loop")
@@ -330,6 +380,7 @@ class TextIndirectBranchTransformPass(VisitorPassMixin):
             if operands and not _rewriter_wraps(constraints):
                 label = generate_distinct_label_name(DIRECT_ENTRY_PREFIX, block.uuid)
                 self.direct_entries[label] = operands
+                self.entry_blocks[label] = block
                 patch = _followed_by_label(patch, label)
             insert(block, 0, Patch.from_function(patch, constraints))
 
