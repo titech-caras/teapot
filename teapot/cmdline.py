@@ -42,20 +42,13 @@ def rewrite(args):
     runtime_contract = load_runtime_contract(args.runtime_contract)
     runtime_contract.check_nested_density(args.nested_density)
     ir = load_ir(args.input)
-    value_translation = None
-    if args.aarch64_value_translation:
-        from teapot.arch.aarch64.value_translation import ValueTranslation
-        if ir.modules[0].isa != gtirb.Module.ISA.ARM64:
-            raise ValueError("--aarch64-value-translation needs an AArch64 program")
-        value_translation = ValueTranslation()
-        value_translation.plan(ir.modules[0])
     options = InstrumentationOptions(
         **cli_options.shared_fields(args),
         **{cli_options.PARTS[name]: False for name in args.disable},
         debug_source=args.debug_source,
         enable_fault_training=args.adaptive_fault_precheck,
         enable_fault_publishing=args.adaptive_fault_precheck)
-    TeapotPipeline(ir, options, runtime_contract=runtime_contract, value_translation=value_translation).run()
+    TeapotPipeline(ir, options, runtime_contract=runtime_contract).run()
     return ir, runtime_contract
 
 

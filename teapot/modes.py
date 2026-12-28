@@ -56,9 +56,7 @@ COMPONENT_FIXED = {
 }
 COMPONENT_FREE = frozenset({"target_identification", "enable_fault_training",
                             "enable_fault_continue", "enable_fault_continue_secret_indirect",
-                            "enable_transient_store_guard", "nested_density",
-                            "aarch64_narrow_table_islands", "aarch64_value_translation",
-                            "assume_private_jump_tables"})
+                            "enable_transient_store_guard", "nested_density"})
 
 
 def validate_options(options, isa: str, *, component: bool = False) -> ModeSpec:

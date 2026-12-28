@@ -21,6 +21,7 @@ PARTS = {
 }
 
 _CONTRACT = "the file given to --runtime-contract says it"
+_TABLES = "leave it out, jump tables stay as they are and the loaded values are translated"
 REPLACED = {
     "--dift-layout": f"leave it out, {_CONTRACT}",
     "--riscv-profile": f"leave it out, {_CONTRACT}",
@@ -34,8 +35,11 @@ REPLACED = {
     "--force-checkpoint-df": "leave it out, there is no replacement",
     "--x64-vector-state": "leave it out, each branch saves what is in use",
     "--transient-store-guard-gated": "leave it out, the guard checks every store",
-    "--aarch64-narrow-table-islands-assume-unproved": "use --aarch64-value-translation",
-    "--aarch64-narrow-table-islands-input-elf": "use --aarch64-value-translation",
+    "--aarch64-value-translation": "leave it out, this is always done",
+    "--aarch64-narrow-table-islands": _TABLES,
+    "--aarch64-narrow-table-islands-assume-unproved": _TABLES,
+    "--aarch64-narrow-table-islands-input-elf": _TABLES,
+    "--assume-private-jump-tables": _TABLES,
 }
 
 
@@ -56,7 +60,7 @@ def part_list(text):
 
 
 def add_shared_options(parser):
-    """What is simulated, and how AArch64 jump tables are treated."""
+    """What is simulated."""
     simulation = parser.add_argument_group("simulation")
     simulation.add_argument("--nested-density", type=int, choices=range(4), metavar="J",
                             help="nested speculation: take 2^J samples (0 to 3, default 0) each time the visits of a "
@@ -71,14 +75,6 @@ def add_shared_options(parser):
     simulation.add_argument("--target-identification", choices=("software", "aarch64-bti-pac"), default="software",
                             help="how targets of indirect jumps are recognized; aarch64-bti-pac needs its runtime and "
                                  "linker script")
-    tables = parser.add_argument_group("AArch64 byte and halfword jump tables")
-    tables.add_argument("--aarch64-value-translation", action="store_true",
-                        help="leave the tables as they are and translate the loaded value, instead of widening them")
-    tables.add_argument("--aarch64-narrow-table-islands", action="store_true",
-                        help="keep narrow tables and jump through marked stubs")
-    tables.add_argument("--assume-private-jump-tables", action="store_true",
-                        help="widen also where the address of a table leaves the function; unsafe if other code reads "
-                             "the table")
 
 
 def shared_fields(args):
@@ -89,10 +85,7 @@ def shared_fields(args):
     return dict(nested_density=args.nested_density, enable_fault_continue=fault_continue,
                 enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect,
                 enable_transient_store_guard=args.transient_store_guard,
-                target_identification=args.target_identification,
-                aarch64_value_translation=args.aarch64_value_translation,
-                aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
-                assume_private_jump_tables=args.assume_private_jump_tables)
+                target_identification=args.target_identification)
 
 
 def refuse(program, error):

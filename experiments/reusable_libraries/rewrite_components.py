@@ -18,7 +18,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from uuid import UUID
 
 # The repository root holds the teapot, experiments and tools packages imported below. Put it
 # first on the path, so the script imports its own checkout and runs by its file path from any
@@ -369,7 +368,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     module = ir.modules[0]
     isa, target = for_machine(item['machine'])
     value_translation = None
-    if args.instrumentation_options.aarch64_value_translation:
+    if isa == 'ARM64':  # before the conversion moves anything
         from teapot.arch.aarch64.value_translation import ValueTranslation
         value_translation = ValueTranslation()
         value_translation.plan(module)
@@ -389,15 +388,6 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     if isa == 'ARM64':
         from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import record_got_relocations
         record_got_relocations(module, item)
-        # Bind proved pointer returns directly to the untouched standalone IR.
-        # No ordinary link/re-lift, origin records or UUID correspondence needed.
-        from tools.sharedlib.aarch64_return_abi import produce
-        from teapot.utils.return_abi import POINTER_RETURNS, SCHEMA, function_fingerprint
-        evidence = produce(item['path'], lifted)
-        module.aux_data[POINTER_RETURNS] = gtirb.AuxData({
-            UUID(row['function_uuid']): (function_fingerprint(module, UUID(row['function_uuid'])), row['id'])
-            for row in evidence['records']}, SCHEMA)
-        dump(directory / 'pointer-return-contracts.json', evidence)
     library_tls = convert_module(args, converter, module, item, priority, directory)
     own_exports = exports(item, converter)
     private_namesakes = converter.rename_private_export_namesakes(module, item, own_exports)
@@ -498,8 +488,6 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         recorded.append(assembly.name)
     if args.preserve_selected_lifecycle:
         recorded.append("lifecycle.json")
-    if isa == 'ARM64':
-        recorded.append('pointer-return-contracts.json')
     result = {"component_id": component_id, "role": item["role"], "input_sha256": item["sha256"],
               "allow_runtime_symbol_lookup": item.get("allow_runtime_symbol_lookup", False),
               "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
@@ -665,8 +653,7 @@ def main():
                "external_libraries": sorted((item["soname"], item["sha256"]) for item in external),
                **tool_key,
                "runtime_contract": contract_identity(args.contract),
-               "options": {k:v for k,v in asdict(args.instrumentation_options).items()
-                           if k not in ("aarch64_narrow_table_islands", "aarch64_value_translation") or v}, "ROB_LEN": ROB_LEN,
+               "options": asdict(args.instrumentation_options), "ROB_LEN": ROB_LEN,
                "target_identification": args.target_identification,
                "liveness_contract": "standalone-ddisasm-abi-v1",
                "conversion_options": conversion_options,
@@ -674,8 +661,7 @@ def main():
                "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
                "relocation_complete_data": args.relocation_complete_data,
                "dift_layout": args.contract.abi['dift.layout'], 'isa': isa,
-               'component_targets_sha256': sha(args.teapot / 'experiments/reusable_libraries/targets.py'),
-               'pointer_contract_producer_sha256': sha(args.teapot / 'tools/sharedlib/aarch64_return_abi.py')}
+               'component_targets_sha256': sha(args.teapot / 'experiments/reusable_libraries/targets.py')}
     if profile == PURE:
         context.update(converter.pure_cache_identity())
     if args.riscv64_compared_end_pointers:

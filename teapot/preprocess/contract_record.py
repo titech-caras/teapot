@@ -57,9 +57,6 @@ def module_contract(contract, required_bits: int, options, component_id=None) ->
     for name in _FAULT_CONTINUE_OPTIONS:
         if not recorded_options.get(name):
             recorded_options.pop(name, None)
-    for name in ("aarch64_narrow_table_islands", "aarch64_value_translation"):
-        if not recorded_options.get(name):
-            recorded_options.pop(name, None)
     if contract.nested:
         # The emitted contract retains this field for existing hashed binaries.
         recorded_options["nested_policy"] = "hashed"

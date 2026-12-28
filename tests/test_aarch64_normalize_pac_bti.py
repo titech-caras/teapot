@@ -30,7 +30,7 @@ class NormalizeOriginalPacBtiTests(unittest.TestCase):
             names = [type(p).__name__ for p in arch.normalize_passes(decoder, None)]
             self.assertNotIn("NormalizeOriginalPacBtiPass", names)
             self.assertNotIn("AArch64SignReturnAddressesPass", names)
-        # Return signing follows the byte jump-table widening's layout check.
+        # Return signing has a round of its own behind the others.
         self.assertEqual([type(p).__name__ for p in AArch64BTIPACArchitecture().late_normalize_passes(decoder)],
                          ["AArch64SignReturnAddressesPass"])
         self.assertEqual(AArch64BTIArchitecture().late_normalize_passes(decoder), [])

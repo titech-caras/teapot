@@ -21,16 +21,6 @@
 | `--target-identification software\|aarch64-bti-pac` | `software` | How targets of indirect jumps are recognized on wrong paths. `aarch64-bti-pac` uses the CPU's BTI and PAC, see [BTI.md](../experiments/hardware_targets/BTI.md). |
 | `--adaptive-fault-precheck` | off | Loads that often fault on wrong paths get a check in front, which is faster than the fault, see [adaptive-prechecks.md](adaptive-prechecks.md). A fault then ends the wrong path. |
 
-## AArch64 jump tables
-
-Compilers store some switch tables as bytes or halfwords, which are too small for the distances in the rewritten program. By default Teapot replaces such a table by a wider one where it can prove that nothing else reads it. A table that stays narrow is recorded and checked after the final link by `transfer_audit`; a table that Teapot does not understand stops the rewrite. The alternatives:
-
-| Option | Meaning |
-|---|---|
-| `--aarch64-value-translation` | Leaves the tables as they are and translates the value that was loaded. A table entry that no jump known to Teapot reads stops the rewrite. |
-| `--assume-private-jump-tables` | Widens also where the proof fails only because the table's address leaves the function, see [private-jump-tables.md](private-jump-tables.md). Unsafe if other code reads the table. |
-| `--aarch64-narrow-table-islands` | Keeps the narrow tables and sends the jumps through stubs within reach. |
-
 ## Output
 
 | Option | Default | Meaning |

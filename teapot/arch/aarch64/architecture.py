@@ -57,17 +57,7 @@ class AArch64Architecture(
         from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import (
             NormalizeAArch64GotAnchorsPass,
         )
-        if getattr(self, 'value_translation', False):
-            return [NormalizeAArch64GotAnchorsPass(decoder)]
-        from teapot.passes.preprocessing.widen_aarch64_byte_jump_tables_pass import (
-            WidenAArch64ByteJumpTablesPass,
-        )
-
-        # DDisasm supplies relocatable page/GOT references. Widening remains a
-        # rewriter transformation because instrumentation can grow the table.
-        return [NormalizeAArch64GotAnchorsPass(decoder), WidenAArch64ByteJumpTablesPass(
-            assume_private_jump_tables=getattr(self, 'assume_private_jump_tables', False),
-            islands=getattr(self, 'narrow_table_islands', None))]
+        return [NormalizeAArch64GotAnchorsPass(decoder)]
 
     def relax_conditional_branches(self, module, *, direct_pads) -> None:
         from gtirb_capstone.instructions import GtirbInstructionDecoder

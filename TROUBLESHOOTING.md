@@ -20,7 +20,7 @@ The changes are applied after that, which can take long for large programs. `--r
 
 **A table or a jump is "refused" on AArch64**
 
-Teapot does not understand a switch table. Try `--aarch64-value-translation`, see [docs/options.md](docs/options.md#aarch64-jump-tables).
+Teapot does not understand how the program computes the target of a jump, or it found a table of jump distances that no known jump reads. In both cases the rewritten program could jump to a wrong place. Hand-written assembly and computed `goto` with distances instead of addresses are typical reasons. The message names the address in the original program. [How jump tables are treated](docs/internals.md#jump-tables-on-aarch64).
 
 **Warnings**
 

@@ -63,6 +63,12 @@ A number in a data section can be a pointer or just a number, and in a rewritten
 
 On RISC-V, addresses relative to `gp` are replaced by normal ones before the code is copied. The rewrite stops if DDisasm left such an address or a PC-relative pair unresolved.
 
+## Jump tables on AArch64
+
+Compilers store some switch tables as bytes or halfwords: the distance from a place in the code to the case, in instructions. The rewritten program is larger, and these distances would not fit any more. Teapot leaves the tables as they are and translates the value after it was loaded, through a read-only list for each jump that has the new place for every old value. The list holds the places that the original table names. Any other value goes to a stop: a wrong path ends there, and in the normal execution the program ends with `Teapot: jump-table value without a known target`, which means that the analysis missed a case. Tables with 32-bit entries stay and get new distances.
+
+The rewrite stops if a jump goes to a computed address that is no such table, if the code uses an address inside a function in another way, or if the disassembler found entries that none of the known jumps reads.
+
 ## Limits of the analysis
 
 - One thread. The runtime does not support programs that start threads.

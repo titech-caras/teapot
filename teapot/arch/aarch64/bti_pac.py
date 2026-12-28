@@ -32,8 +32,7 @@ class AArch64BTIPACArchitecture(AArch64BTIArchitecture):
         )
 
         # Signing inserts an authentication before every return, which moves
-        # the case labels the byte jump-table widening checks against the
-        # table, so it follows the normalize round.
+        # code, so it follows the normalize round.
         return [AArch64SignReturnAddressesPass(self, decoder)]
 
     @staticmethod

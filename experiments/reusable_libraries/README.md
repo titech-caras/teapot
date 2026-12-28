@@ -99,7 +99,7 @@ For another architecture, `--cc` names its GCC and `--external` its libraries, f
 
 ### Rewriting
 
-`--nested-density`, `--no-fault-continue`, `--fault-continue-secret-indirect`, `--no-transient-store-guard` and the options for AArch64 jump tables mean the same as in [docs/options.md](../../docs/options.md) and hold for all parts. Adaptive prechecks, source lines and `--disable` are not available.
+`--nested-density`, `--no-fault-continue`, `--fault-continue-secret-indirect` and `--no-transient-store-guard` mean the same as in [docs/options.md](../../docs/options.md) and hold for all parts. Adaptive prechecks, source lines and `--disable` are not available.
 
 `--riscv64-compared-end-pointers` answers the refusal `RV64_SKIPPED_ANCHOR … compared only`: an address that points into a section that is not printed, and that is only compared, is taken as the end of the data block in front of it, as in a loop over an array.
 

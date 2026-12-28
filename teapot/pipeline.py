@@ -126,7 +126,6 @@ def _add_arch_feature(module: gtirb.Module, feature: str):
 
 @dataclass(frozen=True)
 class InstrumentationOptions:
-    assume_private_jump_tables: bool = False
     enable_dift: bool = True
     lazy_transient_dift: bool = True
     enable_asan: bool = True
@@ -151,8 +150,6 @@ class InstrumentationOptions:
     enable_fault_continue: bool = False
     enable_fault_continue_secret_indirect: bool = False
     enable_transient_store_guard: bool = False
-    aarch64_narrow_table_islands: bool = False
-    aarch64_value_translation: bool = False
 
 
 def runtime_imports(arch, runtime_contract, options=None):
@@ -200,9 +197,8 @@ class TeapotPipeline:
                  value_translation=None):
         self.ir = ir
         self.options = options
-        # Planned on the fresh lift (teapot/arch/aarch64/value_translation.py).
-        if (value_translation is not None) != options.aarch64_value_translation:
-            raise ValueError('--aarch64-value-translation needs its plan, made before anything moves code')
+        # The plan for AArch64 jump tables (teapot/arch/aarch64/value_translation.py), if the caller changes the
+        # lift before run(). Otherwise run() makes it.
         self.value_translation = value_translation
         self.linked_component = linked_component
         self.fault_training_sites = tuple(fault_training_sites)
@@ -257,18 +253,10 @@ class TeapotPipeline:
         self.mode = validate_options(self.options, self.arch.name, component=self.linked_component is not None)
         if self.mode.architecture is not None:
             self.arch = self.mode.architecture()
-        if self.value_translation is not None:
-            if self.arch.name != 'aarch64' or self.options.aarch64_narrow_table_islands:
-                raise ValueError('--aarch64-value-translation requires AArch64 without islands')
-            object.__setattr__(self.arch, 'value_translation', True)
-        self.narrow_table_islands = None
-        if self.options.aarch64_narrow_table_islands:
-            if self.arch.name != 'aarch64':
-                raise ValueError('--aarch64-narrow-table-islands requires AArch64')
-            from teapot.arch.aarch64.narrow_islands import NarrowTableIslands
-            self.narrow_table_islands = NarrowTableIslands(self.arch.MAGIC_WORDS)
-            object.__setattr__(self.arch, "narrow_table_islands", self.narrow_table_islands)
-        object.__setattr__(self.arch, "assume_private_jump_tables", self.options.assume_private_jump_tables)
+        if self.arch.name == 'aarch64' and self.value_translation is None:
+            from teapot.arch.aarch64.value_translation import ValueTranslation
+            self.value_translation = ValueTranslation()
+            self.value_translation.plan(self.module)
         if self.runtime_contract is None:
             raise ValueError("select the runtime this rewrite will be linked with: the "
                              "lib<archive>.contract.json of its libcheckpoint archive (--runtime-contract)")
@@ -359,10 +347,6 @@ class TeapotPipeline:
             object.__setattr__(self.arch, "lrsc_blocks",
                                {block.uuid for loop in self.rv_retry_loops for block in loop.blocks})
             print(f"[teapot] preserved RV64 LR/SC loops: {len(self.rv_retry_loops)}", flush=True)
-        if self.narrow_table_islands and self.narrow_table_islands.insertions:
-            manager = PassManager()
-            manager.add(self.narrow_table_islands)
-            self._run_pass_manager(manager, 'narrow table base registers')
         self._create_instrumentation_sections()
         self._run_pad_passes()
         if self.rv_retry_loops:
@@ -408,9 +392,6 @@ class TeapotPipeline:
         # unanchored pad sits between the patches at a block's start and the
         # others. Before the relaxers, which must see the final layout.
         self._run_transient_coalescing_passes()
-
-        if self.narrow_table_islands:
-            self.narrow_table_islands.emit(self.module, require_marked_targets=self.options.enable_indirect_transform)
 
         if self.options.target_identification == 'aarch64-bti-pac':
             # Outline before the in-place branch relaxer grows joined byte

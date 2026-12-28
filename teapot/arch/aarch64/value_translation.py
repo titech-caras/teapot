@@ -1,4 +1,4 @@
-"""Opt-in: leave narrow jump tables alone and translate the loaded value.
+"""Leave narrow jump tables alone and translate the loaded value.
 
 A byte or halfword switch computes ``base + 4 * value`` with ``base`` from an
 ADR. A64 instructions are four bytes, so every value names one original

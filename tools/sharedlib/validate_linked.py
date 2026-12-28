@@ -326,8 +326,6 @@ def main():
         if components.exists():
             validate_linked_riscv_anchors(elf, json.loads(components.read_text())['components'])
     report = audit_binary(args.binary, strip_relocs=not args.keep_audit_relocs)
-    if report['narrow_table_fields']:
-        print(f'AArch64 signed narrow table fields verified: {report["narrow_table_fields"]}')
     if 'instrumented_ranges' in report:
         print(json.dumps(report, indent=2))
 

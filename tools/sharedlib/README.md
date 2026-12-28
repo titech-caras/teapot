@@ -6,7 +6,6 @@ To find gadgets in a program and its libraries, use the [component driver](../..
 |---|---|
 | `convert.py` | inspection and conversion: functions that the driver calls |
 | `validate_linked.py` | checks a linked, rewritten program |
-| `aarch64_return_abi.py` | finds functions that return pointers, from the debug information if there is any; used for AArch64 jump tables |
 | `pprinter_payload.py` | starts the printer for parts above protobuf's limit of 2 GiB; works only in the image |
 
 ## Checking a link

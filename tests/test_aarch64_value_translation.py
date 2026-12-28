@@ -10,9 +10,7 @@ from teapot.arch import AArch64Architecture
 from teapot.arch.aarch64.operands import aarch64_register_number
 from teapot.arch.aarch64.value_translation import ValueLookupPass, ValueTranslation
 from teapot.liveness import LiveRegisterManager
-from teapot.pipeline import InstrumentationOptions
 from test_live_register_preservation import make_module
-import test_widen_aarch64_byte_jump_tables as fixtures
 
 BR_X9 = 0xd61f0120
 
@@ -23,6 +21,35 @@ def code(words):
     return module, block
 
 
+def byte_switch():
+    """ADRP X12; ADD X10 (the table, 0x2000); NOP | CMP; B.HI | LDRB W9, [X10, W8, UXTW]; ADR X11 (the first case);
+    ADD X9, X11, W9, SXTB #2; BR X9 | two cases, which go back to the CMP. The lift has the second entry only."""
+    module, setup = code([0xb000000c, 0x9100018a, 0xd503201f, 0x7100051f, 0x540000c8,
+                          0x38684949, 0x1000006b, 0x8b298969, 0xd61f0120, 0x17fffffa, 0x17fffff9])
+    setup.size, interval = 12, setup.byte_interval
+    guard = gtirb.CodeBlock(offset=12, size=8, byte_interval=interval)
+    dispatch = gtirb.CodeBlock(offset=20, size=16, byte_interval=interval)
+    cases = [gtirb.CodeBlock(offset=36 + i * 4, size=4, byte_interval=interval) for i in range(2)]
+    targets = [gtirb.Symbol(f'case{i}', payload=b, module=module) for i, b in enumerate(cases)]
+    functions = module.aux_data['functionBlocks'].data
+    functions[next(iter(functions))] = {setup, guard, dispatch, *cases}
+    kinds = gtirb.Edge.Type
+    for source, target, *label in ((setup, guard, kinds.Fallthrough), (guard, dispatch, kinds.Fallthrough, True),
+                                   (guard, cases[1], kinds.Branch, True),
+                                   *((dispatch, case, kinds.Branch, False, False) for case in cases),
+                                   *((case, guard, kinds.Branch) for case in cases)):
+        module.ir.cfg.add(gtirb.Edge(source, target, gtirb.Edge.Label(*label)))
+    data = gtirb.ByteInterval(address=0x2000, contents=b'\0\1end', section=gtirb.Section(name='.rodata', module=module))
+    blocks = [gtirb.DataBlock(offset=at, size=size, byte_interval=data) for at, size in ((0, 1), (1, 1), (2, 3))]
+    table = gtirb.Symbol('table', payload=blocks[0], module=module)
+    interval.symbolic_expressions.update({
+        0: gtirb.SymAddrConst(0, table), 4: gtirb.SymAddrConst(0, table, {gtirb.SymbolicExpression.Attribute.LO12}),
+        24: gtirb.SymAddrConst(0, targets[0])})
+    data.symbolic_expressions[1] = gtirb.SymAddrAddr(4, 0, targets[1], targets[0])
+    module.aux_data['symbolicExpressionSizes'] = gtirb.AuxData({gtirb.Offset(data, 1): 1}, 'mapping<Offset,uint64_t>')
+    return module, dispatch, data
+
+
 def lists(plan, module):
     plan.emit(module)
     section = next(s for s in module.sections if s.name == '.teapot_value_lists')
@@ -31,7 +58,7 @@ def lists(plan, module):
 
 class ValueTranslationTests(unittest.TestCase):
     def fixture(self, *, signed=True, half=False):
-        _, module, _, _, block, data, _, _, _ = fixtures.WidenByteJumpTablesTests().loop_fixture(partial=True)
+        module, block, data = byte_switch()
         if not signed:
             block.byte_interval.contents[28:32] = (0x8b090969).to_bytes(4, 'little')
         if half:
@@ -55,9 +82,9 @@ class ValueTranslationTests(unittest.TestCase):
 
     def test_an_entry_that_no_known_dispatch_reads_is_refused(self):
         # Other code reads it (say a BLR). Its byte would keep the old distance, and that code jump to an old address.
-        for base, labelled, accepted in (('loop_case1', False, False),  # no dispatch counts from here
-                                         ('loop_case0', True, False),  # a second table with the base of a known one
-                                         ('loop_case0', False, True)):  # one more entry of the known table
+        for base, labelled, accepted in (('case1', False, False),  # no dispatch counts from here
+                                         ('case0', True, False),  # a second table with the base of a known one
+                                         ('case0', False, True)):  # one more entry of the known table
             with self.subTest(base=base, labelled=labelled):
                 module, _, data = self.fixture()
                 symbol = next(module.symbols_named(base))
@@ -230,11 +257,6 @@ class ValueTranslationTests(unittest.TestCase):
                         self.assertEqual(saved, given_back)
                         self.assertEqual(bool(saved), live_set != 'few')
                         self.assertEqual([i.mnemonic for i in code[:branch]].count('msr'), half and live_set == 'all')
-
-    def test_option_is_off_by_default(self):
-        self.assertFalse(InstrumentationOptions().aarch64_value_translation)
-        names = [type(p).__name__ for p in AArch64Architecture().normalize_passes(None, None)]
-        self.assertIn('WidenAArch64ByteJumpTablesPass', names)
 
 
 if __name__ == '__main__':

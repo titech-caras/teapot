@@ -1,11 +1,11 @@
-"""Fully instrumented comparison of value translation with the widened tables (run inside the pinned image).
+"""A fully instrumented program with jump tables against the native one (run inside the pinned image).
 
 python3 tests/aarch64_value_e2e.py OUT RUNTIME ASAN [nested]
 RUNTIME: a build folder with libcheckpoint.a and its contract (vma42), beside its source `libcheckpoint`;
 ASAN: a folder with libasan_preinit.o and libasan.so.5 (GCC 13's own library does not start under this QEMU).
 With `nested`, RUNTIME holds libcheckpoint_nested_hashed and the rewrite uses the campaigns' options.
-The program (fixtures/aarch64_values/taint.c) is rewritten both ways and run under QEMU: same output as the
-native program, same register tags after every jump, same reports, and simulated jumps to unknown values roll back.
+The program (fixtures/aarch64_values/taint.c) has to give the output of the native one and reach the same cases with
+labelled registers, both leaks behind a jump table are reported, and simulated jumps to unknown values roll back.
 """
 import collections
 import re
@@ -75,7 +75,7 @@ def main():
     nested = sys.argv[4:] == ['nested']
     library = runtime / ('libcheckpoint_nested_hashed' if nested else 'libcheckpoint')
     options = ['--transient-store-guard', '--fault-continue', '--nested-density', '0'] if nested else []
-    (out / 'stub.c').write_text('void probe(int where) {}\n')
+    (out / 'stub.c').write_text('#include <stdio.h>\nvoid probe(int where) { fprintf(stderr, "PROBE %d\\n", where); }\n')
     (out / 'probe.c').write_text(PROBE)
     data = b''.join(bytes((n, y)) for n in (*range(20), *range(20, 256, 5)) for y in (3, 200)) + bytes(
         b for n in (3, 9, 0, 40, 100, 255) for b in (n, n, 0, 3, 17 + n % 7, 9))
@@ -89,31 +89,30 @@ def main():
                  f'-Wl,-rpath,{work}'], work / 'compile.log')
         native = run(work / 'native', data)
         command(['ddisasm-aarch64', work / 'native', '--ir', work / 'lift.gtirb', '-j', '1'], work / 'lift.log')
-        runs = {}
-        for name, flags in dict(widened=[], values=['--aarch64-value-translation']).items():
-            command([sys.executable, '-B', '-m', 'teapot.cmdline', work / 'lift.gtirb', work / f'{name}.gtirb',
-                     '--runtime-contract', f'{library}.contract.json', *options, *flags],
-                    work / f'{name}.rewrite.log')
-            command(['gtirb-pprinter', '--ir', work / f'{name}.gtirb', '--asm', work / f'{name}.S'], work / f'{name}.print.log')
-            command(['aarch64-linux-gnu-gcc', '-o', work / name, work / f'{name}.S', out / 'probe.c', f'-I{runtime.parent}/libcheckpoint/include',
-                     # The statistics' layout depends on the runtime's nesting mode.
-                     '-DDIFT_XOR_MASK=0', *(['-DENABLE_NESTED_SPECULATION', '-DENABLE_HASHED_NESTED'] if nested else []),
-                     '-no-pie', '-nostartfiles', '-B/usr/lib/llvm-18/bin/', '-fuse-ld=lld', f'-Wl,-T,{TREE}/scripts/X64EarlyRuntime.ld', 
-                     asan / 'libasan_preinit.o', f'{library}.a', asan / 'libasan.so.5', '-lm'], work / f'{name}.link.log')
-            runs[name] = run(work / name, data)
-        old, new = runs['widened'], runs['values']
+        command([sys.executable, '-B', '-m', 'teapot.cmdline', work / 'lift.gtirb', work / 'inst.gtirb',
+                 '--runtime-contract', f'{library}.contract.json', *options], work / 'rewrite.log')
+        command(['gtirb-pprinter', '--ir', work / 'inst.gtirb', '--asm', work / 'inst.S'], work / 'print.log')
+        command(['aarch64-linux-gnu-gcc', '-o', work / 'inst', work / 'inst.S', out / 'probe.c',
+                 f'-I{runtime.parent}/libcheckpoint/include',
+                 # The statistics' layout depends on the runtime's nesting mode.
+                 '-DDIFT_XOR_MASK=0', *(['-DENABLE_NESTED_SPECULATION', '-DENABLE_HASHED_NESTED'] if nested else []),
+                 '-no-pie', '-nostartfiles', '-B/usr/lib/llvm-18/bin/', '-fuse-ld=lld',
+                 f'-Wl,-T,{TREE}/scripts/X64EarlyRuntime.ld', asan / 'libasan_preinit.o', f'{library}.a',
+                 asan / 'libasan.so.5', '-lm'], work / 'link.log')
+        new = run(work / 'inst', data)
+        cases = [line.split() for line in new['probes']]
+        leaks = {name.split('__teapot__')[0] for kind, name, _ in new['reports'] if kind.startswith('41')}
         checks = dict(
-            output=native['output'] == old['output'] == new['output'] and native['exit'] == new['exit'] == 0,
-            tags=old['probes'] == new['probes'] and len(new['probes']) > 0,
-            reports=old['reports'] == new['reports'] and (cc != 'clang' or any(k[0].startswith('45') for k in new['reports'])),
-            landing=any(k[1].startswith('inside') for k in new['reports']),
+            output=native['output'] == new['output'] and native['exit'] == new['exit'] == 0,
+            cases=len(cases) > 0 and [' '.join(c[:2]) for c in cases] == native['probes'],
+            labels=all(any(tag != '0' for tag in c[2:]) for c in cases),
+            reports=leaks == {'inside', 'secret'} and
+                    (cc != 'clang' or any(k[0].startswith('45') for k in new['reports'])),
             nesting=bool(new['depths']) and any(new['depths'][1:]) == nested,
             unknown_rolls_back=new['rollbacks'] is not None and new['rollbacks'][4] > 0)
-        print(cc, checks)
-        for name, r in runs.items():
-            print(' ', name, 'exit', r['exit'], r['output'], 'probes', len(r['probes']), 'rollbacks by reason', r['rollbacks'], 'checkpoints by depth', r['depths'])
-            for key, count in sorted(r['reports'].items()):
-                print('     ', *key, count)
+        print(cc, checks, 'exit', new['exit'], new['output'], 'rollbacks by reason', new['rollbacks'], 'checkpoints by depth', new['depths'])
+        for key, count in sorted(new['reports'].items()):
+            print('     ', *key, count)
         ok &= all(checks.values())
     raise SystemExit(0 if ok else 1)
 
