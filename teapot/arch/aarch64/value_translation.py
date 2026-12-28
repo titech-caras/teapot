@@ -65,6 +65,22 @@ def _writes(inst):
     return {aarch64_register_number(inst.reg_name(r)) for r in inst.regs_access()[1]}
 
 
+def _frame_slots(inst):
+    """{(base, offset): register} of an LDR, LDUR, LDP, STR, STUR or STP of X registers relative to SP or X29."""
+    word = _word(inst)
+    base, first = (word >> 5) & 31, word & 31
+    if base not in (29, 31):
+        return {}
+    if word & 0xff800000 == 0xf9000000:
+        return {(base, ((word >> 10) & 4095) * 8): first}
+    if word & 0xffa00c00 == 0xf8000000:
+        return {(base, (((word >> 12) & 511) ^ 256) - 256): first}
+    if word & 0xff800000 == 0xa9000000:
+        offset = ((((word >> 15) & 127) ^ 64) - 64) * 8
+        return {(base, offset): first, (base, offset + 8): (word >> 10) & 31}
+    return {}
+
+
 class ValueTranslation:
     """Finds the dispatches of the untouched lift, where a value still names an original address."""
 
@@ -89,14 +105,28 @@ class ValueTranslation:
         return self._address_at(block.byte_interval, block.offset + inst.address - block.address)
 
     def _definition(self, block, stop, reg):
-        """The last write of reg before index stop in this block; a call writes x0-x18 and x30."""
+        """The last write of reg before index stop in this block. Of the registers that a call may change, only
+        x0, x1 and x30 have a meaning after it: code that reads another one knows that the callee keeps it (GCC)."""
         body = self._body(block)
         for n in range(stop - 1, -1, -1):
-            if reg in _writes(body[n]) or body[n].group(CS_GRP_CALL) and not 19 <= reg <= 29:
+            if reg in _writes(body[n]) or body[n].group(CS_GRP_CALL) and reg in (0, 1, 30):
                 return n
 
-    def _sources(self, block, stop, reg):
-        """Every instruction that defines reg here, through moves and over all local paths.
+    def _spills(self, block):
+        """Slot -> every (block, index, register) of this block's function that stores there."""
+        group = self._members.get(block, ())
+        if id(group) not in self._stores:
+            stores = self._stores[id(group)] = defaultdict(list)
+            for b in group:
+                for n, inst in enumerate(self._body(b)):
+                    if not _word(inst) >> 22 & 1:
+                        for slot, reg in _frame_slots(inst).items():
+                            stores[slot].append((b, n, reg))
+        return self._stores[id(group)]
+
+    def _sources(self, block, stop, reg, spilled=False):
+        """Every instruction that defines reg here, through moves and over all local paths; with spilled also
+        through the stack, where any store of the function to the same slot counts.
 
         None stands for a value the function received, or one that arrives over
         an edge the lift does not have.
@@ -128,6 +158,8 @@ class ValueTranslation:
             elif word & 0xffe00c00 == 0x9a800000:  # CSEL Xd, Xn, Xm
                 pending.extend((block, n, r) for r in ((word >> 5) & 31, (word >> 16) & 31) if r != 31)
             else:
+                slot = next((s for s, r in _frame_slots(inst).items() if r == reg), None) if spilled else None
+                pending.extend(self._spills(block)[slot] if slot else ())
                 found.add((block, inst))
         return found
 
@@ -198,13 +230,7 @@ class ValueTranslation:
         """The table address where the code shows it, else nothing."""
         block, index, reg = dispatch.table
         return {self._expression_address(*s) if s is not None and s[1].mnemonic in ('add', 'adr') else None
-                for s in self._sources(block, index, reg)} - {None}
-
-    def _formed_addresses(self, block):
-        """The data addresses that the function of this block computes with ADRP and ADD."""
-        return {self._address_at(b.byte_interval, pos) for b in self._members.get(block, ())
-                for pos in range(b.offset, b.offset + b.size, 4)
-                if int.from_bytes(b.byte_interval.contents[pos:pos + 4], 'little') & 0xffc00000 == 0x91000000}
+                for s in self._sources(block, index, reg, spilled=True)} - {None}
 
     def _choose_targets(self, module):
         """Raw value -> original target, from the lifted fields and the original bytes.
@@ -227,13 +253,9 @@ class ValueTranslation:
         labels = sorted(set().union(*starts.values()) | {
             symbol_address(s) for s in module.symbols if isinstance(s.referent, gtirb.DataBlock) and not s.at_end})
         for d in self.dispatches:
-            positions = set(fields[d.base, d.width])
             if not starts[d.add]:
-                # The address was spilled or crossed a call. The first lifted field must then be the start, not a
-                # later entry: the function forms its address, and no other table is mixed into these fields.
-                starts[d.add] = {min(positions, default=-1)} & self._formed_addresses(d.block)
-                if not starts[d.add] or sum((o.base, o.width) == (d.base, d.width) for o in self.dispatches) > 1:
-                    self._refuse(d.address, 'the start of its table is not known')
+                self._refuse(d.address, 'the start of its table is not known')
+            positions = set(fields[d.base, d.width])
             for start in starts[d.add]:
                 n = bisect_right(labels, start)
                 interval = next(iter(module.byte_intervals_on(start)))
@@ -265,7 +287,7 @@ class ValueTranslation:
         """On the fresh lift, before anything moves code or data; blocks keep their identity afterwards."""
         module.aux_data.setdefault('alignment', gtirb.AuxData({}, 'mapping<UUID,uint64_t>'))
         module.aux_data.setdefault('symbolicExpressionSizes', gtirb.AuxData({}, 'mapping<Offset,uint64_t>'))
-        self._decoder, self._bodies = GtirbInstructionDecoder(module.isa), {}
+        self._decoder, self._bodies, self._stores = GtirbInstructionDecoder(module.isa), {}, {}
         members = module.aux_data['functionBlocks'].data.values()
         self._members = {b: group for group in members for b in group}
         self._entries = set().union(*module.aux_data['functionEntries'].data.values())
@@ -286,7 +308,7 @@ class ValueTranslation:
             d.block = next(b for b in module.code_blocks_on(d.add) if b.size)
             d.tail = d.block.address + d.block.size - d.add
             self._connect(module, d, {self.blocks[at] for at in d.targets.values()})
-        del self._bodies, self._members, self._entries, self._pointers
+        del self._bodies, self._stores, self._members, self._entries, self._pointers
 
     def _connect(self, module, d, targets):
         """Add the edges the lift missed, so that all targets get pads. Live registers known only from the

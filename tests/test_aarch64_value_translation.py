@@ -148,6 +148,27 @@ class ValueTranslationTests(unittest.TestCase):
                 plan.plan(module)
                 self.assertEqual(plan.dispatches, [])
 
+    def test_table_address_from_the_stack_and_across_a_call(self):
+        # Behind the ADD that forms the address in X10, and in front of the LDRB that uses it.
+        for spill, reload, message in (
+                (0xf90013ea, 0xf94013ea, None),  # STR X10, [SP, #32]; LDR X10, [SP, #32]
+                (0xf81e83aa, 0xf85e83aa, None),  # STUR and LDUR at [X29, #-24]
+                (0xa9012be9, 0xf9400fea, None),  # STP X9, X10, [SP, #16]; LDR X10, [SP, #24]
+                (0xf90013ea, 0xf94017ea, 'the start of its table is not known'),  # another slot
+                (0xf90013e0, 0xf94013ea, 'the start of its table is not known'),  # the slot holds an argument
+                (0x94000000, 0xd503201f, None)):  # BL; only GCC, which knows the callee, keeps X10 across it
+            with self.subTest(spill=hex(spill), reload=hex(reload)):
+                module, block, _ = self.fixture()
+                block.byte_interval.contents[8:12] = spill.to_bytes(4, 'little')
+                block.byte_interval.contents[12:16] = reload.to_bytes(4, 'little')
+                plan = ValueTranslation()
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        plan.plan(module)
+                else:
+                    plan.plan(module)
+                    self.assertEqual(plan.debug_starts, {plan.dispatches[0].add: {0x2000}})
+
     def test_dead_code_after_a_call_keeps_the_registers_of_the_caller(self):
         # ADD X19, X0, #4; BL (never returns, so the lift has no fallthrough edge); BR X19
         module, block = code([0x91001013, 0x94000000, 0xd61f0260])

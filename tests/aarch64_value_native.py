@@ -157,6 +157,12 @@ def review_case(case, cc, work):
     return ()
 
 
+def program_case(case, work):
+    (work / 'driver.c').write_text(f'char scratchpad[1 << 20]; // of Teapot\'s runtime, for the rewriter\'s spills\n#include "{FIXTURES / (case + ".c")}"\n')
+    command([*COMPILERS['gcc'], '-O2', '-fno-pie', '-no-pie', work / 'driver.c', '-o', work / 'native'], work, 'compile')
+    return ()
+
+
 def table_case(width, signed, count, work, registers=()):
     source, expected = table_source(width, signed, count, *registers)
     (work / 'dispatch.S').write_text(source)
@@ -176,6 +182,8 @@ int main(int c, char **v) {{
 
 CASES = {f'{case}-{cc}': (lambda work, case=case, cc=cc: review_case(case, cc, work))
          for case in 'adfg' for cc in COMPILERS}
+# GCC keeps the table's address in x8 across a call, and the lift holds only the tail of the table.
+CASES['g50008-gcc'] = lambda work: program_case('g50008', work)
 CASES.update({f'{name}-{"signed" if signed else "unsigned"}-{count}':
               (lambda work, w=width, s=signed, c=count: table_case(w, s, c, work))
               for name, width, counts in (('byte', 1, (240, 20)), ('half', 2, (4000, 300)))
@@ -184,22 +192,6 @@ CASES.update({f'{name}-{"signed" if signed else "unsigned"}-{count}':
 CASES.update({f'{name}-x{r[0]}-x{r[1]}-x{r[2]}': (lambda work, w=width, r=r: table_case(w, False, 20, work, r))
               for name, width in (('byte', 1), ('half', 2)) for r in ((17, 16, 16), (16, 17, 17), (17, 16, 17), (16, 17, 16),
                                                                       (10, 11, 16), (10, 11, 17), (16, 11, 12), (17, 11, 17))})
-
-
-# The lift holds only the tail of this table, and its start is not visible: GCC keeps the address in x8 across a call.
-REFUSED = {'spilled-start-gcc': (FIXTURES / 'g50008.c', 'the start of its table is not known')}
-
-
-def check_refused(name, work):
-    source, reason = REFUSED[name]
-    work.mkdir(parents=True, exist_ok=True)
-    command([*COMPILERS['gcc'], '-O2', '-fno-pie', '-no-pie', source, '-o', work / 'native'], work, 'compile')
-    command(['ddisasm-aarch64', work / 'native', '--ir', work / 'input.gtirb', '-j', '1'], work, 'lift')
-    try:
-        records, refusal = rewrite(work), None
-    except ValueError as error:
-        records, refusal = None, str(error)
-    return dict(case=name, records=records, refusal=refusal, passed=refusal is not None and reason in refusal)
 
 
 def check(name, work):
@@ -226,9 +218,9 @@ def check(name, work):
 
 def main():
     out, rows = Path(sys.argv[1]), []
-    for name in sys.argv[2:] or [*CASES, *REFUSED]:
+    for name in sys.argv[2:] or CASES:
         try:
-            row = (check_refused if name in REFUSED else check)(name, out / name)
+            row = check(name, out / name)
         except Exception:
             row = dict(case=name, passed=False, error=traceback.format_exc())
         rows.append(row)
