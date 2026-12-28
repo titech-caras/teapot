@@ -46,7 +46,7 @@ Tell it where lld is: `-B/usr/lib/llvm-18/bin`.
 
 **"undefined reference to `xxx__dift_wrapper__`"**
 
-The runtime has no wrapper for this library function. Functions that need zlib are in a library of their own (`TEAPOT_BUILD_DIFT_ZLIB_WRAPPERS=ON`, see [libcheckpoint/README.md](libcheckpoint/README.md)). For others, add a wrapper in `libcheckpoint/src/dift_wrappers/`.
+The runtime has no wrapper for this library function. Functions that need zlib are in a library of their own (`TEAPOT_BUILD_DIFT_ZLIB_WRAPPERS=ON`, see the [runtime's README](https://github.com/titech-caras/teapot-libcheckpoint/blob/multiarch/README.md)). For others, add a wrapper in `libcheckpoint/src/dift_wrappers/`.
 
 **"undefined reference to `__libcheckpoint_contract_…`"**
 

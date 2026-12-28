@@ -1,6 +1,6 @@
 # Adaptive prechecks
 
-A load that faults on a wrong path ends this path through a signal, which is slow. With `--adaptive-fault-precheck` the runtime counts these faults, and where they are frequent it puts a short check in front of the load. The check only recognizes low addresses, as they come from null pointers, and on RISC-V also high ones, if the kernel confirms the size of the address space. Results and reports stay the same.
+A load that faults on a wrong path ends this path through a signal, which is slow. With `--adaptive-fault-precheck` the runtime counts these faults, and at the second one it puts a short check in front of the load (on x86-64 also in front of stores). The check recognizes low addresses, as they come from null pointers, and on x86-64 and RISC-V also addresses that are too high to be valid, if CPU and kernel confirm the limit. Results and reports stay the same. How it works: [faults on wrong paths](https://github.com/titech-caras/teapot-libcheckpoint/blob/multiarch/docs/fault-adaptation.md).
 
 The runtime needs two options. On x86-64:
 

@@ -111,7 +111,7 @@ The addresses belong to the rewritten program. `addr2line -f -e demo.inst ADDRES
 | [docs/internals.md](docs/internals.md) | how rewriter and runtime fit together, and the limits of the analysis |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | error messages and what to do |
 | [docker/README.md](docker/README.md) | what the image contains, building it from local sources |
-| [libcheckpoint/README.md](libcheckpoint/README.md) | the runtime library: build options, environment variables |
+| [libcheckpoint](https://github.com/titech-caras/teapot-libcheckpoint/blob/multiarch/README.md) | the runtime library: build options, environment variables |
 | [experiments/reusable_libraries/README.md](experiments/reusable_libraries/README.md) | rewriting a program together with its libraries |
 
 ## Limits
@@ -136,7 +136,7 @@ In the container, in `/workspace/teapot`:
 python3 -m unittest discover -s tests -p 'test_runtime_*.py'    # one group; leave -p out for all of them
 ```
 
-All tests together take about five minutes on two CPUs. The runtime has its own tests, see [libcheckpoint/README.md](libcheckpoint/README.md).
+All tests together take about five minutes on two CPUs. The runtime has its own tests, see [its README](https://github.com/titech-caras/teapot-libcheckpoint/blob/multiarch/README.md#tests).
 
 ## License
 

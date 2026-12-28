@@ -12,7 +12,7 @@ An indirect jump or call on a wrong path only continues if its target carries a 
 
 Rewriter and runtime share many offsets, sizes and addresses. When the runtime is configured, it writes them to `libcheckpoint.contract.json` (`libcheckpoint_nested_hashed.contract.json` for nested speculation) beside the archive, read from its own compiled headers, together with what this archive can do. The rewriter takes the address layout from the file, compares everything else with what it emits (`teapot/configs/runtime.py`, `teapot/configs/slots.py`) and names each field that differs.
 
-Every rewritten module carries a record that only links with an archive of the same contract. The runtime checks it again at the start, from its `.preinit_array` entry: before all `.init_array` constructors, but after IFUNC resolvers and the `.preinit_array` entries of objects that were linked before it. See [libcheckpoint/README.md](../libcheckpoint/README.md).
+Every rewritten module carries a record that only links with an archive of the same contract. The runtime checks it again at the start, from its `.preinit_array` entry: before all `.init_array` constructors, but after IFUNC resolvers and the `.preinit_array` entries of objects that were linked before it. Details: [the runtime contract](https://github.com/titech-caras/teapot-libcheckpoint/blob/multiarch/docs/contract.md).
 
 ## Live registers
 
@@ -64,11 +64,11 @@ On RISC-V, addresses relative to `gp` are replaced by normal ones before the cod
 ## Limits of the analysis
 
 - One thread. The runtime does not support programs that start threads.
-- A program must not change the memory that Teapot owns. Calls of `mmap`, `mprotect`, `munmap` and `mremap` in rewritten code are checked and stopped if they would. System calls made directly, function pointers from `dlsym` and libraries that are not rewritten escape this check. The address-tagging mode of the CPU must not change after the start. See the [runtime's README](../libcheckpoint/README.md).
+- A program must not change the memory that Teapot owns. Calls of `mmap`, `mprotect`, `munmap` and `mremap` in rewritten code are checked and stopped if they would. System calls made directly, function pointers from `dlsym` and libraries that are not rewritten escape this check. The address-tagging mode of the CPU must not change after the start. Details: [the runtime's memory](https://github.com/titech-caras/teapot-libcheckpoint/blob/multiarch/docs/mappings.md).
 - Only rewritten code is simulated and checked.
 - Global arrays of a finished binary have no gap behind them, so most out-of-bounds reads of globals are missed. Arrays on the stack are only bounded by the return address and the stack canary.
 - A load of several bytes takes the label of its first byte. If only a later byte is labelled, the label is lost.
 - Floating-point and vector registers have no labels.
 - With nested speculation, a store on a wrong path can hit the table of the samples and disturb the selection.
 - On RISC-V, unwinding through the few instructions in which Teapot has moved the stack pointer to save a register is not supported.
-- Signal handlers of the program that change the interrupted state while a wrong path runs are not supported.
+- A program that sets `SIGSEGV`, `SIGILL`, `SIGFPE` or `SIGBUS` to `SIG_DFL` or `SIG_IGN` loses the rollback after faults and can end on a wrong path. Details: [signals](https://github.com/titech-caras/teapot-libcheckpoint/blob/multiarch/docs/signals.md).
