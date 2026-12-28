@@ -1,4 +1,5 @@
 """Rewriting one component, and the cache of rewritten components."""
+from collections import Counter
 from dataclasses import asdict
 import fcntl
 import gc
@@ -27,6 +28,8 @@ from teapot.components.unwind import eh_cfi_entries
 from teapot.configs.runtime import SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.fault_risc_assembly import emit_fault_risc_scopes, fault_risc_assembler_flags
+from teapot.parts import PartError, Plan, run_parts
+from teapot.passes.mixins.visitor_pass_mixin import block_order
 from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import record_got_relocations
 from teapot.pipeline import TeapotPipeline, refuse_reserved_names
 from teapot.riscv_profile import DEFAULT, PURE, validate_elf_header, validate_flags
@@ -156,6 +159,80 @@ def print_component(args, item, ir, directory):
     return recorded
 
 
+def name_sections(args, isa, pipeline, component_id):
+    """The names that the linker script uses. The result is the number of coverage guards."""
+    # Section names are changed only after all passes have run. Final linker
+    # bounds include these application sections, never the runtime's .text.
+    pipeline.text_section.name = target_for(isa, args.target_identification)['text_section']
+    pipeline.guard_section.name = ".teapot_component_guards." + component_id
+    guard_count = sum(interval.size for interval in pipeline.guard_section.byte_intervals) // 4
+    require(args.contract.emits_coverage(args.instrumentation_options) or guard_count == 0,
+            "coverage guards for a runtime without speculative coverage")
+    for label in ("__guard_start" + SYMBOL_SUFFIX, "__guard_end" + SYMBOL_SUFFIX):
+        symbol, = pipeline.module.symbols_named(label)
+        symbol.name = label + "_" + component_id
+    return guard_count
+
+
+def component_record(args, item, component_id, own_exports, **facts):
+    isa, _ = for_machine(item['machine'])
+    return {"component_id": component_id, "role": item["role"], "input_sha256": item["sha256"],
+            "allow_runtime_symbol_lookup": item.get("allow_runtime_symbol_lookup", False),
+            "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
+            "relocation_complete_data": args.relocation_complete_data,
+            "allow_executable_weak_callbacks": args.allow_executable_weak_callbacks,
+            "executable_weak_callbacks": sorted(item.get('executable_weak_callbacks', ())),
+            **link_facts(args.contract, isa, args.target_identification),
+            "exports": sorted(own_exports), "linked_exports": sorted(exports(item, False)),
+            "version_namesakes": item.get("version_namesakes", []),
+            "coverage": args.contract.emits_coverage(args.instrumentation_options), "liveness": "ddisasm",
+            "liveness_contract": "standalone-ddisasm-abi-v1; missing instruction masks all-live", **facts}
+
+
+def build_parts(args, item, component_id, own_exports, pipeline, count, directory, facts):
+    """The program in several parts (teapot/parts.py). Each becomes an object file of its own."""
+    isa, _ = for_machine(item['machine'])
+    if isa == 'RISCV64':
+        raise PartError("--parts is not implemented for RISC-V")
+    started = time.monotonic()
+    unwound = [next(iter(sorted(pipeline.ir.modules[0].code_blocks_at(fde["start"]), key=block_order)), None)
+               for fde in item["application_fdes"]]
+    pipeline.prepare()
+    plan = Plan(pipeline, count)
+    ranges = Counter(plan.part_of_original(block) or 0 for block in unwound if block is not None)
+    print(f"[teapot] {plan.count} parts, {len(plan.shared)} places shared between them", flush=True)
+
+    def complete(number, folder):
+        part_id = pipeline.linked_component.component_id
+        guard_count = name_sections(args, isa, pipeline, part_id)
+        order_startup_arrays(args, pipeline.module, item, 0)
+        own = {name for name in own_exports
+               if any(isinstance(symbol.referent, gtirb.CodeBlock) for symbol in pipeline.module.symbols_named(name))}
+        recorded = print_component(args, item, pipeline.ir, folder)
+        validate_object(folder / "component.o", part_id, own, ranges[number], item['machine'], args.target_identification)
+        return {"component_id": part_id, "guard_count": guard_count, "isa": isa, "exports": sorted(own),
+                "directory": folder.name, "files": {f"{folder.name}/{name}": sha(folder / name) for name in recorded}}
+
+    parts = run_parts(pipeline, plan, args.part_jobs, directory, complete)
+    defined = [name for part in parts for name in part["exports"]]
+    require(sorted(defined) == sorted(own_exports), "each export has to be in one part")
+    files = ["key.json", "lift.gtirb", "selected-version-bindings.json",
+             "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json"]
+    result = component_record(
+        args, item, component_id, own_exports, **facts, riscv_anchor_rebinds=[], parts=parts,
+        guard_count=sum(part["guard_count"] for part in parts), rewrite_seconds=time.monotonic() - started,
+        files={**{name: sha(directory / name) for name in files},
+               **{name: digest for part in parts for name, digest in part.pop("files").items()}})
+    dump(directory / "component.json", result)
+    return result
+
+
+def linked_objects(components):
+    """The records of the object files that are linked, in this order: components, and the parts of a component."""
+    return [{**component, **part, "cache_path": str(Path(component["cache_path"]) / part.get("directory", ""))}
+            for component in components for part in component.get("parts", ({},))]
+
+
 def build_component(args, item, key_data, component_id, selected_symbols, priority, directory):
     dump(directory / "key.json", key_data)
     ir, value_translation, frontend_diagnostics = lift(args, item, directory)
@@ -188,6 +265,11 @@ def build_component(args, item, key_data, component_id, selected_symbols, priori
     context = LinkedComponent(component_id, selected_symbols, own_exports)
     pipeline = TeapotPipeline(ir, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract, value_translation=value_translation)
+    parts = key_data.get('context', {}).get('parts', 1) if item['role'] == 'executable' else 1
+    if parts > 1:
+        return build_parts(args, item, component_id, own_exports, pipeline, parts, directory, dict(
+            private_export_namesakes=private_namesakes, library_tls=library_tls,
+            frontend_diagnostics=frontend_diagnostics))
     started = time.monotonic()
     pipeline.run()
     rewrite_seconds = time.monotonic() - started
@@ -201,16 +283,7 @@ def build_component(args, item, key_data, component_id, selected_symbols, priori
         names = {symbol.name for symbol in module.symbols}
         for row in anchor_rebinds:  # the printed copies of each site label (normal and transient)
             row['labels'] = [name for name in (row['label'], row['label'] + SYMBOL_SUFFIX) if name in names]
-    # Section names are changed only after all passes have run. Final linker
-    # bounds include these application sections, never the runtime's .text.
-    pipeline.text_section.name = target_for(isa, args.target_identification)['text_section']
-    pipeline.guard_section.name = ".teapot_component_guards." + component_id
-    guard_count = sum(interval.size for interval in pipeline.guard_section.byte_intervals) // 4
-    coverage = args.contract.emits_coverage(args.instrumentation_options)
-    require(coverage or guard_count == 0, "coverage guards for a runtime without speculative coverage")
-    for label in ("__guard_start" + SYMBOL_SUFFIX, "__guard_end" + SYMBOL_SUFFIX):
-        symbol, = module.symbols_named(label)
-        symbol.name = label + "_" + component_id
+    guard_count = name_sections(args, isa, pipeline, component_id)
     order_startup_arrays(args, module, item, priority)
     del pipeline  # the analyses are done, and the printer needs the memory
     recorded = ["key.json", "lift.gtirb", "selected-version-bindings.json",
@@ -224,22 +297,10 @@ def build_component(args, item, key_data, component_id, selected_symbols, priori
         recorded.append('branch-range-audit.json')
     if args.preserve_selected_lifecycle:
         recorded.append("lifecycle.json")
-    result = {"component_id": component_id, "role": item["role"], "input_sha256": item["sha256"],
-              "allow_runtime_symbol_lookup": item.get("allow_runtime_symbol_lookup", False),
-              "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
-              "relocation_complete_data": args.relocation_complete_data,
-              "allow_executable_weak_callbacks": args.allow_executable_weak_callbacks,
-              "executable_weak_callbacks": sorted(item.get('executable_weak_callbacks', ())),
-              **link_facts(args.contract, isa, args.target_identification),
-              "exports": sorted(own_exports), "linked_exports": sorted(exports(item, False)),
-              "private_export_namesakes": private_namesakes, "library_tls": library_tls,
-              "frontend_diagnostics": frontend_diagnostics,
-              "version_namesakes": item.get("version_namesakes", []),
-              "riscv_anchor_rebinds": anchor_rebinds,
-              "guard_count": guard_count, "coverage": coverage,
-              "rewrite_seconds": rewrite_seconds, "liveness": "ddisasm",
-              "liveness_contract": "standalone-ddisasm-abi-v1; missing instruction masks all-live",
-              "files": {name: sha(directory / name) for name in recorded}}
+    result = component_record(
+        args, item, component_id, own_exports, private_export_namesakes=private_namesakes, library_tls=library_tls,
+        frontend_diagnostics=frontend_diagnostics, riscv_anchor_rebinds=anchor_rebinds, guard_count=guard_count,
+        rewrite_seconds=rewrite_seconds, files={name: sha(directory / name) for name in recorded})
     if compared_end_pointers:
         result['riscv64_compared_end_pointers'] = True
     dump(directory / "component.json", result)
@@ -282,8 +343,11 @@ def cached_component(args, item, context, selected_symbols, priority):
         result = json.loads((entry / "component.json").read_text())
         for name, expected in result["files"].items():
             require(sha(entry / name) == expected, "cached artifact hash mismatch: " + name)
-        validate_object(entry / "component.o", key, exports(item), len(item["application_fdes"]),
-                        item['machine'],
-                        context.get('target_identification', 'software'),
-                        riscv_profile=item.get('riscv_profile', DEFAULT))
+        for part in result.get("parts", ()):
+            validate_object(entry / part["directory"] / "component.o", part["component_id"], part["exports"], 0,
+                            item['machine'], context.get('target_identification', 'software'))
+        if "parts" not in result:
+            validate_object(entry / "component.o", key, exports(item), len(item["application_fdes"]),
+                            item['machine'], context.get('target_identification', 'software'),
+                            riscv_profile=item.get('riscv_profile', DEFAULT))
     return {**result, "cache_hit": True, "cache_path": str(entry), "input_path": item["path"]}

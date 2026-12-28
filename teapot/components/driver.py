@@ -26,7 +26,7 @@ from teapot.components.identity import (contract_identity, dependency_versions, 
 from teapot.components.inspection import inspect
 from teapot.components.layout import component_layout
 from teapot.components.link_objects import build_bti_startup, build_library_tls_adapter, build_lifecycle_dispatcher
-from teapot.components.rewrite import cached_component
+from teapot.components.rewrite import cached_component, linked_objects
 from teapot.components.targets import for_machine, target_for
 from teapot.configs.blacklist import is_blacklisted_function_name
 from teapot.configs.runtime import ROB_LEN
@@ -67,11 +67,20 @@ def parse_arguments():
     parser.add_argument("--riscv64-compared-end-pointers", action="store_true",
                         help="on RISC-V, take an address in a section that is not printed, and that is only compared "
                              "(the end pointer of a loop), as the end of the data block in front of it")
+    parser.add_argument("--parts", type=int, default=1, metavar="N",
+                        help="rewrite the program in N parts, each in a process of its own; for programs that need too "
+                             "much memory or time in one piece")
+    parser.add_argument("--part-jobs", type=int, default=2, metavar="M",
+                        help="how many of these processes run at the same time (default 2)")
     cli_options.add_shared_options(parser)
     cli_options.refuse_replaced(parser)
     args = parser.parse_args()
     if not 1 <= args.jobs <= 8:
         parser.error("--jobs must be 1..8")
+    if args.parts < 1 or args.part_jobs < 1:
+        parser.error("--parts and --part-jobs begin at 1")
+    if args.parts > 1 and args.preserve_selected_lifecycle:
+        parser.error("--parts does not work with --preserve-selected-lifecycle")
     try:
         args.contract = load_runtime_contract(args.runtime_contract)
     except RuntimeContractError as error:
@@ -154,6 +163,8 @@ def main():
         context['riscv64_compared_end_pointers'] = True
     if args.riscv_materialize_pages:
         context['riscv_materialize_pages'] = True
+    if args.parts > 1:
+        context['parts'] = args.parts
     dump(args.out / "inputs.json", {"executable": executable, "selected": selected, "external": external})
     # Do the expensive reusable library work first. Keep final link order main,
     # then selected libraries, independently of the order of cache population.
@@ -169,14 +180,15 @@ def main():
     tls_adapter = build_library_tls_adapter(args, selected)
     if tls_adapter:
         link_support.append(tls_adapter.name)
-    layout = component_layout(components, args.target_identification, executable.get("tls_layout"))
+    pieces = linked_objects(components)
+    layout = component_layout(pieces, args.target_identification, executable.get("tls_layout"))
     (args.out / "layout.ld").write_text(layout)
     total_guards = sum(component['guard_count'] for component in components)
     required_linker_flags = executable_export_link_flags(executable)
     if isa == 'ARM64':
         required_linker_flags.append('--emit-relocs')
-    for index, component in enumerate(components):
-        shutil.copyfile(Path(component["cache_path"]) / "component.o",
+    for index, piece in enumerate(pieces):
+        shutil.copyfile(Path(piece["cache_path"]) / "component.o",
                         args.out / ("component-{:03d}.o".format(index)))
     dump(args.out / "components.json", {"components": components, "total_guards": total_guards,
                                        "allow_runtime_symbol_lookup": args.allow_runtime_symbol_lookup,

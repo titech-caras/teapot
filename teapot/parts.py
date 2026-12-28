@@ -11,7 +11,12 @@ What one part uses from another gets a name that is hidden outside the program.
 """
 import bisect
 from dataclasses import replace
+import gc
 import hashlib
+import json
+import os
+import sys
+import traceback
 from typing import NamedTuple
 
 import gtirb
@@ -416,3 +421,58 @@ def _reduce_cfg(module):
                 elsewhere = gtirb.ProxyBlock(module=module)
             cfg.discard(edge)
             cfg.add(gtirb.Edge(edge.source, elsewhere, edge.label))
+
+
+def run_parts(pipeline, plan, jobs, directory, complete):
+    """Rewrite every part in a process of its own, at most jobs at the same time.
+
+    Each process gets the folder part-NUMBER, with its messages in log. complete(number, folder) runs in it after the
+    rewrite; its results are returned in the order of the parts.
+    """
+    folders = [directory / f"part-{number}" for number in range(plan.count)]
+    waiting, running, failed = list(range(plan.count)), {}, []
+    gc.collect()
+    gc.freeze()  # a collection in a child would write to every object that it shares
+    while waiting or running:
+        while waiting and len(running) < jobs and not failed:
+            number = waiting.pop(0)
+            folders[number].mkdir()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            process = os.fork()
+            if not process:
+                _child(pipeline, plan, number, folders[number], complete)
+            running[process] = number
+        if not running:
+            break
+        process, status = os.wait()
+        if process in running:
+            number = running.pop(process)
+            if status:
+                failed.append((number, os.waitstatus_to_exitcode(status)))
+    gc.unfreeze()
+    if failed:
+        number, code = min(failed)
+        error = folders[number] / "error"
+        why = error.read_text() if error.exists() else f"the process ended with status {code}"
+        raise PartError(f"part {number}: {why}; its messages are in {folders[number] / 'log'}")
+    return [json.loads((folder / "result.json").read_text()) for folder in folders]
+
+
+def _child(pipeline, plan, number, folder, complete):
+    code = 1
+    try:
+        with (folder / "log").open("w") as log:
+            os.dup2(log.fileno(), 1)
+            os.dup2(log.fileno(), 2)
+            try:
+                rewrite_part(pipeline, plan, number)
+                (folder / "result.json").write_text(json.dumps(complete(number, folder)))
+                code = 0
+            except BaseException as error:  # the parent reports it
+                traceback.print_exc()
+                (folder / "error").write_text(str(error) or type(error).__name__)
+            sys.stdout.flush()
+            sys.stderr.flush()
+    finally:
+        os._exit(code)

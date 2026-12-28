@@ -10,6 +10,7 @@ To find gadgets in a program and its libraries, use the [component driver](compo
 | `conversion.py`, `unwind.py` | the changes that make a lifted library a part of the program |
 | `driver.py`, `rewrite.py`, `exports.py` | the command, and the rewriting of one part |
 | `identity.py`, `targets.py`, `layout.py` | cache key, properties of the architectures, linker script |
+| `../parts.py` | cutting a large program into parts (`--parts`) |
 | `link_objects.py` | small object files that the link needs beside the rewritten ones |
 | `validate_linked.py`, `linked_tls.py` | check of a linked, rewritten program |
 | `printer_payload.py` | starts the printer for parts above protobuf's limit of 2 GiB; works only in the image |

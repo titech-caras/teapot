@@ -102,6 +102,20 @@ For another architecture, `--cc` names its GCC and `--external` its libraries, f
 
 `--riscv64-compared-end-pointers` answers the refusal `RV64_SKIPPED_ANCHOR … compared only`: an address that points into a section that is not printed, and that is only compared, is taken as the end of the data block in front of it, as in a loop over an array.
 
+### Very large programs
+
+A rewrite needs about 90 KB of memory for each instruction, and one CPU core does the work. `--parts N` cuts the program into N parts and rewrites each in a process of its own, `--part-jobs M` of them at the same time (default 2). The program's code, reports and output stay the same. 464.h264ref, with 100,000 instructions:
+
+| Parts | Memory of each process | Time for the longest |
+|---|---|---|
+| 1 | 9.3 GiB | 32 minutes |
+| 4 | 2.8 GiB | 7 minutes |
+| 8 | 1.8 GiB | 4 minutes |
+
+The analysis of the whole program, 1 GiB here, comes on top once; the processes share it.
+
+Each part becomes an object file of its own in the output folder, so nothing changes for the link. Libraries are not cut. The option is not available for RISC-V, not together with `--preserve-selected-lifecycle`, and not for programs whose C++ exception tables name code of another part.
+
 ### Others
 
 `--jobs N` (1 to 8, default 2) is the number of threads of DDisasm. `--ddisasm`, `--pprinter` and `--cc` name the tools; their contents are part of the cache key. Teapot and gtirb-rewriting are the ones that Python imports.

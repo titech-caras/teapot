@@ -1,0 +1,241 @@
+"""A program rewritten in several parts (teapot/parts.py) is the same program: same code, output and reports."""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import gtirb
+
+from teapot import parts
+from teapot.datacls.linked_component import LinkedComponent
+from teapot.parts import PartError, Plan, SHARED_PREFIX
+from teapot.pipeline import TeapotPipeline
+from teapot.utils.reproducible import load_ir
+from runtime_contract_support import fixture_contract
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Calls and jumps between functions in both directions, a call that does not return, functions named only in data, a
+# jump table, private functions with the same name as others get in other files, and two gadgets.
+PROGRAM = r"""
+#include <stdio.h>
+#include <stdlib.h>
+unsigned size = 16;
+unsigned char *table, probe[256 * 512];
+volatile unsigned char sink;
+__attribute__((noinline)) void look(unsigned char x) { if (x < size) sink &= probe[table[x] * 512]; }
+__attribute__((noinline, noreturn)) void leave(int code) { printf("leaving\n"); exit(code); }
+__attribute__((noinline)) int add(int a, int b) { return a + b; }
+__attribute__((noinline)) int sub(int a, int b) { if (b > 1000) leave(3); return a - b; }
+__attribute__((noinline)) int twice(int a, int b) { look(a); return add(a, b) + sub(a, b); }
+int (*const operations[])(int, int) = {add, sub, twice};
+__attribute__((noinline)) int choose(int kind, int a) {
+    switch (kind) {
+    case 0: return add(a, 1);
+    case 1: return sub(a, 2) * 3;
+    case 2: return twice(a, 3);
+    case 3: look(a); return a ^ 5;
+    case 4: return a << 3;
+    case 5: puts("five"); return 7;
+    case 6: return operations[a % 3](a, 4);
+    default: return -1;
+    }
+}
+int main(int argc, char **argv) {
+    unsigned char buf[16];
+    FILE *f = fopen(argv[1], "rb");
+    size_t n = fread(buf, 1, sizeof buf, f);
+    int sum = 0;
+    table = calloc(size, 1);
+    for (size_t i = 0; i < n; i++) {
+        look(buf[i]);
+        sum += choose(buf[i] % 9, buf[i]) + operations[buf[i] % 3](sum, buf[i]);
+    }
+    printf("read %zu bytes, %d\n", n, sum);
+    if (n > 8) leave(4);
+    return 0;
+}
+"""
+
+MACHINES = {
+    "x64": dict(
+        cc="gcc", objdump="objdump", cmake=[], link=["-lasan"], run=[],
+        external=["/lib/x86_64-linux-gnu/libc.so.6", "/lib64/ld-linux-x86-64.so.2"]),
+    "aarch64": dict(
+        cc="aarch64-linux-gnu-gcc", objdump="aarch64-linux-gnu-objdump",
+        cmake=["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64",
+               "-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc", "-DCMAKE_ASM_COMPILER=aarch64-linux-gnu-gcc"],
+        link=["-B/usr/lib/llvm-18/bin", "-Wl,--emit-relocs", "-l:libasan.so.5"],
+        run=["qemu-aarch64", "-R", "0x40000000000", "-s", "33554432", "-L", "/usr/aarch64-linux-gnu"],
+        external=["/usr/aarch64-linux-gnu/lib/libc.so.6", "/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1"]),
+}
+
+
+def run(*command, status=0, **options):
+    result = subprocess.run([str(argument) for argument in command], capture_output=True, text=True, timeout=600,
+                            **options)
+    if status is not None and result.returncode != status:
+        raise AssertionError(f"{command}: {result.returncode}\n{result.stdout[-2000:]}\n{result.stderr[-4000:]}")
+    return result
+
+
+def functions(objdump, nm, program):
+    """{function or copy: instructions without the addresses, which depend on the place in the program}"""
+    names = {}
+    for line in run(nm, "-n", program).stdout.splitlines():
+        address, kind, name = line.rsplit(maxsplit=2) if len(line.split()) == 3 else ("", "", "")
+        if kind in ("t", "T") and not name.startswith((".", "$", "__teapot_part_", "__teapot_linked", "__guard")):
+            names.setdefault(int(address, 16), name)
+    code, current = {}, None
+    listing = run(objdump, "-d", "--no-show-raw-insn", "-j", ".teapot_component_text", "-j", ".teapot_transient",
+                  program).stdout
+    for line in listing.splitlines():
+        match = re.match(r"\s*([0-9a-f]+):\t(.*)", line)
+        if match is None:
+            continue
+        if int(match[1], 16) in names:
+            current = code.setdefault(names[int(match[1], 16)], [])
+        text = re.sub(r"[#<].*|-?0x[0-9a-f]+(?=\(%rip\))|(?<![\w%$#-])[0-9a-f]{5,}\b", "", match[2])
+        text = re.sub(r"0x[0-9a-f]+", lambda number: "ADDRESS" if 0x200000 <= int(number[0], 16) < 0x20000000
+                      else number[0], text)
+        instruction = re.sub(r"\s+", " ", text).strip()
+        if current is not None and not re.match(r"nop|data16|cs nop|xchg %ax,%ax|udf", instruction):
+            current.append(instruction)
+    for instructions in code.values():
+        while instructions and instructions[-1] == "int3":  # the linker fills the gap between two objects
+            instructions.pop()
+    return code
+
+
+@unittest.skipUnless(all(shutil.which(tool) for tool in ("ddisasm", "gtirb-pprinter", "cmake")), "needs the image")
+class PartsTests(unittest.TestCase):
+    def build(self, machine, root):
+        """{number of parts: linked program}, and the original"""
+        tools = MACHINES[machine]
+        (root / "program.c").write_text(PROGRAM)
+        (root / "input").write_bytes(bytes([1, 200, 4, 6, 14, 24, 3]))
+        run(tools["cc"], "-O2", "-no-pie", "-Wl,--emit-relocs", root / "program.c", "-o", root / "original")
+        run("cmake", "-S", ROOT / "libcheckpoint", "-B", root / "runtime", "-DBUILD_TESTING=OFF", *tools["cmake"])
+        run("cmake", "--build", root / "runtime", "--target", "checkpoint", "-j", "2")
+        programs = {}
+        for count in (1, 3):
+            out = root / f"out{count}"
+            for again in ("", "-again") if count > 1 else ("",):
+                result = run(sys.executable, "-m", "teapot.components", "--executable", root / "original",
+                             *(option for path in tools["external"] for option in ("--external", path)),
+                             "--runtime-contract", root / "runtime/libcheckpoint.contract.json",
+                             "--cache", root / "cache", "--out", f"{out}{again}", "--ddisasm", "ddisasm",
+                             "--pprinter", "gtirb-pprinter", "--cc", tools["cc"], "--parts", count, cwd=ROOT)
+                self.assertIn(f'"cache_hits": {int(bool(again))}', result.stdout)
+            objects = sorted(out.glob("component-*.o"))
+            self.assertEqual(len(objects), count)
+            programs[count] = root / f"program{count}"
+            run(tools["cc"], "-fuse-ld=lld", "-no-pie", "-nostartfiles", f"-Wl,-T,{out / 'layout.ld'}", *objects,
+                f"-L{root / 'runtime'}", "-lcheckpoint", *tools["link"], "-o", programs[count])
+            run(sys.executable, "-m", "teapot.components.validate_linked", "--inputs", out / "inputs.json",
+                programs[count], cwd=ROOT)
+        return programs, root / "original"
+
+    def check(self, machine):
+        tools = MACHINES[machine]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            programs, original = self.build(machine, root)
+            expected = run(*tools["run"], original, root / "input")
+            code = {count: functions(tools["objdump"], tools["objdump"].replace("objdump", "nm"), program)
+                    for count, program in programs.items()}
+            self.assertEqual(set(code[1]), set(code[3]))
+            reports = {}
+            for count, program in programs.items():
+                result = run(*tools["run"], program, root / "input")
+                self.assertEqual(result.stdout, expected.stdout)
+                reports[count] = [line.split(",")[1].strip() for line in result.stderr.splitlines()
+                                  if line.startswith("[teapot], 4")]
+            self.assertTrue(reports[1])
+            self.assertEqual(reports[1], reports[3])
+            return code
+
+    def test_x64(self):
+        code = self.check("x64")
+        for name in code[1]:
+            with self.subTest(function=name):
+                self.assertEqual(code[1][name], code[3][name])
+
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-gcc") and shutil.which("qemu-aarch64"), "needs the image")
+    def test_aarch64(self):
+        self.check("aarch64")
+
+
+@unittest.skipUnless(shutil.which("ddisasm"), "needs the image")
+class PlanTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        root = Path(cls.directory.name)
+        (root / "program.c").write_text(PROGRAM)
+        run("gcc", "-O2", "-no-pie", "-Wl,--emit-relocs", root / "program.c", "-o", root / "program")
+        run("ddisasm", root / "program", "--ir", root / "lift.gtirb")
+        cls.root = root
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def prepared(self):
+        pipeline = TeapotPipeline(load_ir(self.root / "lift.gtirb"), runtime_contract=fixture_contract("x64"),
+                                  linked_component=LinkedComponent("a" * 64, frozenset(), frozenset()))
+        pipeline.prepare()
+        return pipeline
+
+    def test_every_function_and_its_copy_are_in_one_part(self):
+        pipeline = self.prepared()
+        plan = Plan(pipeline, 4)
+        self.assertGreater(plan.count, 2)
+        for function in plan.functions:
+            owners = {plan.part_of_original(block) for block in function.get_all_blocks()} - {None}
+            self.assertLessEqual(len(owners), 1, function.get_name())
+        for original, copy in plan.copies.items():
+            self.assertEqual(plan._owner[original], plan._owner[copy.uuid])
+        # No part begins behind a call: the pad for its return belongs to the caller.
+        for first in plan.first:
+            before = [block for block in plan.text.blocks if isinstance(block, gtirb.CodeBlock) and block.size and
+                      block.offset + block.size <= first.offset]
+            last = max(before, key=lambda block: block.offset + block.size)
+            self.assertFalse([edge for edge in last.outgoing_edges if edge.label.type in
+                              (gtirb.Edge.Type.Call, gtirb.Edge.Type.Fallthrough)])
+
+    def test_a_use_that_nobody_shares_is_refused(self):
+        pipeline = self.prepared()
+        plan = Plan(pipeline, 3)
+        self.assertTrue(all(name.startswith(SHARED_PREFIX) for name in plan.shared.values()))
+        plan.shared.clear()
+        with self.assertRaisesRegex(PartError, "which its owner does not share"):
+            parts.rewrite_part(pipeline, plan, plan.count - 1)
+
+    def test_the_parent_reports_what_went_wrong_in_a_part(self):
+        pipeline = self.prepared()
+        plan = Plan(pipeline, 3)
+        directory = self.root / "failed"
+        directory.mkdir()
+
+        def rewrite(pipeline, plan, number):
+            if number == 1:
+                raise ValueError("this one fails")
+
+        with patch.object(parts, "rewrite_part", rewrite):
+            with self.assertRaisesRegex(PartError, "part 1: this one fails; its messages are in .*part-1/log"):
+                parts.run_parts(pipeline, plan, 1, directory, lambda number, folder: {"number": number})
+        self.assertFalse((directory / "part-2").exists())  # nothing is started after a failure
+        directory = self.root / "good"
+        directory.mkdir()
+        with patch.object(parts, "rewrite_part", lambda *_: None):
+            self.assertEqual(parts.run_parts(pipeline, plan, 2, directory, lambda number, folder: {"number": number}),
+                             [{"number": number} for number in range(plan.count)])
+
+
+if __name__ == "__main__":
+    unittest.main()
