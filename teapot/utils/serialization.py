@@ -281,9 +281,7 @@ def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
                 stream.write(struct.pack("<" + "H" * len(attrs), *attrs))
             bi.symbolic_expressions = {}
     residual = sum(len(bi.contents) + 64 * len(bi.blocks) for bi in intervals)
-    # Try the historical export first for every ordinarily serializable Module.
-    # Allocation changes in the bridge may reorder co-located labels, so using
-    # an estimate alone here would weaken under-limit byte identity.
+    # One file if possible: the payload needs a compiler and the loader bridge.
     if max_protobuf_bytes is None or residual < max_protobuf_bytes:
         try:
             save_protobuf_ordered(ir, compact)

@@ -25,7 +25,7 @@ FROM scratch AS lief-src
 ADD --keep-git-dir=true https://github.com/lief-project/LIEF.git#a4fcb58cfb5f0016a944f7ac20dcf4fca08aa6a9 /
 
 FROM scratch AS pprinter-src
-ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-pprinter.git#aebd06d988531d889d363cfaeb2752f5c57c47b6 /
+ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-pprinter.git#1dd89e8ef7b72c973236382a0fa70967ad7b2dc9 /
 
 FROM scratch AS ddisasm-src
 ADD --keep-git-dir=true https://github.com/lin-toto/ddisasm.git#253cd6a25f60644662b473cdf227c440b43e5033 /
