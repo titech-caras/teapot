@@ -484,12 +484,13 @@ def collect_sites(module, section, decoder, arch, abi):
     sites, gens, pending = [], [], []
     previous = None
     attribute = gtirb.SymbolicExpression.Attribute
+    decode = getattr(decoder, "decode", decoder.get_instructions)  # the finished copy is large, do not keep it
     for block in _ordered_blocks(section):
         numbers = inputs.get(block, {})
         # AArch64: registers an adrp in this block set to page(sym), not written since.
         # [xN, #:lo12:sym] through one of them is sym itself, static data: it cannot fault.
         pages = {}
-        for inst in decoder.get_instructions(block):
+        for inst in decode(block):
             displacement = inst.address - block.address
             number = numbers.get(displacement)
             static = False

@@ -1,5 +1,5 @@
 """Instruction decoding shared by Teapot's rewrite passes and liveness masks."""
-from typing import Dict, Iterator
+from typing import Dict, Iterator, List
 
 import capstone
 import gtirb
@@ -15,20 +15,20 @@ class CachedGtirbInstructionDecoder(GtirbInstructionDecoder):
     cache: dict = {}
 
     def get_instructions(self, block: gtirb.CodeBlock) -> Iterator[CsInsn]:
-        if block.uuid in self.cache:
-            return iter(self.cache[block.uuid])
+        if block.uuid not in self.cache:
+            self.cache[block.uuid] = self.decode(block)
+        return iter(self.cache[block.uuid])
 
+    def decode(self, block: gtirb.CodeBlock) -> List[CsInsn]:
+        """The instructions without keeping them, for a single pass over much code: each takes about 2 KB."""
         isa_name = module_isa_name(block.module) if block.module is not None else ""
         if isa_name in ("RISCV32", "RISCV"):
             raise NotImplementedError("RV32 and generic RISC-V decoding are not supported")
         if block.size == 0:
-            result = []
-        elif isa_name == "RISCV64":
-            result = list(self._get_riscv64_decoder(block).disasm(block.contents, block.address or block.offset))
-        else:
-            result = list(super().get_instructions(block))
-        self.cache[block.uuid] = result
-        return iter(result)
+            return []
+        if isa_name == "RISCV64":
+            return list(self._get_riscv64_decoder(block).disasm(block.contents, block.address or block.offset))
+        return list(super().get_instructions(block))
 
     def _get_riscv64_decoder(self, block: gtirb.CodeBlock) -> capstone.Cs:
         if not hasattr(self, "_riscv64_decoders"):
