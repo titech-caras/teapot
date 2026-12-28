@@ -94,6 +94,9 @@ RUNTIME_WRAPPER_FUNCTIONS = {
     "bsd_signal": "bsd_signal__teapot_wrapper__",
     "ssignal": "ssignal__teapot_wrapper__",
     "sigset": "sigset__teapot_wrapper__",
+    # Keep the runtime's fault signals deliverable on wrong paths.
+    "sigprocmask": "sigprocmask__teapot_wrapper__",
+    "pthread_sigmask": "pthread_sigmask__teapot_wrapper__",
     # Keeps the runtime's alternate stack, where every handler runs.
     "sigaltstack": "sigaltstack__teapot_wrapper__",
 }

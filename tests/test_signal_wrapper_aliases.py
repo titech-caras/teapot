@@ -1,4 +1,4 @@
-"""Aliases of the signal functions are wrapped where imported and kept where defined."""
+"""Signal functions are wrapped where imported and kept where defined."""
 import unittest
 
 from teapot.configs.blacklist import RUNTIME_WRAPPER_FUNCTIONS
@@ -10,7 +10,7 @@ class SignalAliasProviderTests(unittest.TestCase):
     def test_alias_imports_wrap_but_defined_exports_keep_their_identity(self):
         helper = providers.DefinedProviderTests(
             methodName='test_defined_inflateEnd_called_through_plt_keeps_export')
-        names = ('__sysv_signal', 'sysv_signal', 'bsd_signal', 'ssignal', 'sigset')
+        names = ('__sysv_signal', 'sysv_signal', 'bsd_signal', 'ssignal', 'sigset', 'sigprocmask', 'pthread_sigmask')
         for name in names:
             expected = name + '__teapot_wrapper__'
             self.assertEqual(RUNTIME_WRAPPER_FUNCTIONS[name], expected)

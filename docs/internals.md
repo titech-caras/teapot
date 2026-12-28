@@ -71,4 +71,3 @@ On RISC-V, addresses relative to `gp` are replaced by normal ones before the cod
 - Floating-point and vector registers have no labels.
 - With nested speculation, a store on a wrong path can hit the table of the samples and disturb the selection.
 - On RISC-V, unwinding through the few instructions in which Teapot has moved the stack pointer to save a register is not supported.
-- A program must not block `SIGSEGV`, `SIGILL`, `SIGFPE` or `SIGBUS`: a fault on a wrong path then ends the program. Details: [signals](https://github.com/titech-caras/teapot-libcheckpoint/blob/multiarch/docs/signals.md).
