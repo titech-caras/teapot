@@ -74,7 +74,7 @@ int main(void) {
                  '--rewriting', Path(gtirb_rewriting.__file__).parent,
                  '--runtime-contract', runtime/'libcheckpoint.contract.json',
                  '--ddisasm', shutil.which('ddisasm'), '--pprinter', shutil.which('gtirb-pprinter'),
-                 '--cc', 'gcc', '--mode', 'x64', '--jobs', '1', '--preserve-weak-imports', *external])
+                 '--cc', 'gcc', '--jobs', '1', '--preserve-weak-imports', *external])
             manifest = json.loads((component/'components.json').read_text())
             flags = [arg for flag in manifest['required_linker_flags'] for arg in ('-Xlinker', flag)]
             for linker in ('lld', 'bfd'):

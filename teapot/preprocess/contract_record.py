@@ -19,6 +19,7 @@ import gtirb
 
 from teapot.configs.runtime import ROB_LEN
 from teapot.preprocess.copy_section import SHF_ALLOC, SHT_PROGBITS, set_elf_section_properties
+from teapot.riscv_profile import PURE
 from teapot.runtime_contract import CAPABILITIES
 
 RECORD_SECTION = "teapot_contract"
@@ -43,7 +44,7 @@ FAULT_CONTINUE_KIND = 3
 FAULT_CONTINUE_VERSION = 3  # the runtime's TEAPOT_FC_VERSION, as fault_continue.VERSION
 FAULT_CONTINUE_HEADER = struct.Struct("<IHHIIIIQ")  # magic, version, kind, header, count, flags, reserved, table
 _FAULT_CONTINUE_OPTIONS = ("enable_fault_continue", "enable_fault_continue_secret_indirect",
-                           "enable_transient_store_guard", "enable_transient_store_guard_gated")
+                           "enable_transient_store_guard")
 
 
 def module_contract(contract, required_bits: int, options, component_id=None) -> dict:
@@ -59,7 +60,7 @@ def module_contract(contract, required_bits: int, options, component_id=None) ->
     for name in ("aarch64_narrow_table_islands", "aarch64_value_translation"):
         if not recorded_options.get(name):
             recorded_options.pop(name, None)
-    if options.enable_nested_speculation:
+    if contract.nested:
         # The emitted contract retains this field for existing hashed binaries.
         recorded_options["nested_policy"] = "hashed"
     record = {
@@ -75,8 +76,8 @@ def module_contract(contract, required_bits: int, options, component_id=None) ->
     }
     if component_id is not None:
         record["component"] = component_id
-    if contract.abi.get("riscv.profile") == "lp64-pure":
-        record["policy"]["riscv_profile"] = "lp64-pure"
+    if contract.riscv_profile == PURE:
+        record["policy"]["riscv_profile"] = PURE
     return record
 
 
@@ -91,7 +92,7 @@ def _new_interval(module, section, contents):
 
 def add_contract_record(module: gtirb.Module, contract, required_bits: int, options,
                         component_id=None, *, fault_sites=None, fault_continue_table=None) -> gtirb.DataBlock:
-    contract.check_nested_density(options.nested_density, options.enable_nested_speculation)
+    contract.check_nested_density(options.nested_density)
     if options.nested_density and not required_bits & (1 << CAPABILITIES.index("hashed_nested")):
         raise ValueError("an extended density record requires the hashed_nested capability")
     required = bool(required_bits & (1 << CAPABILITIES.index("fault_training")))

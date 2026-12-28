@@ -29,7 +29,7 @@ riscv64-linux-gnu-gcc -Wa,--no-pad-sections -c demo.inst.S -o demo.inst.o
 
 ## Limits
 
-- For whole programs only: not with `--fault-continue`, `--debug-source`, `--target-identification=aarch64-bti-pac`, `--riscv-profile lp64-pure` or the component driver.
+- For whole programs only: not with `--fault-continue`, `--debug-source`, `--target-identification=aarch64-bti-pac`, an `lp64-pure` runtime or the component driver.
 - One thread, because the runtime changes code while the program runs.
 - Mappings at low addresses and changes of the address-tagging mode after the start are not supported.
 - The program refuses to start if the linked tables do not fit, for example when a linker or assembler option is missing.

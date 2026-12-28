@@ -151,8 +151,7 @@ class RewriteReproducibilityTests(unittest.TestCase):
             for index, (nodes, seed) in enumerate(((0, 0), (997, 0), (3001, 42))):
                 commands = (
                     [sys.executable, "-B", "-c", HEAP_SHIFTED_REWRITE, str(nodes), "lift.gtirb",
-                     f"out{index}.gtirb", "--runtime-contract", str(fixture_contract_path("x64-coverage")),
-                     "--compact-output"],
+                     f"out{index}.gtirb", "--runtime-contract", str(fixture_contract_path("x64-coverage"))],
                     ["gtirb-pprinter", "--ir", f"out{index}.gtirb", "--asm", f"out{index}.S",
                      "--policy", "complete", "--shared", "no"])
                 for command in commands:

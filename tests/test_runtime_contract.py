@@ -173,7 +173,7 @@ class RuntimeContractCheckTests(unittest.TestCase):
                 ("x64", "x64", InstrumentationOptions()),
                 ("aarch64", "aarch64", InstrumentationOptions()),
                 ("aarch64-bti", "aarch64", InstrumentationOptions(target_identification="aarch64-bti-pac")),
-                ("aarch64-mte", "aarch64", InstrumentationOptions(aarch64_tag_storage="mte")),
+                ("aarch64-mte", "aarch64", InstrumentationOptions()),
                 ("riscv64", "riscv64", InstrumentationOptions()),
                 ("x64-coverage", "x64", InstrumentationOptions()),
                 ("aarch64-coverage", "aarch64", InstrumentationOptions()),
@@ -182,26 +182,23 @@ class RuntimeContractCheckTests(unittest.TestCase):
                 with self.subTest(runtime=name, nested=nested):
                     arch, abi = arch_and_abi(isa)
                     contract = runtime_contract(name, nested=nested)
-                    options_here = InstrumentationOptions(**{**options.__dict__,
-                                                             "enable_nested_speculation": nested})
-                    bits, layout = contract.check(arch, abi, options_here)
+                    bits, layout = contract.check(arch, abi, options)
                     self.assertEqual(layout.name, contract.abi["dift.layout"])
                     expected = {"dift_runtime"} | ({"nested", "hashed_nested"} if nested else set())
-                    expected |= {"x64_vector_full"} if isa == "x64" else set()
                     expected |= ({"aarch64_bti_pac"} if options.target_identification == "aarch64-bti-pac"
                                  else set())
                     expected |= {"riscv64_float_state"} if isa == "riscv64" else set()
                     expected |= {"coverage"} if name.endswith("-coverage") else set()
                     self.assertEqual(bits, capability_bits(expected))
 
-    def assertRefused(self, name, options, pattern, *, edit=None, isa=None, dift_layout_name=None):
+    def assertRefused(self, name, options, pattern, *, edit=None, isa=None):
         isa = isa or name.split("-")[0]
         arch, abi = arch_and_abi(isa)
         with tempfile.TemporaryDirectory() as directory:
             contract = (load_runtime_contract(edited_contract(directory, name, edit)) if edit
                         else runtime_contract(name))
             with self.assertRaisesRegex(RuntimeContractError, pattern):
-                contract.check(arch, abi, options, dift_layout_name)
+                contract.check(arch, abi, options)
 
     def test_abi_differences_name_each_field(self):
         options = InstrumentationOptions()
@@ -220,37 +217,17 @@ class RuntimeContractCheckTests(unittest.TestCase):
     def test_options_the_archive_cannot_serve(self):
         self.assertRefused("x64", InstrumentationOptions(), "describes a x64 runtime; this module is aarch64",
                            isa="aarch64")
-        self.assertRefused("x64", InstrumentationOptions(enable_nested_speculation=True),
-                           "capability nested: nested speculation needs the nested runtime")
         self.assertRefused("aarch64", InstrumentationOptions(target_identification="aarch64-bti-pac"),
                            "capability aarch64_bti_pac")
-        self.assertRefused("aarch64-mte", InstrumentationOptions(), "tag storage: the runtime uses mte")
-        self.assertRefused("aarch64", InstrumentationOptions(aarch64_tag_storage="mte"),
-                           "tag storage: the runtime uses shadow")
-        self.assertRefused("x64", InstrumentationOptions(), "--dift-layout asks for x64-la48",
-                           dift_layout_name="x64-la48")
         self.assertRefused("x64", InstrumentationOptions(), "capability dift_runtime",
                            edit=lambda data: data.update(
                                capabilities=dict(data["capabilities"], dift_runtime=False),
                                capability_bits=data["capability_bits"] & ~capability_bits({"dift_runtime"})))
-        self.assertRefused("x64", InstrumentationOptions(), "capability x64_vector_full",
-                           edit=lambda data: data.update(
-                               capabilities=dict(data["capabilities"], x64_vector_full=False),
-                               capability_bits=data["capability_bits"] & ~capability_bits({"x64_vector_full"})))
-        # A single-level rewrite can ask for less vector state than the archive provides.
         arch, abi = arch_and_abi("x64")
-        bits, _ = runtime_contract("x64").check(
-            arch, abi, InstrumentationOptions(enable_dift=False, enable_port_gadgets=False,
-                                              x64_vector_state="xmm0-7"))
-        self.assertEqual(bits, 0)
-        bits, _ = runtime_contract("x64").check(
-            arch, abi, InstrumentationOptions(enable_dift=False, enable_port_gadgets=False,
-                                              x64_vector_state="sse"))
-        self.assertEqual(bits, capability_bits({"x64_vector_sse"}))
         # The x64 and AArch64 port-contention policies read the DIFT shadow without
         # DIFT propagation too; the RISC-V one reads register tags only.
         bits, _ = runtime_contract("x64").check(arch, abi, InstrumentationOptions(enable_dift=False))
-        self.assertEqual(bits, capability_bits({"dift_runtime", "x64_vector_full"}))
+        self.assertEqual(bits, capability_bits({"dift_runtime"}))
         riscv, riscv_abi = arch_and_abi("riscv64")
         bits, _ = runtime_contract("riscv64").check(riscv, riscv_abi, InstrumentationOptions(enable_dift=False))
         self.assertEqual(bits, capability_bits({"riscv64_float_state"}))
@@ -306,33 +283,6 @@ class RuntimeContractCheckTests(unittest.TestCase):
                 load_runtime_contract(edited_contract(directory, "x64", lambda data: data["abi"].update(
                     {"dift.app_range4.end": 0}), refingerprint=False))
 
-    def test_x64_vector_state_matrix(self):
-        # A runtime built with a forced TEAPOT_X64_VECTOR_STATE saves that much
-        # whatever the rewrite asks for, so it serves a rewrite only if that is
-        # at least what the rewrite needs; auto needs the full state.
-        order = {"xmm0-7": 1, "sse": 2, "avx": 3, "full": 4, "auto": 4}
-        provides = {0: {"x64_vector_sse", "x64_vector_avx", "x64_vector_full"},
-                    1: set(), 2: {"x64_vector_sse"}, 3: {"x64_vector_sse", "x64_vector_avx"},
-                    4: {"x64_vector_sse", "x64_vector_avx", "x64_vector_full"}}
-        arch, abi = arch_and_abi("x64")
-        vector = {"x64_vector_sse", "x64_vector_avx", "x64_vector_full"}
-        with tempfile.TemporaryDirectory() as directory:
-            for forced, names in provides.items():
-                def edit(data, names=names):
-                    capabilities = {name: (value if name not in vector else name in names)
-                                    for name, value in data["capabilities"].items()}
-                    data.update(capabilities=capabilities, capability_bits=capability_bits(
-                        name for name, value in capabilities.items() if value))
-                contract = load_runtime_contract(edited_contract(directory, "x64", edit))
-                for state, level in order.items():
-                    options = InstrumentationOptions(x64_vector_state=state)
-                    with self.subTest(forced=forced, state=state):
-                        if forced == 0 or forced >= level:
-                            contract.check(arch, abi, options)
-                        else:
-                            with self.assertRaisesRegex(RuntimeContractError, "capability x64_vector_"):
-                                contract.check(arch, abi, options)
-
 
 class CoverageModeTests(unittest.TestCase):
     """Speculative coverage only for a runtime built for a fuzzer, fixed by its contract."""
@@ -344,7 +294,7 @@ class CoverageModeTests(unittest.TestCase):
                 with self.subTest(isa=isa, nested=nested):
                     plain = fixture_contract(isa, nested=nested)
                     covered = fixture_contract(isa, nested=nested, coverage=True)
-                    options = InstrumentationOptions(enable_nested_speculation=nested)
+                    options = InstrumentationOptions()
                     self.assertFalse(plain.coverage)
                     self.assertTrue(covered.coverage)
                     self.assertFalse(plain.emits_coverage(options))
@@ -354,8 +304,8 @@ class CoverageModeTests(unittest.TestCase):
                     covered_bits, _ = covered.check(arch, abi, options)
                     self.assertEqual(covered_bits, plain_bits | capability_bits({"coverage"}))
                     self.assertFalse(plain_bits & capability_bits({"coverage"}))
-                    # --disable-gadgets skips them, even for a fuzzer's runtime.
-                    no_gadgets = InstrumentationOptions(enable_gadgets=False, enable_nested_speculation=nested)
+                    # --disable gadgets skips them, even for a fuzzer's runtime.
+                    no_gadgets = InstrumentationOptions(enable_gadgets=False)
                     self.assertFalse(covered.emits_coverage(no_gadgets))
                     bits, _ = covered.check(arch, abi, no_gadgets)
                     self.assertFalse(bits & capability_bits({"coverage"}))
@@ -410,9 +360,9 @@ class NestedDensityContractTests(unittest.TestCase):
     def test_density_rejections_precede_input_loading(self):
         from teapot import cmdline
         for arguments, manifest, expected in (
-                (["--nested-density", "0"], "x64", "requires --enable-nested-speculation"),
-                (["--enable-nested-speculation", "--nested-density", "1"], "x64-nested", "maximum of 0"),
-                (["--enable-nested-speculation", "--nested-density", "4"], "x64-nested", "invalid choice"),
+                (["--nested-density", "0"], "x64", "needs libcheckpoint_nested_hashed.contract.json"),
+                (["--nested-density", "1"], "x64-nested", "maximum of 0"),
+                (["--nested-density", "4"], "x64-nested", "invalid choice"),
         ):
             argv = ["teapot", "missing-input", "output", "--runtime-contract", str(fixture_contract_path(manifest))]
             with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as err, \
@@ -433,7 +383,7 @@ class NestedDensityContractTests(unittest.TestCase):
                 with self.subTest(isa=name, density=density):
                     module = gtirb.Module(name="probe", isa=isa)
                     gtirb.Symbol(name=contract.anchor, payload=gtirb.ProxyBlock(module=module), module=module)
-                    options = InstrumentationOptions(enable_nested_speculation=True, nested_density=density)
+                    options = InstrumentationOptions(nested_density=density)
                     block = add_contract_record(module, contract, bits, options)
                     data = bytes(block.byte_interval.contents)
                     records[density] = data
@@ -451,11 +401,11 @@ class NestedDensityContractTests(unittest.TestCase):
     def test_density_requires_nesting_and_runtime_support(self):
         arch, abi = arch_and_abi("x64")
         nested = fixture_contract("x64", nested=True)
-        options = InstrumentationOptions(enable_nested_speculation=True)
+        options = InstrumentationOptions()
         for density in (None, 0):
             nested.check(arch, abi, replace(options, nested_density=density))
         for density in (0, 1, 2, 3):
-            with self.subTest(density=density), self.assertRaisesRegex(RuntimeContractError, "requires --enable"):
+            with self.subTest(density=density), self.assertRaisesRegex(RuntimeContractError, "needs libcheckpoint_nested_hashed"):
                 fixture_contract("x64").check(arch, abi, InstrumentationOptions(nested_density=density))
         for density in (1, 2, 3):
             with self.subTest(density=density), self.assertRaisesRegex(RuntimeContractError, "maximum of 0"):
@@ -483,7 +433,7 @@ class ContractRecordTests(unittest.TestCase):
         contract = fixture_contract("aarch64")
         module = gtirb.Module(name="probe", isa=gtirb.Module.ISA.ARM64)
         anchor = gtirb.Symbol(name=contract.anchor, payload=gtirb.ProxyBlock(module=module), module=module)
-        options = InstrumentationOptions(enable_nested_speculation=True)
+        options = InstrumentationOptions()
         bits = capability_bits({"nested", "dift_runtime"})
         block = add_contract_record(module, contract, bits, options)
 
@@ -505,7 +455,7 @@ class ContractRecordTests(unittest.TestCase):
         record = json.loads(contents[header_size:header_size + json_size])
         self.assertEqual(record["requirements"], ["nested", "dift_runtime"])
         self.assertEqual(record["abi"], dict(contract.abi))
-        self.assertEqual(record["policy"]["options"]["enable_nested_speculation"], True)
+        self.assertEqual(record["policy"]["options"]["enable_memlog"], True)
         self.assertEqual(json.loads(module.aux_data[RECORD_AUX_DATA].data), record)
         self.assertFalse(any(contents[header_size + json_size:]))
         self.assertNotIn("component", record)

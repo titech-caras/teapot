@@ -74,7 +74,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     nested = sys.argv[4:] == ['nested']
     library = runtime / ('libcheckpoint_nested_hashed' if nested else 'libcheckpoint')
-    options = ['--enable-nested-speculation', '--transient-store-guard', '--fault-continue', '--nested-density', '0'] if nested else []
+    options = ['--transient-store-guard', '--fault-continue', '--nested-density', '0'] if nested else []
     (out / 'stub.c').write_text('void probe(int where) {}\n')
     (out / 'probe.c').write_text(PROBE)
     data = b''.join(bytes((n, y)) for n in (*range(20), *range(20, 256, 5)) for y in (3, 200)) + bytes(
@@ -91,7 +91,7 @@ def main():
         runs = {}
         for name, flags in dict(widened=[], values=['--aarch64-value-translation']).items():
             command([sys.executable, '-B', '-m', 'teapot.cmdline', work / 'lift.gtirb', work / f'{name}.gtirb',
-                     '--runtime-contract', f'{library}.contract.json', '--dift-layout', 'aarch64-vma42', *options, *flags],
+                     '--runtime-contract', f'{library}.contract.json', *options, *flags],
                     work / f'{name}.rewrite.log')
             command(['gtirb-pprinter', '--ir', work / f'{name}.gtirb', '--asm', work / f'{name}.S'], work / f'{name}.print.log')
             command(['aarch64-linux-gnu-gcc', '-o', work / name, work / f'{name}.S', out / 'probe.c', f'-I{runtime.parent}/libcheckpoint/include',

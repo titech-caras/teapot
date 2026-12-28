@@ -1377,7 +1377,7 @@ def frontend_argv(args, item, irpath):
     command = [args.ddisasm, item['path'], '--ir', irpath, '-j', str(args.jobs)]
     if args.allow_ambiguous_data_pointers:
         command.append('--allow-ambiguous-data-pointers')
-    if getattr(args, 'relocation_complete_data', False):
+    if args.relocation_complete_data:
         command.append('--relocation-complete-data')
     return command
 

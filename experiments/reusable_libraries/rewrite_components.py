@@ -12,7 +12,6 @@ import fcntl
 import hashlib
 import importlib.util
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -36,12 +35,14 @@ from elftools.elf.elffile import ELFFile
 from teapot.configs.blacklist import is_blacklisted_function_name
 from teapot.configs.runtime import ROB_LEN, SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
-from teapot.arch import get_arch, module_isa_name
+from teapot.arch import get_arch
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
 from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
-from experiments.reusable_libraries.targets import (
-    for_machine, mode_for, mode_metadata, target_for, MODES, TARGET_IDENTIFICATIONS)
+from teapot import cli_options
+from teapot.riscv_profile import (
+    DEFAULT, PURE, PURE_ABI, final_link_flags, validate_compiler, validate_elf_header, validate_flags)
+from experiments.reusable_libraries.targets import for_machine, target_for
 
 
 def require(condition, *message):
@@ -165,8 +166,9 @@ def portable_identity(identity):
 
 def contract_identity(contract):
     # What a component's code and record depend on: the runtime's ABI, by its
-    # fingerprint. Archives that differ only in capabilities, provenance or the
-    # runtime's own facts get the same objects (each record lists what it needs).
+    # fingerprint, and whether it is the nested one. Archives that differ only in
+    # other capabilities, provenance or the runtime's own facts get the same
+    # objects (each record lists what it needs).
     # The coverage mode is in the fingerprint too, since it decides whether the
     # components push coverage guards (components always enable gadgets); it is
     # spelled out so that keys and manifests show it.
@@ -176,9 +178,19 @@ def contract_identity(contract):
             "fault_training_capable": "fault_training" in contract.capabilities,
             "fault_publishing_capable": "fault_publishing" in contract.capabilities,
             "fault_windows_version": contract.abi["fault_windows.version"]}
-    if 'riscv.profile' in contract.abi:
-        from teapot.riscv_profile import PURE_ABI
-        result['riscv_abi'] = {key: contract.abi[key] for key in PURE_ABI}
+    if contract.nested:
+        result['nested'] = True
+    if contract.riscv_profile == PURE:
+        result['riscv_abi'] = dict(PURE_ABI)
+    return result
+
+
+def link_facts(contract, isa, target_identification):
+    """What a part or a program of parts has to agree on with everything that it is linked with."""
+    result = dict(isa=isa, dift_layout=contract.abi['dift.layout'], tag_storage=contract.tag_storage,
+                  target_identification=target_identification)
+    if contract.riscv_profile == PURE:
+        result.update(riscv_profile=PURE, riscv_abi=dict(PURE_ABI))
     return result
 
 
@@ -192,7 +204,8 @@ def run(root, name, command):
         completed = subprocess.run(argv, stdout=stdout, stderr=stderr)
     dump(directory / "result.json", {"status": completed.returncode,
                                     "seconds": time.monotonic() - start})
-    completed.check_returncode()
+    if completed.returncode:
+        raise RuntimeError(f"{argv[0]} ended with status {completed.returncode}; its messages are in {directory}")
     return directory
 
 
@@ -278,7 +291,7 @@ def component_bindings(item, converter, context):
 
 def validate_object(path, component_id, expected_exports, expected_fdes,
                     machine='EM_X86_64', cfi_reader=None, target_identification='software', *,
-                    riscv_profile='lp64d'):
+                    riscv_profile=DEFAULT):
     isa, _ = for_machine(machine)
     target = target_for(isa, target_identification)
     with path.open("rb") as stream:
@@ -286,9 +299,8 @@ def validate_object(path, component_id, expected_exports, expected_fdes,
         require(elf["e_type"] == "ET_REL" and elf["e_machine"] == machine and elf.elfclass == 64 and
                 elf.little_endian, f"{path}: the assembler did not write a relocatable {machine} object")
         if isa == 'RISCV64':
-            from teapot.riscv_profile import validate_flags, validate_elf_header
             validate_flags(elf['e_flags'], riscv_profile)
-            if riscv_profile == 'lp64-pure':
+            if riscv_profile == PURE:
                 validate_elf_header(elf)
         table = elf.get_section_by_name(".symtab")
         symbols = {s.name: s for s in table.iter_symbols() if s.name}
@@ -361,7 +373,6 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         from teapot.arch.aarch64.value_translation import ValueTranslation
         value_translation = ValueTranslation()
         value_translation.plan(module)
-    pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
     frontend_diagnostics = converter.validate_frontend_diagnostics(
         module, item, (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
     cfi = module.aux_data.get("cfiDirectives")
@@ -406,9 +417,8 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         except ValueError as error:
             converter.reject('RV64_SKIPPED_ANCHOR', item['path'], str(error).removeprefix('RV64_SKIPPED_ANCHOR: '))
     context = LinkedComponent(component_id, selected_symbols, own_exports)
-    pipeline = TeapotPipeline(ir, args.mode_layout, args.instrumentation_options, linked_component=context,
-                              runtime_contract=args.contract, value_translation=value_translation,
-                              **(dict(riscv_profile='lp64-pure') if pure else {}))
+    pipeline = TeapotPipeline(ir, args.instrumentation_options, linked_component=context,
+                              runtime_contract=args.contract, value_translation=value_translation)
     started = time.monotonic()
     pipeline.run()
     rewrite_seconds = time.monotonic() - started
@@ -435,7 +445,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         symbol.name = label + "_" + component_id
     order_startup_arrays(args, module, item, priority)
     instrumented = directory / "instrumented.gtirb"
-    # Match --compact-output on the whole-program path. Analysis-only CFG and
+    # As on the whole-program path. Analysis-only CFG and
     # code-width metadata can otherwise push a large component past protobuf's
     # message-size limit before the pretty-printer ever sees it.
     compact_stats = compact_for_pprinter(ir)
@@ -466,10 +476,10 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         assembly = directory / "fault-scoped.S"
         assembly.write_text(scoped_assembly)
     run(directory, "assemble", component_assembler_argv(
-        module, args.cc, assembly, directory / "component.o", isa, args.mode_tag_storage))
+        module, args.cc, assembly, directory / "component.o", isa, args.contract.tag_storage))
     validate_object(directory / "component.o", component_id, own_exports, len(item["application_fdes"]),
                     item['machine'], converter.eh_cfi_entries, args.target_identification,
-                    riscv_profile=getattr(args, 'riscv_profile', 'lp64d'))
+                    riscv_profile=args.contract.riscv_profile)
     recorded = ["key.json", "lift.gtirb", instrumented.name, "raw.S", "component.o",
                 "selected-version-bindings.json", "compaction.json",
                 "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json"]
@@ -493,10 +503,10 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     result = {"component_id": component_id, "role": item["role"], "input_sha256": item["sha256"],
               "allow_runtime_symbol_lookup": item.get("allow_runtime_symbol_lookup", False),
               "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
-              "relocation_complete_data": getattr(args, "relocation_complete_data", False),
+              "relocation_complete_data": args.relocation_complete_data,
               "allow_executable_weak_callbacks": args.allow_executable_weak_callbacks,
               "executable_weak_callbacks": sorted(item.get('executable_weak_callbacks', ())),
-              **mode_metadata(isa, args.mode, args.target_identification),
+              **link_facts(args.contract, isa, args.target_identification),
               "exports": sorted(own_exports), "linked_exports": sorted(exports(item, converter, False)),
               "private_export_namesakes": private_namesakes, "library_tls": library_tls,
               "frontend_diagnostics": frontend_diagnostics,
@@ -517,8 +527,6 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
     # Provider names/types and dependency bytes affect the binding decision.
     # The executable's own bytes are deliberately not in a *library* key: a
     # different main with the same binding contract can reuse this exact object.
-    if getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure':
-        context = dict(context, **converter.pure_cache_identity())
     bindings = component_bindings(item, converter, context)
     context = dict(context, bindings=bindings)
     # Use exactly the contract in the key; never instrument with the larger
@@ -554,14 +562,13 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
         validate_object(entry / "component.o", key, exports(item, converter), len(item["application_fdes"]),
                         item['machine'], converter.eh_cfi_entries,
                         context.get('target_identification', 'software'),
-                        riscv_profile=getattr(args, 'riscv_profile', 'lp64d'))
+                        riscv_profile=item.get('riscv_profile', DEFAULT))
     return {**result, "cache_hit": True, "cache_path": str(entry), "input_path": item["path"]}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--executable", required=True, type=Path)
-    parser.add_argument('--riscv-profile', choices=('lp64d', 'lp64-pure'), default='lp64d')
     parser.add_argument("--select", action="append", default=[], type=Path)
     parser.add_argument("--external", action="append", default=[], type=Path)
     parser.add_argument("--out", required=True, type=Path)
@@ -570,32 +577,16 @@ def main():
     parser.add_argument("--teapot", required=True, type=Path)
     parser.add_argument("--rewriting", required=True, type=Path)
     parser.add_argument("--runtime-contract", required=True, type=Path,
-                        help="the lib<archive>.contract.json beside the libcheckpoint archive of the final link")
+                        help="the lib<archive>.contract.json beside the libcheckpoint archive of the final link. Address "
+                             "layout, tag storage, RISC-V profile, coverage and nested speculation follow it")
     parser.add_argument("--ddisasm", required=True)
     parser.add_argument("--pprinter", required=True)
     parser.add_argument("--cc", default="gcc")
-    parser.add_argument("--mode", choices=tuple(MODES),
-                        help="instrumentation mode; defaults to the ISA's historical component mode")
-    parser.add_argument('--target-identification', choices=TARGET_IDENTIFICATIONS, default='software',
-                        help='BTI requires AArch64 and a matching experimental runtime')
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--resolve-selected-versions", action="store_true")
     parser.add_argument("--preserve-selected-lifecycle", action="store_true")
     parser.add_argument("--preserve-nonlocal-jumps", action="store_true")
     parser.add_argument("--preserve-weak-imports", action="store_true")
-    parser.add_argument("--fault-continue", action="store_true",
-                        help="complete faulting transient loads with 0 and drop faulting transient stores (default off)")
-    parser.add_argument("--fault-continue-secret-indirect", action="store_true",
-                        help="with --fault-continue, add SecretIndirect for checked attacker-indirect bases")
-    parser.add_argument("--transient-store-guard", action="store_true",
-                        help="roll back transient stores into the runtime metadata interval")
-    parser.add_argument("--transient-store-guard-gated", action="store_true",
-                        help="with --transient-store-guard, check only tagged store addresses")
-    parser.add_argument("--enable-nested-speculation", action="store_true",
-                        help="hashed nested speculation; link checkpoint_nested_hashed in every component")
-    parser.add_argument("--nested-density", type=int, choices=range(4), metavar="J",
-                        help="nested schedule density 0..3 (default 0) for every component; requires "
-                             "--enable-nested-speculation and a runtime that supports the value")
     parser.add_argument("--allow-executable-weak-callbacks", action="store_true", default=False,
                         help="explicitly retain executable weak callbacks after full binding-closure validation")
     parser.add_argument('--allow-runtime-symbol-lookup', action='store_true', default=False,
@@ -604,15 +595,11 @@ def main():
                         help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
-    parser.add_argument("--aarch64-narrow-table-islands", action="store_true",
-                        help="Route retained AArch64 byte and halfword switches through marked branch stubs.")
-    parser.add_argument('--aarch64-value-translation', action='store_true',
-                        help='Leave AArch64 byte and halfword switch tables as they are; translate the loaded value.')
-    parser.add_argument("--assume-private-jump-tables", action="store_true",
-                        help="Assume AArch64 switch tables have no other readers when only the base lifetime is unproved (unsafe unless established externally).")
     parser.add_argument("--riscv64-compared-end-pointers", action="store_true",
                         help="on RISC-V, take an address in a section that is not printed, and that is only compared "
                              "(the end pointer of a loop), as the end of the data block in front of it")
+    cli_options.add_shared_options(parser)
+    cli_options.refuse_replaced(parser)
     args = parser.parse_args()
     if not 1 <= args.jobs <= 8:
         parser.error("--jobs must be 1..8")
@@ -648,46 +635,25 @@ def main():
     conversion_options = {name: getattr(args, name) for name in (
         "resolve_selected_versions", "preserve_selected_lifecycle",
         "preserve_nonlocal_jumps", "preserve_weak_imports", "allow_executable_weak_callbacks", "allow_runtime_symbol_lookup")}
-    if args.riscv_profile == 'lp64-pure':
-        from teapot.riscv_profile import validate_compiler
+    profile = args.contract.riscv_profile
+    if profile == PURE:
         dump(args.out / 'riscv-compiler.json', validate_compiler(args.cc))
-        conversion_options['riscv_profile'] = args.riscv_profile
+        conversion_options['riscv_profile'] = profile
     executable = converter.inspect(args.executable, "executable", **conversion_options)
     isa, target = for_machine(executable['machine'])
-    if isa == 'RISCV64':
-        from teapot.riscv_profile import final_link_flags
-    if args.riscv_profile == 'lp64-pure':
-        if isa != 'RISCV64':
-            parser.error('lp64-pure components require RV64')
-        if args.mode is None:
-            args.mode = 'riscv64-lp64-pure'
-    args.mode, mode = mode_for(isa, args.mode)
-    require(mode.get('riscv_profile', 'lp64d') == args.riscv_profile, 'component mode/profile mismatch')
-    args.mode_layout, args.mode_tag_storage = mode['layout'], mode['tag_storage']
     target_for(isa, args.target_identification)
-    args.instrumentation_options = InstrumentationOptions(
-        assume_private_jump_tables=args.assume_private_jump_tables,
-        aarch64_narrow_table_islands=args.aarch64_narrow_table_islands,
-        aarch64_value_translation=args.aarch64_value_translation,
-        aarch64_tag_storage=mode['tag_storage'], target_identification=args.target_identification,
-        enable_fault_continue=args.fault_continue,
-        enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect,
-        enable_transient_store_guard=args.transient_store_guard,
-        enable_transient_store_guard_gated=args.transient_store_guard_gated,
-        enable_nested_speculation=args.enable_nested_speculation, nested_density=args.nested_density)
+    args.instrumentation_options = InstrumentationOptions(**cli_options.shared_fields(args))
     # Once, before any cache lookup: a cached component skips the pipeline and
     # with it the rewrite-time check against this runtime.
     from gtirb_rewriting.abi import _ABIS
     probe = get_arch(gtirb.Module(name="contract-check", isa=getattr(gtirb.Module.ISA, isa)))
     try:
-        args.contract.check(probe, probe.register_abi(_ABIS), args.instrumentation_options, args.mode_layout,
-                            **(dict(riscv_profile=args.riscv_profile) if args.riscv_profile == 'lp64-pure' else {}))
+        args.contract.check(probe, probe.register_abi(_ABIS), args.instrumentation_options)
     except RuntimeContractError as error:
         parser.error(str(error))
     selected = [converter.inspect(path, "selected", **conversion_options,
                 executable_weak_callbacks=executable["executable_weak_callbacks"]) for path in args.select]
-    external = [converter.inspect(path, "external", **({'riscv_profile': args.riscv_profile}
-                 if args.riscv_profile == 'lp64-pure' else {})) for path in args.external]
+    external = [converter.inspect(path, "external", riscv_profile=profile) for path in args.external]
     order = converter.validate_closure(executable, selected, external)
     args.selected_sonames = {item["soname"] for item in selected}
     bindings = export_bindings(executable, selected, external, converter)
@@ -702,17 +668,16 @@ def main():
                "runtime_contract": contract_identity(args.contract),
                "options": {k:v for k,v in asdict(args.instrumentation_options).items()
                            if k not in ("aarch64_narrow_table_islands", "aarch64_value_translation") or v}, "ROB_LEN": ROB_LEN,
-               "mode": args.mode,
                "target_identification": args.target_identification,
                "liveness_contract": "standalone-ddisasm-abi-v1",
                "conversion_options": conversion_options,
                "allow_runtime_symbol_lookup": args.allow_runtime_symbol_lookup,
                "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
-               "relocation_complete_data": getattr(args, "relocation_complete_data", False),
-               "dift_layout": args.mode_layout, 'isa': isa,
+               "relocation_complete_data": args.relocation_complete_data,
+               "dift_layout": args.contract.abi['dift.layout'], 'isa': isa,
                'component_targets_sha256': sha(args.teapot / 'experiments/reusable_libraries/targets.py'),
                'pointer_contract_producer_sha256': sha(args.teapot / 'tools/sharedlib/aarch64_return_abi.py')}
-    if args.riscv_profile == 'lp64-pure':
+    if profile == PURE:
         context.update(converter.pure_cache_identity())
     if args.riscv64_compared_end_pointers:
         context['riscv64_compared_end_pointers'] = True
@@ -746,22 +711,22 @@ def main():
                                            "loaded modules are uninstrumented; merged selected definitions need not be discoverable"
                                            if args.allow_runtime_symbol_lookup else "no alternate runtime symbol lookup"),
                                        "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
-                                       "relocation_complete_data": getattr(args, "relocation_complete_data", False),
-                                       **mode_metadata(isa, args.mode, args.target_identification),
+                                       "relocation_complete_data": args.relocation_complete_data,
+                                       **link_facts(args.contract, isa, args.target_identification),
                                        "runtime_contract": contract_identity(args.contract),
                                        "link_support": link_support,
                                        **({'required_linker_flags': required_linker_flags}
                                           if required_linker_flags else {}),
                                        **({'riscv_final_link_requirements': {
                                            'status': 'required_not_linked',
-                                           'profile': args.riscv_profile,
-                                           'compiler_driver_flags': final_link_flags(args.riscv_profile)}}
+                                           'profile': profile,
+                                           'compiler_driver_flags': final_link_flags(profile)}}
                                           if isa == 'RISCV64' else {}),
                                        "status": "objects_ready_final_link_and_behavior_not_yet_verified"})
     print(json.dumps({"components": len(components), "cache_hits": sum(c["cache_hit"] for c in components),
                       "allow_runtime_symbol_lookup": args.allow_runtime_symbol_lookup,
                       "allow_ambiguous_data_pointers": args.allow_ambiguous_data_pointers,
-                      "relocation_complete_data": getattr(args, "relocation_complete_data", False),
+                      "relocation_complete_data": args.relocation_complete_data,
                       "total_guards": total_guards}), flush=True)
 
 
@@ -889,8 +854,6 @@ def aarch64_component_layout(components):
 
 
 def component_layout(components, target_identification='software', tls=None):
-    if target_identification not in TARGET_IDENTIFICATIONS:
-        raise ValueError('unsupported target identification: ' + target_identification)
     if target_identification == 'aarch64-bti-pac':
         layout = ["SECTIONS {", "  .teapot_bti_normal ALIGN(65536) : {",
                   "    __teapot_bti_guard_start = .;",
@@ -940,4 +903,7 @@ def component_layout(components, target_identification='software', tls=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, RuntimeError) as error:
+        cli_options.refuse("rewrite_components.py", error)

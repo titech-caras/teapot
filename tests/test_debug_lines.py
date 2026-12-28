@@ -118,7 +118,7 @@ class SourceLineTests(unittest.TestCase):
             else:
                 # Exercise both public CLI stages, including compact serialization.
                 ir.save_protobuf(root / "input.gtirb")
-                self._run([sys.executable, "-B", "-m", "teapot.cmdline", "--compact-output",
+                self._run([sys.executable, "-B", "-m", "teapot.cmdline",
                            "--runtime-contract", str(fixture_contract_path(arch.name)),
                            "--debug-source", "input", "input.gtirb", "instrumented.gtirb"], root)
                 ir = gtirb.IR.load_protobuf(root / "instrumented.gtirb")

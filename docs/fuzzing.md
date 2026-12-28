@@ -31,17 +31,17 @@ ls found
 
 ## Nested speculation
 
-By default, further branches on a wrong path go the way that their condition says. With `--enable-nested-speculation` they can be mispredicted as well, up to six deep. Doing this at every branch and depth would be far too slow, so the runtime samples: often while a branch outcome is new, more rarely the more often it was seen, at positions that a hash of the input selects. The same input always gives the same samples.
+By default, further branches on a wrong path go the way that their condition says. With nested speculation they can be mispredicted as well, up to six deep. Doing this at every branch and depth would be far too slow, so the runtime samples: often while a branch outcome is new, more rarely the more often it was seen, at positions that a hash of the input selects. The same input always gives the same samples.
 
-The runtime, the option and the library name change together:
+It needs its own runtime. The rewriter sees in the contract file which one it is, and the library has another name:
 
 <!-- run: x64 -->
 ```shell
 cd /tmp/demo
 cmake -S $TEAPOT/libcheckpoint -B runtime-nested -DTEAPOT_BUILD_NESTED_RUNTIME=ON
 cmake --build runtime-nested --target checkpoint_nested_hashed -j4
-python3 -m teapot.cmdline --enable-nested-speculation \
-    --runtime-contract runtime-nested/libcheckpoint_nested_hashed.contract.json demo.gtirb demo.nested.gtirb
+python3 -m teapot.cmdline --runtime-contract runtime-nested/libcheckpoint_nested_hashed.contract.json \
+    demo.gtirb demo.nested.gtirb
 gtirb-pprinter --ir demo.nested.gtirb --asm demo.nested.S
 gcc -fuse-ld=lld -no-pie -nostartfiles -Wl,-T,$TEAPOT/scripts/X64EarlyRuntime.ld \
     -o demo.nested demo.nested.S -Lruntime-nested -lcheckpoint_nested_hashed -lasan

@@ -5,8 +5,6 @@ import gtirb
 from capstone import CsError
 from gtirb_functions import Function
 
-from teapot.configs.runtime import X64_VECTOR_STATE_ARGUMENTS
-
 # Vector-piece mask bits as LiveRegisterManager.producer_vector_mask gives them:
 # the low 128 bits of xmm0-31 first, then the next 128 and the high 256 bits of
 # each register, then the mask registers.
@@ -111,11 +109,8 @@ def df_checkpoint_blocks(module, decoder, abi):
     return result
 
 
-def vector_checkpoint_cases(module, reg_manager, requested='auto'):
+def vector_checkpoint_cases(module, reg_manager):
     """Select at the original branch, before patches change uses or offsets."""
-    if requested != 'auto':
-        case = 1 if requested == 'xmm0-7' else 2
-        return {b.uuid: case for b in module.code_blocks}
     result, reasons = {}, {}
     opaque = extended_state_clobbers(module, reg_manager.decoder)
     for block in module.code_blocks:
@@ -134,7 +129,3 @@ def vector_checkpoint_cases(module, reg_manager, requested='auto'):
     reg_manager.checkpoint_vector_reasons = reasons
     return result
 
-
-def vector_state(requested='auto'):
-    """The full entry's XSAVE mask; auto reduction is now selected per site."""
-    return X64_VECTOR_STATE_ARGUMENTS['full' if requested == 'auto' else requested]

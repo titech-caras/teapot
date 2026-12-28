@@ -33,7 +33,7 @@ Everything else is refused with the name in the last column, before anything is 
 
 | Rule | Name of the refusal |
 |---|---|
-| Linux ELF for x86-64, AArch64 or RV64 (LP64D, or LP64 with `--riscv-profile lp64-pure`), little-endian, all files alike | `UNSUPPORTED_ARCH`, `UNSUPPORTED_ABI_FLAGS`, `MIXED_…` |
+| Linux ELF for x86-64, AArch64 or RV64 (LP64D, or LP64 with an `lp64-pure` runtime), little-endian, all files alike | `UNSUPPORTED_ARCH`, `UNSUPPORTED_ABI_FLAGS`, `MIXED_…` |
 | The program is not position-independent and starts at `_start` with the usual loader; selected files are shared libraries | `UNSUPPORTED_ELF_TYPE`, `NONSTANDARD_ENTRY_POINT`, `UNSUPPORTED_INTERPRETER` |
 | Neither the program nor a selected library is stripped | `STRIPPED_STARTUP_CONTRACT` |
 | No executable stack, no text relocations, no `DT_RELR`, no audit or filter entries | `EXECUTABLE_STACK`, `UNSUPPORTED_DYNAMIC_TAG` |

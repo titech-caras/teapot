@@ -21,11 +21,11 @@ Teapot needs free registers for its own code and must know which ones the progra
 - Known calls are followed through the control flow graph, including tail calls and returns across functions. Calls to other libraries follow the ABI. Unresolved indirect jumps and weak functions, which the linker may replace, keep all registers live.
 - No flag is live into a return, and a call destroys them, except for a direct call of a function in the module that reads them at its entry.
 - An instruction without an entry counts as "all live", and so do instructions that Teapot inserts or replaces. An invalid entry is dropped with a warning. Each rewriting round keeps the entries of the instructions that it does not change.
-- `tools/mask_audit.py` shows the coverage before a rewrite. `--conservative-flags` keeps the flags live everywhere.
+- `tools/mask_audit.py` shows the coverage before a rewrite.
 
 ## What a checkpoint saves on x86-64
 
-With `--x64-vector-state=auto`, each checkpoint saves what is live at its place: no vector registers, XMM0–7, or the full extended state with `XSAVEOPT` (`XSAVE` or `FXSAVE` on older CPUs). Each checkpoint records its own restore code, so nested checkpoints can differ. MXCSR is always kept. The direction flag is saved where the control flow graph says that it may be set.
+Each checkpoint saves what is live at its place: no vector registers, XMM0–7, or the full extended state with `XSAVEOPT` (`XSAVE` or `FXSAVE` on older CPUs). Each checkpoint records its own restore code, so nested checkpoints can differ. MXCSR is always kept. The direction flag is saved where the control flow graph says that it may be set.
 
 ## Labels
 

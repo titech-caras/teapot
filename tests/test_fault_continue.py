@@ -218,6 +218,8 @@ class ContractOptionTests(unittest.TestCase):
     class Contract:
         version = 2
         abi = {}
+        nested = False
+        riscv_profile = "lp64d"
         fingerprint = "0123456789abcdef"
         anchor = "__libcheckpoint_contract_v2_0123456789abcdef"
 
@@ -554,7 +556,7 @@ int main(int argc, char **argv) {
             self.assertGreater(len(expected), 4)
             contract = fixture_contract(arch.name, tag_storage=tag_storage)
             contract = dataclasses.replace(contract, capabilities=contract.capabilities | {"fault_continue"})
-            options = InstrumentationOptions(enable_fault_continue=True, aarch64_tag_storage=tag_storage)
+            options = InstrumentationOptions(enable_fault_continue=True)
             TeapotPipeline(ir, options=options, runtime_contract=contract).run()
             compact_for_pprinter(ir)
             ir.save_protobuf(root / "instrumented.gtirb")
@@ -718,18 +720,16 @@ class GuardAssemblyTests(unittest.TestCase):
         from gtirb_rewriting import Assembler
         from teapot.passes.transient.gadget_policy.store import _guard_snippet
         for arch, isa, encoded, names in (
-                (X64Architecture(), gtirb.Module.ISA.X64, "488903", ("rax", "rcx", "rdx", "rsi")),
-                (AArch64Architecture(), gtirb.Module.ISA.ARM64, "200000f9", ("x9", "x10", "x11", "x12")),
+                (X64Architecture(), gtirb.Module.ISA.X64, "488903", ("rax", "rcx", "rdx")),
+                (AArch64Architecture(), gtirb.Module.ISA.ARM64, "200000f9", ("x9", "x10", "x11")),
                 (RISCV64Architecture(), gtirb.Module.ISA.ValidButUnsupported,
-                 "23b00500", ("t0", "t1", "t2", "t3"))):
+                 "23b00500", ("t0", "t1", "t2"))):
             with self.subTest(arch=arch.name):
                 _, module, block, abi, _ = make_module(arch, isa, bytes.fromhex(encoded) + b"\x00" * 8)
-                address, temp, extra, tag = (arch.abi.get_register(name) for name in names)
-                for gated in (False, True):
-                    asm = _guard_snippet(arch, address, temp, extra, tag, 8, gated=gated)
-                    if arch.name == "x64":
-                        asm = ".intel_syntax noprefix\n" + asm
-                    assembler = Assembler(module, allow_undef_symbols=True)
-                    assembler.assemble(asm)
-                    emitted = assembler.finalize().text_section.data
-                    self.assertTrue(emitted)
+                address, temp, extra = (arch.abi.get_register(name) for name in names)
+                asm = _guard_snippet(arch, address, temp, extra, 8)
+                if arch.name == "x64":
+                    asm = ".intel_syntax noprefix\n" + asm
+                assembler = Assembler(module, allow_undef_symbols=True)
+                assembler.assemble(asm)
+                self.assertTrue(assembler.finalize().text_section.data)

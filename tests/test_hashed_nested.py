@@ -107,8 +107,8 @@ def output_directory(arch):
 
 
 class HashedNestedTests(unittest.TestCase):
-    def test_contract_policy_is_bidirectional(self):
-        options = InstrumentationOptions(enable_nested_speculation=True)
+    def test_the_runtime_decides_nesting(self):
+        options = InstrumentationOptions()
         for arch in (X64Architecture(), AArch64Architecture(), RISCV64Architecture()):
             single = fixture_contract(arch.name)
             hashed = fixture_contract(arch.name, nested=True)
@@ -116,10 +116,8 @@ class HashedNestedTests(unittest.TestCase):
             self.assertEqual(capability_bits({"hashed_nested"}), 0x800)
             bits, _ = hashed.check(arch, arch.abi, options)
             self.assertTrue(bits & capability_bits({"hashed_nested"}))
-            with self.assertRaisesRegex(RuntimeContractError, "requires --enable-nested-speculation"):
-                hashed.check(arch, arch.abi, InstrumentationOptions())
-            with self.assertRaisesRegex(RuntimeContractError, "hashed"):
-                single.check(arch, arch.abi, options)
+            bits, _ = single.check(arch, arch.abi, options)
+            self.assertFalse(bits & capability_bits({"nested", "hashed_nested"}))
 
     def check_arch(self, arch, compiler, emulator):
         if not all(shutil.which(tool) for tool in (compiler, "cmake", *emulator[:1])):

@@ -120,7 +120,7 @@ class LinkedComponentTests(unittest.TestCase):
                         InstrumentationOptions(enable_indirect_check=False)):
             with self.subTest(options=options):
                 ir = gtirb.IR(modules=[self.module()])
-                pipeline = TeapotPipeline(ir, "x64-la48-asan-new", options, linked_component=self.context())
+                pipeline = TeapotPipeline(ir, options, linked_component=self.context())
                 with self.assertRaisesRegex(ValueError, "requires the default instrumentation"):
                     pipeline.run()
 
@@ -140,7 +140,7 @@ class LinkedComponentTests(unittest.TestCase):
         module, block, names, masks = self.liveness_module()
         del masks[gtirb.Offset(block, 1)]  # A missing instruction stays missing.
         expected = dict(masks)
-        pipeline = TeapotPipeline(gtirb.IR(modules=[module]), "x64-la48-asan-new",
+        pipeline = TeapotPipeline(gtirb.IR(modules=[module]),
                                   linked_component=self.context(), runtime_contract=fixture_contract('x64'))
         class LivenessInitialized(Exception):
             pass

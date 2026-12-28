@@ -96,7 +96,7 @@ class AArch64BTIBackendTests(unittest.TestCase):
             for inst in GtirbInstructionDecoder(module.isa).get_instructions(block)}
         ir.cfg.add(gtirb.Edge(block, gtirb.ProxyBlock(module=module),
                               gtirb.Edge.Label(gtirb.Edge.Type.Return)))
-        pipeline = TeapotPipeline(ir, 'aarch64-vma42',
+        pipeline = TeapotPipeline(ir,
                                  InstrumentationOptions(target_identification='aarch64-bti-pac'),
                                  runtime_contract=fixture_contract('aarch64', target_identification='aarch64-bti-pac'))
         with redirect_stdout(io.StringIO()):
@@ -154,7 +154,7 @@ class AArch64BTIBackendTests(unittest.TestCase):
         module.aux_data['liveRegisterSets'].data = {
             gtirb.Offset(block, inst.address - block.address): mask
             for block in (direct, indirect, noreturn, last, leaf) for inst in decoder.get_instructions(block)}
-        pipeline = TeapotPipeline(ir, 'aarch64-vma42',
+        pipeline = TeapotPipeline(ir,
                                   InstrumentationOptions(target_identification='aarch64-bti-pac'),
                                   runtime_contract=fixture_contract('aarch64', target_identification='aarch64-bti-pac'))
         output = io.StringIO()
@@ -191,7 +191,7 @@ class AArch64BTIBackendTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, f"pointer-authenticated calls or returns the lift "
                                                             f"does not mark as such \\({mnemonic} at 0x"):
                         with redirect_stdout(io.StringIO()):
-                            TeapotPipeline(ir, "aarch64-vma42", options, runtime_contract=contract).run()
+                            TeapotPipeline(ir, options, runtime_contract=contract).run()
 
     def test_a_return_site_needs_its_call_right_before_it(self):
         arch = AArch64BTIArchitecture()
@@ -245,7 +245,7 @@ class AArch64BTIBackendTests(unittest.TestCase):
                                       bytes.fromhex('c0035fd6'))
         for flag in ('enable_checkpoints', 'enable_indirect_check', 'enable_indirect_transform'):
             with self.subTest(flag=flag), self.assertRaisesRegex(
-                    ValueError, 'aarch64-bti-pac requires .*drop --disable-'):
+                    ValueError, 'aarch64-bti-pac requires .*drop --disable '):
                 TeapotPipeline(ir, options=InstrumentationOptions(
                     target_identification='aarch64-bti-pac', **{flag: False})).run()
 
@@ -264,7 +264,7 @@ class AArch64BTIBackendTests(unittest.TestCase):
             ir.cfg.add(gtirb.Edge(block, gtirb.ProxyBlock(module=module),
                                   gtirb.Edge.Label(gtirb.Edge.Type.Return)))
             context = LinkedComponent('a' * 64, frozenset({exported}), frozenset({exported}))
-            pipeline = TeapotPipeline(ir, 'aarch64-vma42',
+            pipeline = TeapotPipeline(ir,
                                      InstrumentationOptions(target_identification='aarch64-bti-pac'),
                                      linked_component=context,
                                      runtime_contract=fixture_contract('aarch64',

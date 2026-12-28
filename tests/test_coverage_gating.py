@@ -81,7 +81,7 @@ class CoverageEmissionTests(unittest.TestCase):
                 for coverage in (False, True):
                     arch, ir, module, block, abi = assembled_module(variant)
                     with self.subTest(arch=arch.name, nested=nested, coverage=coverage):
-                        options = InstrumentationOptions(enable_nested_speculation=nested)
+                        options = InstrumentationOptions()
                         contract = fixture_contract(arch.name, nested=nested, coverage=coverage)
                         pipeline = TeapotPipeline(ir, options=options, runtime_contract=contract)
                         pipeline.arch = arch

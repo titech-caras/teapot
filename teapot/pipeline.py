@@ -12,7 +12,7 @@ from gtirb_rewriting.abi import _ABIS
 from teapot.arch import get_arch
 from teapot.configs.blacklist import wrapper_destinations
 from teapot.configs.runtime import (
-    ASAN_TAG_STORAGE_MTE, ASAN_TAG_STORAGE_SHADOW, COVERAGE_HOOK_SYMBOLS, is_generated_name)
+    ASAN_TAG_STORAGE_MTE, COVERAGE_HOOK_SYMBOLS, is_generated_name)
 from teapot.passes.common.asan_stack_pass import AsanStackPass
 from teapot.passes.common.insert_checkpoints_pass import InsertCheckpointsPass
 from teapot.passes.preprocessing.create_trampolines_pass import CreateTrampolinesPass
@@ -40,6 +40,7 @@ from teapot.preprocess.copy_section import (
     create_section_bounds,
     set_elf_section_properties,
 )
+from teapot.riscv_profile import PURE, RiscvProfileError
 from teapot.preprocess.contract_record import add_contract_record
 from teapot.preprocess.create_guards import create_guards
 from teapot.preprocess.integral_code_targets import normalize_integral_code_targets
@@ -126,34 +127,28 @@ def _add_arch_feature(module: gtirb.Module, feature: str):
 class InstrumentationOptions:
     assume_private_jump_tables: bool = False
     enable_dift: bool = True
-    eager_transient_dift: bool = False
+    lazy_transient_dift: bool = True
     enable_asan: bool = True
     enable_gadgets: bool = True
     enable_memlog: bool = True
     enable_checkpoints: bool = True
-    enable_nested_speculation: bool = False
     enable_indirect_transform: bool = True
     enable_indirect_check: bool = True
     enable_conditional_branch_relax: bool = True
     enable_mem_operand_gadgets: bool = True
     enable_port_gadgets: bool = True
     enable_gadget_asan_check: bool = True
-    aarch64_tag_storage: str = ASAN_TAG_STORAGE_SHADOW
     target_identification: str = "software"
     debug_source: Optional[str] = None
-    conservative_flags: bool = False
-    force_checkpoint_df: bool = False
-    x64_vector_state: str = 'auto'
     # Internal, training-only API. No CLI/backend activation in this stage.
     enable_fault_training: bool = False
     enable_fault_publishing: bool = False
-    # None distinguishes an omitted option from an explicit zero without nesting.
+    # None: not asked for, which a runtime without nesting accepts.
     nested_density: Optional[int] = None
     # Rewrite-time fault-continue (both default off; byte-identical output off).
     enable_fault_continue: bool = False
     enable_fault_continue_secret_indirect: bool = False
     enable_transient_store_guard: bool = False
-    enable_transient_store_guard_gated: bool = False
     aarch64_narrow_table_islands: bool = False
     aarch64_value_translation: bool = False
 
@@ -201,12 +196,10 @@ def refuse_reserved_names(ir: gtirb.IR, options: "InstrumentationOptions", runti
 
 
 class TeapotPipeline:
-    def __init__(self, ir: gtirb.IR, dift_layout_name=None,
-                 options: InstrumentationOptions = InstrumentationOptions(), *,
+    def __init__(self, ir: gtirb.IR, options: InstrumentationOptions = InstrumentationOptions(), *,
                  linked_component=None, runtime_contract=None, fault_training_sites=(), fault_training_threshold=2,
-                 riscv_profile="lp64d", value_translation=None):
+                 value_translation=None):
         self.ir = ir
-        self.dift_layout_name = dift_layout_name
         self.options = options
         # Planned on the fresh lift (teapot/arch/aarch64/value_translation.py).
         if (value_translation is not None) != options.aarch64_value_translation:
@@ -220,15 +213,12 @@ class TeapotPipeline:
         # The libcheckpoint archive this rewrite will be linked with, as
         # teapot.runtime_contract.load_runtime_contract read it.
         self.runtime_contract = runtime_contract
-        from teapot.riscv_profile import profile_name
-        self.riscv_profile = profile_name(riscv_profile)
         self.reg_manager = None
         self.component_guard_base = None
         self.checkpoint_df_blocks = set()
         self.checkpoint_vector_cases = None
         self.checkpoint_site_indices = {}
         self.rv_retry_loops = ()
-        self.vector_state = None
         self.transient_section = None
         self.text_section_start_symbol = self.text_section_end_symbol = None
         self.transient_section_start_symbol = self.transient_section_end_symbol = None
@@ -237,11 +227,6 @@ class TeapotPipeline:
         self.state = RewriteState()
 
     def run(self):
-        from teapot.riscv_profile import RiscvProfileError
-        if self.riscv_profile == "lp64-pure" and (self.options.enable_fault_training or
-                                                  self.options.enable_fault_publishing):
-            raise RiscvProfileError("lp64-pure adaptive fault prechecks are not yet supported: "
-                                    "the pure profile has no adaptive backend")
         if not self.options.enable_fault_publishing and self.options.enable_fault_training != bool(self.fault_training_sites):
             raise ValueError("training-only mode requires explicit fault/stub symbol pairs; no backend yet")
         if self.options.enable_fault_publishing and (not self.options.enable_fault_training or self.fault_training_sites):
@@ -253,7 +238,7 @@ class TeapotPipeline:
         if not self.options.enable_indirect_transform:
             for product in (self.state.text_targets, self.state.direct_entry_pads,
                             self.state.potential_targets, self.state.flags_dead_blocks):
-                product.disable("--disable-indirect-transform")
+                product.disable("--disable indirect-transform")
         if self.options.debug_source is not None and len(self.ir.modules) != 1:
             raise ValueError("source-line preservation requires one ELF module")
         # GTIRB allows an edge without a label, but the passes read every edge's
@@ -284,15 +269,14 @@ class TeapotPipeline:
             self.narrow_table_islands = NarrowTableIslands(self.arch.MAGIC_WORDS)
             object.__setattr__(self.arch, "narrow_table_islands", self.narrow_table_islands)
         object.__setattr__(self.arch, "assume_private_jump_tables", self.options.assume_private_jump_tables)
-        object.__setattr__(self.arch, "hashed_nested", self.options.enable_nested_speculation)
-        from teapot.riscv_profile import PURE
-        if self.riscv_profile == PURE:
-            if self.arch.name != "riscv64":
-                raise RiscvProfileError("lp64-pure requires RV64")
-            object.__setattr__(self.arch, "riscv_profile", PURE)
         if self.runtime_contract is None:
             raise ValueError("select the runtime this rewrite will be linked with: the "
                              "lib<archive>.contract.json of its libcheckpoint archive (--runtime-contract)")
+        object.__setattr__(self.arch, "hashed_nested", self.runtime_contract.nested)
+        if self.runtime_contract.riscv_profile == PURE:
+            if self.options.enable_fault_training:
+                raise RiscvProfileError("--adaptive-fault-precheck does not work with an lp64-pure runtime")
+            object.__setattr__(self.arch, "riscv_profile", PURE)
         # Before anything is rewritten: the program must not use the names by
         # which the rewrite refers to the runtime, or those of the symbols it
         # generates (teapot/preprocess/runtime_names.py).
@@ -305,12 +289,11 @@ class TeapotPipeline:
         # Before anything is rewritten: the runtime must match what Teapot emits
         # and provide what the options need. Its DIFT layout is the rewrite's.
         self.contract_requirements, self.dift_layout = self.runtime_contract.check(
-            self.arch, self.abi, self.options, self.dift_layout_name,
-            **(dict(riscv_profile=self.riscv_profile) if self.riscv_profile == PURE else {}))
+            self.arch, self.abi, self.options)
         print(f"[teapot] speculative coverage: "
               f"{'pushed' if self.runtime_contract.emits_coverage(self.options) else 'none'} "
               f"(runtime coverage mode {int(self.runtime_contract.coverage)})", flush=True)
-        if self.options.aarch64_tag_storage == ASAN_TAG_STORAGE_MTE:
+        if self.runtime_contract.tag_storage == ASAN_TAG_STORAGE_MTE:
             _add_arch_feature(self.module, AARCH64_MTE_ARCH_FEATURE)
         self.text_section = [section for section in self.module.sections if section.name == ".text"][0]
         self.decoder = CachedGtirbInstructionDecoder(self.module.isa)
@@ -330,22 +313,18 @@ class TeapotPipeline:
                              f"returns the lift does not mark as such ({', '.join(unsupported[:5])}): their "
                              "return sites would get no marker. Teapot supports the hint forms "
                              "(PACIASP/AUTIASP, as -mbranch-protection emits them) and BL/BLR/RET")
-        self.checkpoint_df_blocks, self.vector_state = set(), None
+        self.checkpoint_df_blocks = set()
         if self.arch.name == 'x64':
-            from teapot.arch.x64.checkpoint_state import df_checkpoint_blocks, vector_state
+            from teapot.arch.x64.checkpoint_state import df_checkpoint_blocks
             self.checkpoint_df_blocks = df_checkpoint_blocks(self.module, self.decoder, self.abi)
-            self.vector_state = vector_state(self.options.x64_vector_state)
-            print(f'[teapot] x64 vector state: {self.vector_state}; '
-                  f'DF-sensitive blocks: {len(self.checkpoint_df_blocks)}', flush=True)
+            print(f'[teapot] DF-sensitive blocks: {len(self.checkpoint_df_blocks)}', flush=True)
         # Teapot's manager refuses a lift without DDisasm's validated masks under
         # the flag rule (teapot/liveness.py); there is no analysis to fall back to.
-        self.reg_manager = LiveRegisterManager(
-            self.module, self.abi, self.decoder, conservative_flags=self.options.conservative_flags)
+        self.reg_manager = LiveRegisterManager(self.module, self.abi, self.decoder)
         self._count_liveness_coverage()
         if self.arch.name == 'x64':
             from teapot.arch.x64.checkpoint_state import vector_checkpoint_cases
-            self.checkpoint_vector_cases = vector_checkpoint_cases(
-                self.module, self.reg_manager, self.options.x64_vector_state)
+            self.checkpoint_vector_cases = vector_checkpoint_cases(self.module, self.reg_manager)
         if self.options.enable_indirect_transform:
             self._find_potential_indirect_targets()
         if self.linked_component is not None:
@@ -431,7 +410,7 @@ class TeapotPipeline:
             # intervals. A later rewriting context would see stale interior
             # alignment residues; final layout belongs to the printer.
             self.arch.outline_native_landings(self)
-        if self.options.enable_conditional_branch_relax and self.arch.needs_conditional_branch_relax():
+        if self.relaxes_conditional_branches():
             integral_tls_symbols = _integral_tls_symbol_values(self.module)
             try:
                 self.arch.relax_conditional_branches(
@@ -824,7 +803,7 @@ class TeapotPipeline:
             self.reg_manager,
             self.landing_pad_targets,
             self.checkpoint_spare_registers,
-            hashed_nested=self.options.enable_nested_speculation,
+            hashed_nested=self.runtime_contract.nested,
             checkpoint_site_indices=self.checkpoint_site_indices)
         pass_manager.add(trampolines)
         for arch_pass in self.arch.preprocess_passes(
@@ -844,12 +823,11 @@ class TeapotPipeline:
                              for u in self.checkpoint_block_uuids)
             print(f'[teapot] x64 checkpoint sites: integer={counts[0]} '
                   f'xmm0-7={counts[1]} full={counts[2]}', flush=True)
-            if self.options.x64_vector_state == 'auto':
-                reasons = self.reg_manager.checkpoint_vector_reasons
-                full_reasons = Counter(reasons.get(u, 'new-or-missing-mask')
-                                       for u in self.checkpoint_block_uuids
-                                       if self.checkpoint_vector_cases.get(u, 2) == 2)
-                print(f'[teapot] full vector-save reasons: {dict(full_reasons)}', flush=True)
+            reasons = self.reg_manager.checkpoint_vector_reasons
+            full_reasons = Counter(reasons.get(u, 'new-or-missing-mask')
+                                   for u in self.checkpoint_block_uuids
+                                   if self.checkpoint_vector_cases.get(u, 2) == 2)
+            print(f'[teapot] full vector-save reasons: {dict(full_reasons)}', flush=True)
 
     def _run_dift_ext_call_passes(self):
         pass_manager = PassManager()
@@ -884,12 +862,11 @@ class TeapotPipeline:
             # an active indirect call redirects before normal stack poisoning
             # or runtime initialization, without instrumenting the bouncer.
             pass_manager.add(target_transform)
-        pass_manager.add(TextInitializeLibraryPass(self.text_section, self.decoder, self.arch,
-                                                   self.vector_state))
+        pass_manager.add(TextInitializeLibraryPass(self.text_section, self.decoder, self.arch))
         if self.options.enable_asan:
             pass_manager.add(AsanStackPass(
                 self.reg_manager, self.text_section, self.decoder, self.arch, False,
-                dift_layout=self.dift_layout, tag_storage=self.options.aarch64_tag_storage))
+                dift_layout=self.dift_layout, tag_storage=self.runtime_contract.tag_storage))
         if self.options.enable_indirect_transform:
             if self.options.enable_checkpoints:
                 pass_manager.add(TextSkippedTransformRestorePass(
@@ -899,7 +876,7 @@ class TeapotPipeline:
             dift_pass = self.arch.create_text_dift_pass(
                 self.reg_manager, self.text_section, self.decoder, self.dift_layout)
             dift_pass.external_calls = external_calls = ExternalCallTags(
-                self.arch.name, soft_float=self.riscv_profile == "lp64-pure",
+                self.arch.name, soft_float=self.runtime_contract.riscv_profile == "lp64-pure",
                 linked_function_symbols=(self.linked_component.linked_function_symbols
                                          if self.linked_component else ()))
             pass_manager.add(dift_pass)
@@ -909,8 +886,7 @@ class TeapotPipeline:
         if self.options.enable_checkpoints:
             pass_manager.add(InsertCheckpointsPass(
                 self.reg_manager, self.text_section, self.decoder, self.arch,
-                self.checkpoint_block_uuids, self.checkpoint_spare_registers,
-                self.checkpoint_df_blocks, self.options.force_checkpoint_df,
+                self.checkpoint_block_uuids, self.checkpoint_spare_registers, self.checkpoint_df_blocks,
                 self.checkpoint_vector_cases, self.checkpoint_site_indices))
         self._add_value_lookups(pass_manager, lambda block: block)
         self._run_pass_manager(pass_manager, "text")
@@ -928,7 +904,7 @@ class TeapotPipeline:
         if self.options.enable_asan:
             pass_manager.add(AsanStackPass(
                 self.reg_manager, self.transient_section, self.decoder, self.arch, self.options.enable_memlog,
-                dift_layout=self.dift_layout, tag_storage=self.options.aarch64_tag_storage, transient=True))
+                dift_layout=self.dift_layout, tag_storage=self.runtime_contract.tag_storage, transient=True))
         # Speculative coverage only for a runtime that replays it into a fuzzer
         # (the contract's coverage mode); any other runtime discards the pushes.
         # Without them the guard section stays empty.
@@ -946,15 +922,14 @@ class TeapotPipeline:
                 extra_policies.append(TransientStorePolicyPass(
                     self.reg_manager, self.transient_section, self.decoder, self.arch,
                     dift_layout=self.dift_layout,
-                    store_guard=self.options.enable_transient_store_guard,
-                    store_guard_gated=(self.options.enable_transient_store_guard_gated)))
+                    store_guard=self.options.enable_transient_store_guard))
                 memory_policy = self.arch.create_transient_mem_operand_policy_pass(
                     self.reg_manager,
                     self.transient_section,
                     self.decoder,
                     dift_layout=self.dift_layout,
                     enable_asan_check=self.options.enable_gadget_asan_check,
-                    asan_tag_storage=self.options.aarch64_tag_storage)
+                    asan_tag_storage=self.runtime_contract.tag_storage)
             if self.options.enable_port_gadgets:
                 port_policy = self.arch.create_transient_port_contention_policy_pass(
                     self.reg_manager,
@@ -968,7 +943,7 @@ class TeapotPipeline:
                 dift_layout=self.dift_layout, insert_memlog=self.options.enable_memlog,
                 memory_policy=memory_policy, port_policy=port_policy, extra_policies=extra_policies,
                 shadow_mapping_enforcement=self.runtime_contract.shadow_mapping_enforcement,
-                immediate=self.options.eager_transient_dift)
+                immediate=not self.options.lazy_transient_dift)
             if self.options.enable_fault_continue:
                 replay.fault_continue_slots = self.fault_continue_slots
             pass_manager.add(replay)
@@ -995,7 +970,7 @@ class TeapotPipeline:
                 self.text_section_start_symbol,
                 self.text_section_end_symbol,
                 self.arch))
-        if self.options.enable_checkpoints and self.options.enable_nested_speculation:
+        if self.options.enable_checkpoints and self.runtime_contract.nested:
             pass_manager.add(InsertCheckpointsPass(
                 self.reg_manager,
                 self.transient_section,
@@ -1004,8 +979,7 @@ class TeapotPipeline:
                 {self.text_transient_mapping.code_blocks_map[uuid].uuid
                  for uuid in self.checkpoint_block_uuids},
                 self.checkpoint_spare_registers,
-                self.checkpoint_df_blocks, self.options.force_checkpoint_df,
-                self.checkpoint_vector_cases, self.checkpoint_site_indices))
+                self.checkpoint_df_blocks, self.checkpoint_vector_cases, self.checkpoint_site_indices))
         # Replacements must follow insertions at the same original offset.
         for arch_pass in self.arch.transient_instruction_passes(
                 self.reg_manager, self.transient_section, self.decoder, self.dift_layout, self.options):
@@ -1017,6 +991,11 @@ class TeapotPipeline:
         if self.value_translation is not None:
             from teapot.arch.aarch64.value_translation import ValueLookupPass
             pass_manager.add(ValueLookupPass(self.value_translation, block_of, self.reg_manager))
+
+    def relaxes_conditional_branches(self):
+        """--disable aarch64-relax is for AArch64 only: x64's jcxz and loop have no longer form."""
+        return self.arch.needs_conditional_branch_relax() and (
+            self.options.enable_conditional_branch_relax or self.arch.name != 'aarch64')
 
     def _run_transient_coalescing_passes(self):
         # A round of its own: it reads the patches the earlier rounds applied.

@@ -347,8 +347,7 @@ exercise_spill:
             run(['cmake', '--build', runtime, '--target', 'checkpoint', '--parallel', '2'])
             run(['ddisasm', root/'original', '--ir', root/'lift.gtirb', '-j', '1'])
             run([sys.executable, '-m', 'teapot.cmdline', root/'lift.gtirb', root/'instrumented.gtirb',
-                 '--runtime-contract', runtime/'libcheckpoint.contract.json', '--disable-dift',
-                 '--disable-asan', '--disable-gadgets'])
+                 '--runtime-contract', runtime/'libcheckpoint.contract.json', '--disable', 'dift,asan,gadgets'])
             run([PPRINTER, '--ir', root/'instrumented.gtirb', '--asm', root/'instrumented.S'])
             # ASan is deliberately absent in this rollback-only QEMU test.
             # Keep the runtime's explicit initialization/poison callbacks.

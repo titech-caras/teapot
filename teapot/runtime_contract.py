@@ -23,7 +23,6 @@ from teapot.configs.runtime import (
     AARCH64_REPORT_SIMD_STATE_OFFSET,
     AARCH64_REPORT_STATE_OFFSET,
     AARCH64_REPORT_TAG,
-    ASAN_TAG_STORAGE_SHADOW,
     BRANCH_COUNTER_WIDTH,
     CHECKPOINT_TARGET_BRANCH_COUNTER_OFFSET,
     CHECKPOINT_TARGET_FIXED_REG_SOURCE_NONE,
@@ -57,6 +56,7 @@ from teapot.configs.slots import (
 )
 from teapot.configs.tags import TAG_ATTACKER, TAG_ATTACKER_INDIRECT, TAG_SECRET, TAG_SECRET_INDIRECT
 from teapot.datacls.dift_layout import DiftLayout
+from teapot.riscv_profile import DEFAULT, PURE, PURE_ABI
 
 SCHEMA = "libcheckpoint-runtime-contract"
 
@@ -71,11 +71,6 @@ SHADOW_MAPPING_ABI = {"shadow_registry.capacity": 64, "shadow_registry.entry_siz
                       "shadow_registry.rw_offset": 16, "memlog.capacity": 1048576,
                       # runtime_contract.h: which side labels library calls. An older runtime lacks the field.
                       "dift.library_label_rules": 2}
-# The capability each x64 vector state needs: a runtime with a forced, smaller
-# TEAPOT_X64_VECTOR_STATE ignores the state the rewrite asks for.
-_X64_VECTOR_CAPABILITY = {"auto": "x64_vector_full", "full": "x64_vector_full", "avx": "x64_vector_avx",
-                          "sse": "x64_vector_sse", "xmm0-7": None}
-
 # Facts the runtime's build options choose; check() validates them against the
 # rewrite's options instead of a fixed value. The application ranges are the
 # runtime's (Teapot emits none of them) but belong to the fingerprint: the
@@ -133,7 +128,7 @@ class RuntimeContract:
 
     @property
     def anchor(self) -> str:
-        return contract_anchor(self.version, self.fingerprint) + ("_hashed" if "hashed_nested" in self.capabilities else "")
+        return contract_anchor(self.version, self.fingerprint) + ("_hashed" if self.nested else "")
 
     @property
     def isa(self) -> str:
@@ -142,6 +137,14 @@ class RuntimeContract:
     @property
     def tag_storage(self) -> str:
         return self.abi["tag_storage"]
+
+    @property
+    def riscv_profile(self) -> str:
+        return self.abi.get("riscv.profile", DEFAULT)
+
+    @property
+    def nested(self) -> bool:
+        return "hashed_nested" in self.capabilities
 
     @property
     def coverage(self) -> bool:
@@ -163,7 +166,7 @@ class RuntimeContract:
         Only a runtime built for a fuzzer replays them; an ordinary one resets
         the guard list at each rollback and would discard them, so a rewrite for
         it has neither the pushes nor the register spills around them.
-        --disable-gadgets skips them in either case.
+        --disable gadgets skips them in either case.
         """
         return options.enable_gadgets and self.coverage
 
@@ -174,11 +177,12 @@ class RuntimeContract:
         return DiftLayout(name=self.abi["dift.layout"], arch=self.isa, xor_mask=self.abi["dift.xor_mask"],
                           asan_shadow_offset=self.abi["dift.asan_shadow_offset"], app_ranges=ranges)
 
-    def check_nested_density(self, density, nested: bool) -> None:
+    def check_nested_density(self, density) -> None:
         if density is None:
             return
-        if not nested:
-            raise RuntimeContractError("--nested-density requires --enable-nested-speculation")
+        if not self.nested:
+            raise RuntimeContractError("--nested-density needs libcheckpoint_nested_hashed.contract.json, the runtime "
+                                       "for nested speculation")
         if type(density) is not int or density not in range(4):
             raise RuntimeContractError("--nested-density must be an integer from 0 to 3")
         # Older manifests describe the original, density-zero schedule.
@@ -187,7 +191,7 @@ class RuntimeContract:
             raise RuntimeContractError(
                 f"--nested-density {density} exceeds the maximum of {maximum} in {self.path}")
 
-    def check(self, arch, abi, options, dift_layout_name=None, *, riscv_profile="lp64d") -> Tuple[int, DiftLayout]:
+    def check(self, arch, abi, options) -> Tuple[int, DiftLayout]:
         """Refuse a runtime Teapot does not emit for, or one the options need more of.
 
         Returns the module record's required capability bits and the runtime's
@@ -197,17 +201,11 @@ class RuntimeContract:
         if self.isa != arch.name:
             raise RuntimeContractError(
                 f"{self.path} describes a {self.isa} runtime; this module is {arch.name}")
-        self.check_nested_density(options.nested_density, options.enable_nested_speculation)
+        self.check_nested_density(options.nested_density)
         expected = expected_abi(arch, abi)
-        from teapot.riscv_profile import PURE, PURE_ABI, profile_name
-        profile_name(riscv_profile)
-        pure = riscv_profile == PURE
+        pure = self.riscv_profile == PURE
         if pure:
-            if arch.name != "riscv64":
-                raise RuntimeContractError("lp64-pure requires RV64")
             expected.update(PURE_ABI)
-            if "riscv64_float_state" in self.capabilities:
-                raise RuntimeContractError("lp64-pure requires an integer-only runtime, not an FP-capable shortcut")
         if "shadow_mapping_enforcement" in self.abi:
             expected.update(SHADOW_MAPPING_ABI)
         expected.update({key: self.abi[key] for key in _CONFIGURED if key in self.abi})
@@ -220,14 +218,6 @@ class RuntimeContract:
             elif self.abi[key] != expected[key]:
                 problems.append(f"abi.{key}: runtime {self.abi[key]!r}, Teapot emits {expected[key]!r}")
 
-        tag_storage = options.aarch64_tag_storage if arch.name == "aarch64" else ASAN_TAG_STORAGE_SHADOW
-        if self.tag_storage != tag_storage:
-            problems.append(f"tag storage: the runtime uses {self.tag_storage}; the rewrite asks for {tag_storage} "
-                            f"(--aarch64-tag-storage or -DTEAPOT_AARCH64_TAG_STORAGE)")
-        if dift_layout_name is not None and dift_layout_name != self.abi["dift.layout"]:
-            problems.append(f"DIFT layout: the runtime was built for {self.abi['dift.layout']}; "
-                            f"--dift-layout asks for {dift_layout_name}")
-
         required = set()
         if self.shadow_mapping_enforcement:
             required.add("shadow_mapping_enforcement")
@@ -239,46 +229,31 @@ class RuntimeContract:
             required.add("aarch64_bti_pac")
         if options.enable_fault_continue:
             required.add("fault_continue")
-        if options.enable_transient_store_guard or options.enable_transient_store_guard_gated:
+        if options.enable_transient_store_guard:
             required.add("transient_store_guard")
-        if options.enable_nested_speculation:
+        if self.nested:
             required.update(("nested", "hashed_nested"))
-        elif "nested" in self.capabilities:
-            problems.append("nested runtime requires --enable-nested-speculation; "
-                            "single-level rewrites use libcheckpoint.contract.json")
         # DIFT propagation reads the DIFT shadow, and so do the x64 and AArch64
         # port-contention policies; the RISC-V one reads register tags only.
         if options.enable_dift or (options.enable_gadgets and options.enable_port_gadgets and
                                    arch.name in ("x64", "aarch64")):
             required.add("dift_runtime")
-        if arch.name == "x64" and _X64_VECTOR_CAPABILITY[options.x64_vector_state]:
-            required.add(_X64_VECTOR_CAPABILITY[options.x64_vector_state])
         # A RISC-V rollback restores the FP registers and FCSR only in a runtime
-        # built to save them. The default LP64D path still requires that state;
-        # only the explicitly selected pure ABI profile selects the
-        # integer-only emitter and the fail-closed pure runtime instead.
+        # built to save them. Only the pure profile, whose emitter uses integer
+        # instructions alone, does without.
         if arch.name == "riscv64" and options.enable_checkpoints and not pure:
             required.add("riscv64_float_state")
         if self.emits_coverage(options):
             required.add("coverage")
         remedies = {
-            "hashed_nested": "--enable-nested-speculation needs libcheckpoint_nested_hashed.contract.json",
             "shadow_mapping_enforcement": "unchanged-tag elision needs -DTEAPOT_SHADOW_MAPPING_ENFORCEMENT=ON",
-            "fault_training": "training metadata needs -DTEAPOT_ENABLE_FAULT_TRAINING=ON (no text patching yet)",
+            "fault_training": "adaptive prechecks need -DTEAPOT_ENABLE_FAULT_TRAINING=ON",
             "fault_publishing": "adaptive prechecks need -DTEAPOT_ENABLE_FAULT_PUBLISHING=ON and fault training",
             "coverage": ("the module pushes speculative coverage guards, which only a runtime built "
                          "with -DTEAPOT_ENABLE_COVERAGE=ON replays"),
             "aarch64_bti_pac": "the BTI+PAC mode needs a runtime built with -DTEAPOT_EXPERIMENTAL_AARCH64_BTI=ON",
-            "nested": ("nested speculation needs the nested runtime: libcheckpoint_nested_hashed.contract.json "
-                       "(build it with -DTEAPOT_BUILD_NESTED_RUNTIME=ON)"),
             "dift_runtime": ("DIFT and the port-contention policies read the DIFT shadow, which a runtime "
                              "built with -DTEAPOT_ENABLE_DIFT_RUNTIME=OFF does not map"),
-            "x64_vector_full": ("the runtime forces a smaller vector state than the checkpoint sites ask for; "
-                                "build it with TEAPOT_X64_VECTOR_STATE=auto or full"),
-            "x64_vector_avx": ("the runtime forces less than --x64-vector-state avx saves; build it with "
-                               "TEAPOT_X64_VECTOR_STATE=auto, avx or full"),
-            "x64_vector_sse": ("the runtime forces less than --x64-vector-state sse saves; build it with "
-                               "TEAPOT_X64_VECTOR_STATE=auto, sse, avx or full"),
             "riscv64_float_state": ("a rollback would not restore the floating-point registers and FCSR; "
                                     "build the runtime with -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON"),
             "fault_continue": ("the module carries a fault-continue table; build the runtime with "
@@ -416,7 +391,6 @@ def load_runtime_contract(path) -> RuntimeContract:
     abi = data["abi"]
     _require(all(isinstance(value, (int, str)) and not isinstance(value, bool) for value in abi.values()),
              path, "ABI values must be integers or strings")
-    from teapot.riscv_profile import PURE_ABI
     if set(PURE_ABI) & set(abi):
         _require(abi.get("isa") == "riscv64" and
                  all(type(abi.get(key)) is type(value) and abi[key] == value

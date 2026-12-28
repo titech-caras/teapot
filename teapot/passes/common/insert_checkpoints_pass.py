@@ -22,13 +22,12 @@ class InsertCheckpointsPass(VisitorPassMixin, RegInstAwarePassMixin):
     def __init__(self, reg_manager: LiveRegisterManager, text_section: gtirb.Section,
                  decoder: GtirbInstructionDecoder, arch: Architecture,
                  eligible_block_uuids: Optional[Set[UUID]] = None,
-                 checkpoint_spare_registers=None, df_blocks=(), force_df=False, vector_cases=None,
+                 checkpoint_spare_registers=None, df_blocks=(), vector_cases=None,
                  checkpoint_site_indices=None):
         RegInstAwarePassMixin.__init__(self, reg_manager, decoder)
         self.text_section = text_section
         self.arch = arch
         self.df_blocks = df_blocks
-        self.force_df = force_df
         self.vector_cases = vector_cases or {}
         self.checkpoint_site_indices = checkpoint_site_indices or {}
         self.eligible_block_uuids = eligible_block_uuids
@@ -70,7 +69,7 @@ class InsertCheckpointsPass(VisitorPassMixin, RegInstAwarePassMixin):
                 hashed = dict(site_index=self.checkpoint_site_indices[block.uuid],
                               branch=checkpoint_branch(self.arch, instructions[-1]))
             if not self.arch.CHECKPOINT_FIXED_REGISTERS:
-                options = ({'save_df': self.force_df or block.uuid in self.df_blocks,
+                options = ({'save_df': block.uuid in self.df_blocks,
                             'vector_case': self.vector_cases.get(block.uuid, 2)}
                            if self.arch.name == 'x64' else {})
                 options.update(hashed)

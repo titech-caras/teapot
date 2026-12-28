@@ -96,7 +96,7 @@ AARCH64_REPORT_RUNTIME_SAVE = 32
 AARCH64_REPORT_SIMD_STATE_OFFSET = SCRATCHPAD_SIZE - 1040
 AARCH64_REPORT_CALL_STACK_OFFSET = SCRATCHPAD_SIZE - 4096
 
-# The argument of libcheckpoint_set_vector_state for each fixed x64 vector state.
+# The runtime's numbers for the amounts of x64 vector state; part of the contract's ABI.
 X64_VECTOR_STATE_ARGUMENTS = {"xmm0-7": 1, "sse": 2, "avx": 3, "full": 4}
 
 ASAN_TAG_STORAGE_SHADOW = "shadow"

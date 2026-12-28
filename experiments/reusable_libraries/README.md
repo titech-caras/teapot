@@ -91,16 +91,7 @@ These options are off by default, because each accepts something that the driver
 
 ### Architecture and runtime
 
-`--mode` must fit the runtime. The driver compares it with the contract file before it disassembles anything.
-
-| Mode | CMake options of the runtime |
-|---|---|
-| `x64` (default on x86-64) | |
-| `aarch64-vma42` (default on AArch64) | |
-| `aarch64-vma39`, `aarch64-vma48` | `-DTEAPOT_DIFT_LAYOUT=` with the same name |
-| `aarch64-vma42-mte`, `aarch64-vma48-mte` | the layout and `-DTEAPOT_AARCH64_TAG_STORAGE=mte` |
-| `riscv64` (default on RISC-V) | `-DTEAPOT_DIFT_LAYOUT=riscv64-sv39 -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=ON` |
-| `riscv64-lp64-pure`, with `--riscv-profile lp64-pure` | `-DTEAPOT_DIFT_LAYOUT=riscv64-sv39 -DTEAPOT_RISCV_PROFILE=lp64-pure -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=OFF` |
+The contract file says for which architecture, address layout, tag storage and RISC-V profile the runtime was built and whether it is the one for nested speculation; the driver follows it. The program must fit it. [docs/architectures.md](../../docs/architectures.md) has the CMake options of each runtime.
 
 For another architecture, `--cc` names its GCC and `--external` its libraries, for example `/usr/aarch64-linux-gnu/lib/libc.so.6` and `/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1`. The link needs the options of [docs/architectures.md](../../docs/architectures.md), with `layout.ld` as the script: `-Wl,--emit-relocs` on AArch64, `-Wl,--no-relax` on RISC-V. If `components.json` has `required_linker_flags`, pass each of them with `-Xlinker` in front; they also keep names of the program visible that other libraries look up. On AArch64, `validate_linked` includes `transfer_audit` and removes the relocations afterwards.
 
@@ -108,7 +99,7 @@ For another architecture, `--cc` names its GCC and `--external` its libraries, f
 
 ### Rewriting
 
-`--enable-nested-speculation`, `--nested-density`, `--fault-continue`, `--fault-continue-secret-indirect`, `--transient-store-guard`, `--transient-store-guard-gated` and the options for AArch64 jump tables mean the same as in [docs/options.md](../../docs/options.md) and hold for all parts. Adaptive prechecks, source lines and the `--disable-…` options are not available.
+`--nested-density`, `--fault-continue`, `--fault-continue-secret-indirect`, `--transient-store-guard` and the options for AArch64 jump tables mean the same as in [docs/options.md](../../docs/options.md) and hold for all parts. Adaptive prechecks, source lines and `--disable` are not available.
 
 `--riscv64-compared-end-pointers` answers the refusal `RV64_SKIPPED_ANCHOR … compared only`: an address that points into a section that is not printed, and that is only compared, is taken as the end of the data block in front of it, as in a loop over an array.
 

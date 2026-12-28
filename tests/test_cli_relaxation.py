@@ -11,26 +11,31 @@ from unittest.mock import patch
 import gtirb
 
 from teapot import cmdline
+from teapot.arch import get_arch
 from teapot.arch.x64.architecture import X64Architecture
+from teapot.pipeline import TeapotPipeline
 from runtime_contract_support import fixture_contract_path
 
 
 class RelaxationOptionTests(unittest.TestCase):
-    def options_for(self, ir):
-        with patch('sys.argv', ['teapot', 'input', 'output', '--disable-aarch64-relax',
+    def relaxes(self, ir):
+        """Whether a rewrite of ir with --disable aarch64-relax still relaxes conditional branches."""
+        with patch('sys.argv', ['teapot', 'input', 'output', '--disable', 'aarch64-relax',
                                 '--runtime-contract', str(fixture_contract_path('x64'))]), \
                 patch.object(gtirb.IR, 'load_protobuf', return_value=ir), \
                 patch.object(cmdline, 'save_protobuf_ordered'), \
-                patch.object(cmdline, 'TeapotPipeline') as pipeline:
+                patch.object(TeapotPipeline, 'run', autospec=True) as run:
             cmdline.main()
-            return pipeline.call_args.args[2]
+        pipeline = run.call_args.args[0]
+        self.assertFalse(pipeline.options.enable_conditional_branch_relax)
+        pipeline.arch = get_arch(ir.modules[0])
+        return pipeline.relaxes_conditional_branches()
 
     def test_arm_only_cli_switch(self):
         for isa in (gtirb.Module.ISA.ARM64, gtirb.Module.ISA.X64):
             with self.subTest(isa=isa):
                 ir = gtirb.IR(modules=[gtirb.Module(name='probe', isa=isa)])
-                self.assertEqual(self.options_for(ir).enable_conditional_branch_relax,
-                                 isa != gtirb.Module.ISA.ARM64)
+                self.assertEqual(self.relaxes(ir), isa != gtirb.Module.ISA.ARM64)
 
     def test_a64_adaptive_cli_prints_required_linker_fragment(self):
         for mode in ('software', 'aarch64-bti-pac'):
@@ -88,10 +93,8 @@ class RelaxationOptionTests(unittest.TestCase):
         ir.cfg.update({gtirb.Edge(branch, target, gtirb.Edge.Label(
             type=gtirb.Edge.Type.Branch, conditional=True, direct=True)),
             gtirb.Edge(branch, fallthrough, gtirb.Edge.Label(type=gtirb.Edge.Type.Fallthrough))})
-        options = self.options_for(ir)
-        self.assertTrue(options.enable_conditional_branch_relax)
-        if options.enable_conditional_branch_relax:
-            X64Architecture().relax_conditional_branches(module, direct_pads={})
+        self.assertTrue(self.relaxes(gtirb.IR(modules=[gtirb.Module(name='probe', isa=module.isa)])))
+        X64Architecture().relax_conditional_branches(module, direct_pads={})
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             ir.save_protobuf(root / 'output.gtirb')

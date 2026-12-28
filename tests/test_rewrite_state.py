@@ -23,7 +23,6 @@ _PROGRAMS = {
     "aarch64": (AArch64Architecture, gtirb.Module.ISA.ARM64, "000040f9c0035fd6"),  # ldr x0, [x0]; ret
     "riscv64": (RISCV64Architecture, gtirb.Module.ISA.ValidButUnsupported, "0335050067800000"),  # ld a0, 0(a0); ret
 }
-_LAYOUTS = {"x64": "x64-la48-asan-new", "aarch64": None, "riscv64": None}
 
 
 def lifted(isa):
@@ -41,7 +40,7 @@ def lifted(isa):
 
 
 def rewrite(ir, isa, **options):
-    pipeline = TeapotPipeline(ir, _LAYOUTS[isa], InstrumentationOptions(**options),
+    pipeline = TeapotPipeline(ir, InstrumentationOptions(**options),
                               runtime_contract=fixture_contract(isa))
     with redirect_stdout(io.StringIO()):
         pipeline.run()
@@ -63,9 +62,9 @@ class ProductTests(unittest.TestCase):
             product.set(frozenset({1}))
 
         disabled = Product("the marked text targets", "the text indirect-branch transform")
-        disabled.disable("--disable-indirect-transform")
+        disabled.disable("--disable indirect-transform")
         self.assertEqual(disabled.get("the marker check", disabled=()), ())
-        with self.assertRaisesRegex(ProductNotReady, "--disable-indirect-transform turned off"):
+        with self.assertRaisesRegex(ProductNotReady, "--disable indirect-transform turned off"):
             disabled.require("the marker check")
 
 
@@ -146,7 +145,7 @@ class SharedStateTests(unittest.TestCase):
         sentinel = uuid.uuid4()
         CachedGtirbInstructionDecoder.cache[sentinel] = []
         with self.assertRaisesRegex(ValueError, "--runtime-contract"):
-            TeapotPipeline(lifted("x64"), "x64-la48-asan-new").run()
+            TeapotPipeline(lifted("x64")).run()
         self.assertNotIn(sentinel, CachedGtirbInstructionDecoder.cache)
 
     def test_pipelines_share_no_state(self):

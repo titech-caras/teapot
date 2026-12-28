@@ -161,7 +161,7 @@ def rewrite(nodes, input_path, output, component):
     ir = gtirb.IR.load_protobuf(input_path)
     names = frozenset({"main", "marker_step"})
     linked = LinkedComponent("a" * 16, names, names) if component else None
-    pipeline = TeapotPipeline(ir, "aarch64-vma42", InstrumentationOptions(target_identification="aarch64-bti-pac"),
+    pipeline = TeapotPipeline(ir, InstrumentationOptions(target_identification="aarch64-bti-pac"),
                               linked_component=linked,
                               runtime_contract=fixture_contract("aarch64", target_identification="aarch64-bti-pac"))
     pipeline.run()

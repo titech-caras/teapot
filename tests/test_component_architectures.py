@@ -1,8 +1,3 @@
-import os
-from pathlib import Path
-import subprocess
-import sys
-import textwrap
 from types import SimpleNamespace
 import unittest
 import gtirb
@@ -10,14 +5,10 @@ from teapot.arch import module_isa_name
 from teapot.arch.aarch64.architecture import AArch64Architecture
 from teapot.arch.riscv64.architecture import RISCV64Architecture
 from teapot.arch.x64.architecture import X64Architecture
-from experiments.reusable_libraries.targets import TARGETS, MODES, for_machine, mode_metadata, target_for
-from teapot.arch.aarch64.bti import AArch64BTIArchitecture
-from unittest.mock import Mock
+from experiments.reusable_libraries.targets import TARGETS, for_machine
 
 
 class ComponentArchitecturesTests(unittest.TestCase):
-
-
     def test_riscv_uses_the_frontends_archinfo_contract(self):
         module = gtirb.Module(name='rv64', isa=gtirb.Module.ISA.ValidButUnsupported)
         module.aux_data['archInfo'] = gtirb.AuxData({'ISA': 'RISCV64'}, 'mapping<string,string>')

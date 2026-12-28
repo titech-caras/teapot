@@ -153,9 +153,8 @@ class X64TransientRepTests(unittest.TestCase):
             with self.subTest(nested=nested, coverage=coverage):
                 ir, module, block, abi, _ = make_module(
                     self.arch, gtirb.Module.ISA.X64, b"\xf3\xa4\xc3")
-                pipeline = TeapotPipeline(ir, options=InstrumentationOptions(enable_nested_speculation=nested),
-                                          runtime_contract=fixture_contract('x64', nested=nested,
-                                                                            coverage=coverage))
+                pipeline = TeapotPipeline(
+                    ir, runtime_contract=fixture_contract('x64', nested=nested, coverage=coverage))
                 pipeline.arch = self.arch
                 pipeline.reg_manager = LiveRegisterManager(module, abi)
                 pipeline.decoder = pipeline.reg_manager.decoder

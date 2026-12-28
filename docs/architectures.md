@@ -28,8 +28,7 @@ cmake -S $TEAPOT/libcheckpoint -B runtime -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYST
     -DCMAKE_ASM_COMPILER=aarch64-linux-gnu-gcc -DTEAPOT_AARCH64_TAG_STORAGE=mte
 cmake --build runtime --target checkpoint -j4
 ddisasm --ir demo.gtirb demo
-python3 -m teapot.cmdline --aarch64-tag-storage=mte --runtime-contract runtime/libcheckpoint.contract.json \
-    demo.gtirb demo.inst.gtirb
+python3 -m teapot.cmdline --runtime-contract runtime/libcheckpoint.contract.json demo.gtirb demo.inst.gtirb
 gtirb-pprinter --ir demo.inst.gtirb --asm demo.inst.S
 aarch64-linux-gnu-gcc -B/usr/lib/llvm-18/bin -fuse-ld=lld -march=armv8.5-a+memtag -no-pie -nostartfiles \
     -Wl,--emit-relocs -Wl,-T,$TEAPOT/scripts/X64EarlyRuntime.ld -o demo.inst demo.inst.S -Lruntime -lcheckpoint
@@ -118,7 +117,7 @@ qemu-riscv64 -R 0x4000000000 -s 33554432 -L /usr/riscv64-linux-gnu \
 
 ### RISC-V without floating point
 
-`--riscv-profile lp64-pure` is for programs built for the integer calling convention LP64 on a CPU without floating-point registers. Everything has to match: a compiler and an ASan library for LP64, and a runtime with `-DTEAPOT_RISCV_PROFILE=lp64-pure -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=OFF`. Link with `-Wl,--no-relax -Wl,-z,separate-code`, then check the program and the libraries that you built:
+Programs built for the integer calling convention LP64 on a CPU without floating-point registers need a compiler and an ASan library for LP64, and a runtime with `-DTEAPOT_RISCV_PROFILE=lp64-pure -DTEAPOT_ENABLE_RISCV_FLOAT_STATE=OFF`. Link with `-Wl,--no-relax -Wl,-z,separate-code`, then check the program and the libraries that you built:
 
 ```shell
 python3 -m teapot.riscv_pure_link --objdump riscv64-linux-gnu-objdump demo.inst libasan.so.8

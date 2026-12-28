@@ -60,12 +60,11 @@ class LiveRegisterManager:
 
     analysis_source = "ddisasm"
 
-    def __init__(self, module: gtirb.Module, abi, decoder=None, *, conservative_flags: bool = False):
+    def __init__(self, module: gtirb.Module, abi, decoder=None):
         if decoder is None:
             from teapot.utils.decoder import CachedGtirbInstructionDecoder
             decoder = CachedGtirbInstructionDecoder(module.isa)
         self.module, self.abi, self.decoder = module, abi, decoder
-        self.conservative_flags = conservative_flags
         # result_cache[function][block] holds one register set per instruction.
         self.result_cache: Dict = {}
         self.discarded = 0
@@ -166,7 +165,6 @@ class LiveRegisterManager:
         if function.uuid in self.result_cache:
             return
         all_registers = set(self.abi.all_registers())
-        flag_register = self.abi.flag_register()
         wide = len(self.registers) > 64
         function_registers = {}
         for block in function.get_all_blocks():
@@ -183,8 +181,6 @@ class LiveRegisterManager:
                     offset = gtirb.Offset(block, instruction.address - block.address)
                     mask |= self.high_masks.get(offset, (1 << 64) - 1) << 64
                 live = {register for index, register in enumerate(self.registers) if mask & (1 << index)}
-                if self.conservative_flags and flag_register is not None:
-                    live.add(flag_register)
                 block_registers.append(live)
             function_registers[block.uuid] = block_registers
         self.result_cache[function.uuid] = function_registers

@@ -118,9 +118,9 @@ def text_bytes(module):
     return bytes(next(iter(next(s for s in module.sections if s.name == ".text").byte_intervals)).contents)
 
 
-def rewrite(ir, isa, **options):
+def rewrite(ir, isa, nested=False, **options):
     target = options.get("target_identification", "software")
-    contract = fixture_contract(isa, nested=options.get("enable_nested_speculation", False),
+    contract = fixture_contract(isa, nested=nested,
                                 target_identification=target)
     return TeapotPipeline(ir, options=InstrumentationOptions(**options), runtime_contract=contract)
 
@@ -136,7 +136,7 @@ def component(exported="provider"):
     ir.cfg.add(gtirb.Edge(block, gtirb.ProxyBlock(module=module), gtirb.Edge.Label(gtirb.Edge.Type.Return)))
     module.aux_data["elfSymbolInfo"] = gtirb.AuxData({}, INFO_TYPE)
     context = LinkedComponent("a" * 64, frozenset({exported}), frozenset({exported}))
-    pipeline = TeapotPipeline(ir, "aarch64-vma42", InstrumentationOptions(target_identification="aarch64-bti-pac"),
+    pipeline = TeapotPipeline(ir, InstrumentationOptions(target_identification="aarch64-bti-pac"),
                               linked_component=context,
                               runtime_contract=fixture_contract("aarch64", target_identification="aarch64-bti-pac"))
     return ir, module, pipeline
@@ -505,7 +505,7 @@ class RuntimeNameTests(unittest.TestCase):
         # One rule covers the names of all the symbols Teapot adds, or renames, in every mode: a new kind of name
         # fails here until it is reserved in teapot/configs/runtime.py.
         cases = [(isa, {}) for isa in ARCHITECTURES]
-        cases += [("x64", {"enable_nested_speculation": True}), ("aarch64", {"target_identification": "aarch64-bti-pac"}),
+        cases += [("x64", {"nested": True}), ("aarch64", {"target_identification": "aarch64-bti-pac"}),
                   ("aarch64", {"component": True})]
         for isa, options in cases:
             with self.subTest(isa=isa, **options):
@@ -590,7 +590,7 @@ def build_component(ir, role):
     args = SimpleNamespace(ddisasm="ddisasm", jobs=1, resolve_selected_versions=True,
                            allow_ambiguous_data_pointers=False,
                            selected_sonames={"libversions.so"}, preserve_selected_lifecycle=False,
-                           mode_layout="x64-la48-asan-new", instrumentation_options=InstrumentationOptions(),
+                           relocation_complete_data=False, instrumentation_options=InstrumentationOptions(),
                            contract=fixture_contract("x64"))
     rewritten = []
 

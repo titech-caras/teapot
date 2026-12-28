@@ -61,7 +61,7 @@ int main(void) {
                  "--rewriting", Path(gtirb_rewriting.__file__).parent,
                  "--runtime-contract", runtime / "libcheckpoint.contract.json",
                  "--ddisasm", shutil.which("ddisasm"), "--pprinter", shutil.which("gtirb-pprinter"),
-                 "--cc", "gcc", "--mode", "x64", "--jobs", "1", "--preserve-weak-imports", *externals])
+                 "--cc", "gcc", "--jobs", "1", "--preserve-weak-imports", *externals])
             manifest = json.loads((component / "components.json").read_text())
             entry = Path(manifest["components"][0]["cache_path"])
             lifted = gtirb.IR.load_protobuf(entry / "lift.gtirb").modules[0]

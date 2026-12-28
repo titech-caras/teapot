@@ -459,7 +459,7 @@ class LabelOrderTests(unittest.TestCase):
         self._check("aarch64", VALUES["aarch64"])
 
     def test_x64_eager(self):
-        self._check("x64", eager_transient_dift=True)
+        self._check("x64", lazy_transient_dift=False)
 
 
 if __name__ == "__main__":

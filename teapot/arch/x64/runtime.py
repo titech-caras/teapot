@@ -19,7 +19,6 @@ class X64RuntimeMixin:
             "make_checkpoint_integer_df",
             "make_checkpoint_xmm",
             "make_checkpoint_xmm_df",
-            "libcheckpoint_set_vector_state",
             # Only x64 instrumentation switches stacks and saves flags through these.
             "old_rsp",
             "indirect_branch_flags_scratch",

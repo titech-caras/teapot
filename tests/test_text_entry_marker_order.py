@@ -70,7 +70,7 @@ class TextEntryMarkerOrderTests(unittest.TestCase):
             for inst in GtirbInstructionDecoder(isa).get_instructions(block)}
         ir.cfg.add(gtirb.Edge(block, gtirb.ProxyBlock(module=module),
                               gtirb.Edge.Label(gtirb.Edge.Type.Return)))
-        pipeline = TeapotPipeline(ir, 'x64-la48-asan-new' if arch.name == 'x64' else None,
+        pipeline = TeapotPipeline(ir,
                                   runtime_contract=fixture_contract(arch.name))
         with redirect_stdout(io.StringIO()):
             pipeline.run()
@@ -126,7 +126,7 @@ class TextEntryMarkerOrderTests(unittest.TestCase):
             for enabled in (False, True):
                 with self.subTest(arch=arch.name, enabled=enabled):
                     pipeline = TeapotPipeline(gtirb.IR(), options=InstrumentationOptions(
-                        enable_indirect_transform=enabled))
+                        enable_indirect_transform=enabled), runtime_contract=fixture_contract(arch.name))
                     pipeline.arch = arch
                     pipeline.text_section = gtirb.Section(name='.text')
                     pipeline.text_transient_mapping = SimpleNamespace(code_blocks_map={})

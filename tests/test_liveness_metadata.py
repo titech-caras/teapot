@@ -29,7 +29,7 @@ def lift(contents=b"\x90\xc3", masked=True):
 
 
 def run(ir):
-    pipeline = TeapotPipeline(ir, "x64-la48-asan-new", runtime_contract=fixture_contract("x64"))
+    pipeline = TeapotPipeline(ir, runtime_contract=fixture_contract("x64"))
     output = io.StringIO()
     with redirect_stdout(output), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)

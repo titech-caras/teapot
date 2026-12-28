@@ -38,7 +38,8 @@ class CacheIdentityTests(unittest.TestCase):
                 # Even a falsely reused fingerprint cannot erase the explicit
                 # mode from the cache key; real ABI fingerprints also differ.
                 identity = driver.contract_identity(SimpleNamespace(version=2, fingerprint="a" * 16,
-                    coverage=False, shadow_mapping_enforcement=enabled, capabilities=frozenset(),
+                    coverage=False, shadow_mapping_enforcement=enabled, capabilities=frozenset(), nested=False,
+                    riscv_profile="lp64d",
                     abi={"fault_sites.version": 2, "fault_windows.version": 3}))
                 context = {"selected_libraries": [], "bindings": [], "runtime_contract": identity,
                            "allow_ambiguous_data_pointers": False}
@@ -115,10 +116,11 @@ class CacheIdentityTests(unittest.TestCase):
 
     def test_runtime_abi_keys_components_but_capabilities_do_not(self):
         # Components depend on the runtime's ABI, by its fingerprint. Archives
-        # with the same ABI (the nested one, a BTI build) share components:
-        # each module record lists what it needs, checked at link and start-up.
+        # with the same ABI (a BTI build) share components: each module record
+        # lists what it needs, checked at link and start-up. The nested one has
+        # the same ABI too, but its components contain more checkpoints.
         default = driver.contract_identity(runtime_contract("aarch64"))
-        self.assertEqual(default, driver.contract_identity(runtime_contract("aarch64", nested=True)))
+        self.assertNotEqual(default, driver.contract_identity(runtime_contract("aarch64", nested=True)))
         self.assertEqual(default, driver.contract_identity(runtime_contract("aarch64-bti")))
         self.assertNotEqual(default, driver.contract_identity(runtime_contract("aarch64-mte")))
         self.assertNotEqual(default, driver.contract_identity(runtime_contract("x64")))
@@ -129,7 +131,6 @@ class CacheIdentityTests(unittest.TestCase):
             covered = driver.contract_identity(runtime_contract(isa + "-coverage"))
             self.assertEqual((plain["coverage"], covered["coverage"]), (False, True))
             self.assertNotEqual(plain["fingerprint"], covered["fingerprint"])
-            self.assertEqual(covered, driver.contract_identity(runtime_contract(isa + "-coverage", nested=True)))
 
     def test_cached_components_keep_their_coverage_mode(self):
         # Entries of the two coverage modes have different keys.

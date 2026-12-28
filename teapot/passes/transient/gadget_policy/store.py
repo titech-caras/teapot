@@ -31,27 +31,18 @@ GUARD_SYMBOLS = ("__start_teapot_protected", "__stop_teapot_protected",
                  "__start_teapot_protected_bss", "__stop_teapot_protected_bss")
 
 
-def _guard_snippet(arch, address, temp, extra, tag, size, *, gated):
+def _guard_snippet(arch, address, temp, extra, size):
     """Roll back when [address, address+size) intersects the runtime metadata.
 
-    extra and temp are scratch; tag is only read (gated test).  The two
-    protected sections are checked separately because their placement is the
-    runtime's, not the rewrite's.
+    extra and temp are scratch. The two protected sections are checked
+    separately because their placement is the runtime's, not the rewrite's.
     """
-    out = ""
-    if gated:
-        if arch.name == "x64":
-            out += f"test {tag:8l}, 255\n jz 9f\n"
-        elif arch.name == "aarch64":
-            out += f"tst {tag:32}, #255\n b.eq 9f\n"
-        else:
-            out += f"andi {temp}, {tag}, 255\n beqz {temp}, 9f\n"
     if arch.name == "x64":
-        out += f"lea {temp}, [{address} + {size - 1}]\n"
+        out = f"lea {temp}, [{address} + {size - 1}]\n"
     elif arch.name == "aarch64":
-        out += f"add {temp}, {address}, #{size - 1}\n"
+        out = f"add {temp}, {address}, #{size - 1}\n"
     else:
-        out += f"addi {temp}, {address}, {size - 1}\n"
+        out = f"addi {temp}, {address}, {size - 1}\n"
     for start, end in (GUARD_SYMBOLS[0:2], GUARD_SYMBOLS[2:4]):
         if arch.name == "x64":
             out += f"""lea {extra}, [rip+{end}]
@@ -70,15 +61,13 @@ def _guard_snippet(arch, address, temp, extra, tag, size, *, gated):
             out += (arch.load_address(extra, end) + f"bgeu {address}, {extra}, 1f\n" +
                     arch.load_address(extra, start) + f"bltu {temp}, {extra}, 1f\n" +
                     "j restore_checkpoint_SIGSEGV\n1:")
-    out += "9:\n"
     return out
 
 
 class TransientStorePolicyPass(TransientMemOperandPoliciesPassBase):
-    def __init__(self, *args, store_guard=False, store_guard_gated=False, **kwargs):
+    def __init__(self, *args, store_guard=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.store_guard = store_guard
-        self.store_guard_gated = store_guard_gated
 
     def _build_policy_patch(self, inst, inst_idx, inst_offset, block, function=None):
         arch, abi = self.arch, self.reg_manager.abi
@@ -132,9 +121,7 @@ class TransientStorePolicyPass(TransientMemOperandPoliciesPassBase):
                     self.reg_manager.abi, inst, address, temp, mem, ctx.stack_adjustment,
                     mem_symexpr=expression)
             if self.store_guard:
-                size = arch.mem_operand_size(inst, mem) or 1
-                asm += _guard_snippet(arch, address, temp, extra, tag, size,
-                                      gated=self.store_guard_gated)
+                asm += _guard_snippet(arch, address, temp, extra, arch.mem_operand_size(inst, mem) or 1)
             return asm + tagged_report(arch, 'KASPER_CACHE_STORE', address, tag, temp, extra,
                                        mask=TAG_SECRET | TAG_SECRET_INDIRECT)
         return patch

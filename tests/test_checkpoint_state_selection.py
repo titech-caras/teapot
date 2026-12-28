@@ -5,7 +5,7 @@ from teapot.liveness import LiveRegisterManager
 from teapot.liveness import VECTOR_REGISTER_NAMES
 from gtirb_capstone.instructions import GtirbInstructionDecoder
 from teapot.arch import X64Architecture
-from teapot.arch.x64.checkpoint_state import df_checkpoint_blocks, vector_checkpoint_cases, vector_state
+from teapot.arch.x64.checkpoint_state import df_checkpoint_blocks, vector_checkpoint_cases
 
 
 def module_with(code):
@@ -33,7 +33,7 @@ class CheckpointStateSelectionTests(unittest.TestCase):
             ir, module, block = module_with(code)
             self.assertEqual(block.uuid in df_checkpoint_blocks(module, decoder, abi), expected)
 
-    def test_vector_selection_uses_branch_liveness_and_honors_overrides(self):
+    def test_vector_selection_uses_branch_liveness(self):
         decoder = GtirbInstructionDecoder(gtirb.Module.ISA.X64)
         abi = X64Architecture().abi
         for use, expected in [('', 0), ('0f2900', 1), ('440f2900', 2)]:
@@ -56,16 +56,9 @@ class CheckpointStateSelectionTests(unittest.TestCase):
                 dict.fromkeys(module.aux_data['liveRegisterSets'].data, 0), 'mapping<Offset,uint64_t>')
             module.aux_data['liveRegisterFlagRule'] = gtirb.AuxData('callee-entry', 'string')
             manager = LiveRegisterManager(module, abi, decoder)
-            # The production path must not invoke the independent Python pass.
-            manager.analyze_vectors = lambda _: self.fail('Python vector pass used without debug option')
             self.assertEqual(vector_checkpoint_cases(module, manager)[block.uuid], expected)
-            for mode in ('xmm0-7', 'sse', 'avx', 'full'):
-                self.assertEqual(vector_checkpoint_cases(module, manager, mode)[block.uuid],
-                                 1 if mode == 'xmm0-7' else 2)
             module.aux_data['liveRegisterSetsHigh'].data.pop(gtirb.Offset(block, 1))
             self.assertEqual(vector_checkpoint_cases(module, manager)[block.uuid], 2)
-        self.assertEqual([vector_state(m) for m in ('auto', 'xmm0-7', 'sse', 'avx', 'full')],
-                         [4, 1, 2, 3, 4])
 
     def test_df_writer_free_functions_do_not_preserve_unvisited_blocks(self):
         decoder = GtirbInstructionDecoder(gtirb.Module.ISA.X64)

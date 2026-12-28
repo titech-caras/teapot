@@ -60,14 +60,11 @@ class X64CheckpointPatchesMixin:
             jmp {non_conditional_target_symbol_name}
         """)
 
-    def init_library_patch(self, vector_state=None):
-        select = (f'mov edi, {vector_state}\ncall libcheckpoint_set_vector_state\n'
-                  'mov rdi, [rsp+16]\nmov rsi, [rsp+8]' if vector_state is not None else '')
-        return self.constraints()(lambda ctx: f"""
+    def init_library_patch(self):
+        return self.constraints()(lambda ctx: """
             push rdi
             push rsi
             push rdx
-            {select}
             call libcheckpoint_enable
             pop rdx
             pop rsi

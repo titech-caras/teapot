@@ -1,5 +1,4 @@
 """Profile/contract/cache predicates, using independently encoded ELF bytes."""
-from dataclasses import replace
 import struct
 import gtirb
 from pathlib import Path
@@ -124,19 +123,15 @@ class RiscvPureProfileTests(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaises(RiscvProfileError):
                 validate_flags(0x10, profile)  # EF_RISCV_TSO is not an ABI permission.
 
-    def test_default_float_requirement_stays_and_pure_is_explicit(self):
+    def test_only_a_pure_runtime_does_without_float_state(self):
         module, _ = self.input(); arch = get_arch(module); abi = arch.register_abi(_ABIS)
         options = InstrumentationOptions()
         with self.assertRaisesRegex(RuntimeContractError, 'floating-point'):
             runtime_contract('riscv64-nofp').check(arch, abi, options)
         contract = self.contract()
-        bits, _ = contract.check(arch, abi, options, riscv_profile=PURE)
+        self.assertEqual(contract.riscv_profile, PURE)
+        bits, _ = contract.check(arch, abi, options)
         self.assertFalse(bits & capability_bits({'riscv64_float_state'}))
-        with self.assertRaisesRegex(RuntimeContractError, 'does not know'):
-            contract.check(arch, abi, options)
-        capable = replace(contract, capabilities=contract.capabilities | {'riscv64_float_state'})
-        with self.assertRaisesRegex(RuntimeContractError, 'integer-only'):
-            capable.check(arch, abi, options, riscv_profile=PURE)
 
     def test_closure_refuses_mixed_calling_abi_before_bindings(self):
         executable = dict(machine='EM_RISCV', elf_flags=1, riscv_profile=PURE, path='main')
