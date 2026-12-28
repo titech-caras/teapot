@@ -136,12 +136,6 @@ class LinkedComponentTests(unittest.TestCase):
         module.aux_data["liveRegisterFlagRule"] = gtirb.AuxData("callee-entry", "string")
         return module, block, names, masks
 
-    def test_legacy_all_live_helper_remains_explicit(self):
-        module, block, names, masks = self.liveness_module()
-        self.assertEqual(self.context().make_liveness_caller_independent(module), 2)
-        self.assertEqual(set(masks.values()), {7})
-        self.assertEqual(module.aux_data["liveRegisterNames"].data, names)
-
     def test_component_pipeline_preserves_standalone_abi_masks(self):
         module, block, names, masks = self.liveness_module()
         del masks[gtirb.Offset(block, 1)]  # A missing instruction stays missing.
@@ -154,11 +148,9 @@ class LinkedComponentTests(unittest.TestCase):
                    return_value=SimpleNamespace(analysis_source='ddisasm',
                        decoder=GtirbInstructionDecoder(module.isa), masks={}, discarded=0,
                        producer_vector_mask=lambda block, displacement: None)), \
-                patch.object(LinkedComponent, 'make_liveness_caller_independent') as force_live, \
                 patch.object(pipeline, '_run_normalize_passes', side_effect=LivenessInitialized):
             with self.assertRaises(LivenessInitialized):
                 pipeline.run()
-        force_live.assert_not_called()
         self.assertEqual(masks, expected)
         self.assertNotIn(gtirb.Offset(block, 1), masks)
         self.assertEqual(module.aux_data['liveRegisterNames'].data, names)

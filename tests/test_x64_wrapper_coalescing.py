@@ -292,7 +292,7 @@ CASES = {
                f"mov rax, qword ptr scratchpad+{S}\nmov qword ptr scratchpad+{S}, rax\nmov rax, 7\n"
                "mov qword ptr probe_out, rax\nmov qword ptr probe_out+8, rcx\n")],
         ["mov rax, qword ptr [0]  ; scratchpad+0", "mov qword ptr [0], rax  ; scratchpad+0"]),
-    # Codex's counterexample: the store names another symbol called scratchpad. The two cannot be told
+    # The store names another symbol called scratchpad. The two cannot be told
     # apart by name, so the round does nothing. (Listing only: two definitions of one name do not print.)
     "two symbols named scratchpad": Case(
         [patch(f"mov rax, qword ptr scratchpad+{S}\nmov qword ptr scratchpad+{S}, rax\nmov eax, 7\n")], [],

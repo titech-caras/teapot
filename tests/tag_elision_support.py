@@ -5,6 +5,7 @@ import subprocess
 from types import MethodType, SimpleNamespace
 
 from teapot.passes.transient.lazy_dift import transient_replay_pass
+from llvm_support import optimized
 
 
 def owned_fixture_proof(self, address, width):
@@ -52,7 +53,7 @@ def format_ir(replay, name):
 def emit_object(replay, name, root):
     raw = format_ir(replay, name)
     (root/(name+'.ll')).write_text(raw)
-    module = replay._parse_and_optimize_llvm(raw)
+    module = optimized(replay, raw)
     assembly = replay.target_machine.emit_assembly(module)
     # Production extractor is deliberately validated before saving a renamed
     # test symbol. It must contain no discarded constant-pool reference/call.

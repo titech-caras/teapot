@@ -189,8 +189,8 @@ class ClassificationTests(unittest.TestCase):
     def test_replaced_indirect_call_target_load_keeps_the_rollback(self):
         # call [rax] replaced in the copy by: mov rdx, [rax]; call rdx (its tag is
         # dropped).  The generated target load sits between inputs 1 and 3, so it
-        # is not the next access's instrumentation and gets no record (Lin 11-30:
-        # the card has no such instruction).  With the call kept as input 2, the
+        # is not the next access's instrumentation and gets no record:
+        # the program has no such instruction.  With the call kept as input 2, the
         # region before a non-site input gets no record either.
         from gtirb_rewriting import _auxdata_offsetmap
         from gtirb_rewriting.decoder import GtirbInstructionDecoder

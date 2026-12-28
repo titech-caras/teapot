@@ -17,6 +17,7 @@ from gtirb_rewriting import Pass, PassManager, Patch
 from teapot.arch.x64.architecture import X64Architecture
 from teapot.arch.decoders import x64_decoder
 from teapot.configs.runtime import ROB_LEN, SCRATCHPAD_SIZE
+from teapot.passes.transient.lazy_dift import transient_replay_pass
 from teapot.passes.transient.x64_rep import X64TransientRepPass
 from teapot.passes.transient.transient_coverage import TransientCoveragePass
 from teapot.passes.transient.transient_insert_restore_points_pass import TransientInsertRestorePointsPass
@@ -213,7 +214,8 @@ class X64TransientRepTests(unittest.TestCase):
                 # must not add a second one-element policy/DIFT/history patch.
                 passes.add(self.arch.create_transient_mem_operand_policy_pass(
                     manager, block.section, manager.decoder, dift_layout=layout, enable_asan_check=True))
-                passes.add(self.arch.create_transient_dift_pass(manager, block.section, manager.decoder, layout))
+                passes.add(transient_replay_pass(self.arch, manager, block.section, manager.decoder, dift_layout=layout,
+                                                 insert_memlog=True))
                 passes.add(self.arch.create_transient_memlog_pass(manager, block.section, manager.decoder))
 
                 @self.arch.constraints(clobbers_flags=True)

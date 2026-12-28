@@ -10,6 +10,7 @@ import unittest
 
 from teapot.arch import X64Architecture, AArch64Architecture, RISCV64Architecture
 from tag_store_diagnostic import COUNTERS, FIELDS, WIDTHS, counting_replay
+from llvm_support import optimized
 
 
 class TagStoreDiagnosticTests(unittest.TestCase):
@@ -33,7 +34,7 @@ class TagStoreDiagnosticTests(unittest.TestCase):
                     replay._store_shadow_mem_tags('64', ptr, 0, width)
                 raw = replay._format_llvm_ir('\n'.join(replay.llvm_ir), target_triple=replay.target_triple)
                 (root/'replay.ll').write_text(raw)
-                module = replay._parse_and_optimize_llvm(raw)
+                module = optimized(replay, raw)
                 assembly = replay.target_machine.emit_assembly(module)
                 replay._extract_function_asm(assembly)
                 (root/'replay.s').write_text(assembly)

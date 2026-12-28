@@ -140,7 +140,7 @@ def emit_template(code, fields, targets, *, name):
 
 
 def preserve_evidence(root, destination):
-    """Retain container-made evidence readable by the independent reviewer."""
+    """Copy the files of a failed case out of the container, readable for everybody."""
     shutil.copytree(root, destination)
     for path in (destination, *destination.rglob("*")):
         path.chmod(path.stat().st_mode | (0o055 if path.is_dir() else 0o044))

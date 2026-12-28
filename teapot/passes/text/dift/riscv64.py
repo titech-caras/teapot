@@ -129,7 +129,7 @@ class RISCV64TextDiftPropagationLLVMPass(TextDiftLLVMBase):
                 self.TAG_TYPE, "dift_reg_tags", self.arch.dift_register_id(reg),
                 ptr_type=self.DIFT_REG_TAGS_TYPE))
 
-        # Lin's rule propagates only the selected source's label. The
+        # Only the selected source's label propagates, as for a branch: the
         # condition's label contributes to neither arm.
         source_tag = register_tag(source)
         selected_tag = self._build_inst(

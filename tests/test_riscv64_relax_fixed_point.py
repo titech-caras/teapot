@@ -88,7 +88,7 @@ class RISCV64RelaxFixedPointTests(unittest.TestCase):
 
     def test_layout_growth_is_relaxed_to_fixed_point(self):
         ir, module, section, jump_a, jump_b = build_layout_growth_case()
-        mapping = CopiedSectionMapping({}, {}, {})
+        mapping = CopiedSectionMapping({}, {})
         landing_pad_targets = set()
 
         def run_pass_manager(manager, _label):
@@ -119,7 +119,7 @@ class RISCV64RelaxFixedPointTests(unittest.TestCase):
 
     def test_non_convergence_fails_loudly(self):
         ir, module, section, _jump_a, _jump_b = build_layout_growth_case()
-        mapping = CopiedSectionMapping({}, {}, {})
+        mapping = CopiedSectionMapping({}, {})
 
         def report_growth_forever(relax, _module, _functions, _rewriting_ctx):
             relax.relaxed = 1
@@ -172,7 +172,7 @@ class RISCV64RelaxFixedPointTests(unittest.TestCase):
         interval.symbolic_expressions[4] = gtirb.SymAddrConst(0, external, set())
         adjusted = self.arch.relax_late_branches(
             module=module, text_section=text, transient_section=text,
-            text_transient_mapping=CopiedSectionMapping({}, {}, {}), landing_pad_targets=set(),
+            text_transient_mapping=CopiedSectionMapping({}, {}), landing_pad_targets=set(),
             run_pass_manager=lambda manager, label: manager.run(ir))
         self.assertEqual(adjusted, (2, 0))
         decoder = GtirbInstructionDecoder(module.isa)
@@ -216,7 +216,7 @@ class RISCV64RelaxFixedPointTests(unittest.TestCase):
         module.aux_data["alignment"] = gtirb.AuxData({following: 4}, "mapping<UUID,uint64_t>")
         adjusted = self.arch.relax_late_branches(
             module=module, text_section=text, transient_section=text,
-            text_transient_mapping=CopiedSectionMapping({}, {}, {}), landing_pad_targets=set(),
+            text_transient_mapping=CopiedSectionMapping({}, {}), landing_pad_targets=set(),
             run_pass_manager=lambda manager, label: manager.run(ir))
         self.assertEqual(adjusted, (1, 0))
         self.assertEqual(following.address % 4, 0)
@@ -245,7 +245,7 @@ class RISCV64RelaxFixedPointTests(unittest.TestCase):
                 transient_pad = gtirb.Symbol(
                     name=self.arch.landing_pad_entry_label(target.uuid),
                     payload=transient_target, module=module)
-                mapping = CopiedSectionMapping({target.uuid: transient_target}, {}, {})
+                mapping = CopiedSectionMapping({target.uuid: transient_target}, {})
 
                 with mock.patch.object(RISCV64RelaxUnconditionalBranchesPass,
                                        "JAL_RELAX_THRESHOLD", 128):

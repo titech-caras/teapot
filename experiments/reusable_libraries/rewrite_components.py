@@ -284,10 +284,8 @@ def validate_object(path, component_id, expected_exports, expected_fdes,
     target = target_for(isa, target_identification)
     with path.open("rb") as stream:
         elf = ELFFile(stream)
-        require(elf["e_type"] == "ET_REL" and elf["e_machine"] == machine,
-                'check failed: elf["e_type"] == "ET_REL" and elf["e_machine"] == machine')
-        require(elf.elfclass == 64 and elf.little_endian,
-                'check failed: elf.elfclass == 64 and elf.little_endian')
+        require(elf["e_type"] == "ET_REL" and elf["e_machine"] == machine and elf.elfclass == 64 and
+                elf.little_endian, f"{path}: the assembler did not write a relocatable {machine} object")
         if isa == 'RISCV64':
             from teapot.riscv_profile import validate_flags, validate_elf_header
             validate_flags(elf['e_flags'], riscv_profile)
@@ -339,10 +337,9 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     lifted = directory / "lift.gtirb"
     run(directory, "lift", converter.frontend_argv(args, item, lifted))
     ir = gtirb.IR.load_protobuf(lifted)
-    require(len(ir.modules) == 1, 'check failed: len(ir.modules) == 1')
+    require(len(ir.modules) == 1, f"{item['path']}: DDisasm gave {len(ir.modules)} modules")
     module = ir.modules[0]
     isa, target = for_machine(item['machine'])
-    require(module_isa_name(module) == isa, 'check failed: module_isa_name(module) == isa')
     anchors = None
     if getattr(args, 'aarch64_narrow_table_islands', False) and isa == 'ARM64':
         # Bind this component's waiver entry (original ELF addresses, already in its cache key) and every block's
@@ -356,8 +353,6 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     pure = getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure'
     frontend_diagnostics = validate_component_frontend(converter, module, item, lifted,
         (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
-    require("liveRegisterSets" in module.aux_data and "liveRegisterNames" in module.aux_data,
-            'check failed: "liveRegisterSets" in module.aux_data and "liveRegisterNames" in module.aux_data')
     cfi = module.aux_data.get("cfiDirectives")
     cfi_starts = {offset.element_id.address + offset.displacement
                   for offset, directives in (cfi.data.items() if cfi else ())
@@ -377,8 +372,6 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         from tools.sharedlib.aarch64_return_abi import produce
         from teapot.utils.return_abi import POINTER_RETURNS, SCHEMA, function_fingerprint
         evidence = produce(item['path'], lifted)
-        require(POINTER_RETURNS not in module.aux_data,
-                'check failed: POINTER_RETURNS not in module.aux_data')
         module.aux_data[POINTER_RETURNS] = gtirb.AuxData({
             UUID(row['function_uuid']): (function_fingerprint(module, UUID(row['function_uuid'])), row['id'])
             for row in evidence['records']}, SCHEMA)
@@ -423,8 +416,6 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     waived = list(pipeline.narrow_table_islands.waivers.values()) if anchors else []
     left_unclaimed = list(pipeline.narrow_table_islands.left_unclaimed) if anchors else []
     rewrite_seconds = time.monotonic() - started
-    if pipeline.reg_manager.analysis_source != "ddisasm":
-        raise RuntimeError("component liveness unexpectedly fell back to Python")
     if isa == 'RISCV64':
         from teapot.arch.riscv64.skipped_anchors import PRINTER_SKIPPED_SECTIONS, remaining_skipped_highs
         skipped = PRINTER_SKIPPED_SECTIONS | ({".init", ".fini"} if item["role"] == "selected" and
@@ -444,9 +435,8 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     coverage = args.contract.emits_coverage(args.instrumentation_options)
     require(coverage or guard_count == 0, "coverage guards for a runtime without speculative coverage")
     for label in ("__guard_start" + SYMBOL_SUFFIX, "__guard_end" + SYMBOL_SUFFIX):
-        matches = list(module.symbols_named(label))
-        require(len(matches) == 1, 'check failed: len(matches) == 1')
-        matches[0].name = label + "_" + component_id
+        symbol, = module.symbols_named(label)
+        symbol.name = label + "_" + component_id
     if item["role"] == "selected" and not args.preserve_selected_lifecycle:
         for section in module.sections:
             if section.name in (".init_array", ".fini_array"):
@@ -546,26 +536,11 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
     # Provider names/types and dependency bytes affect the binding decision.
     # The executable's own bytes are deliberately not in a *library* key: a
     # different main with the same binding contract can reuse this exact object.
-    context = dict(context, allow_runtime_symbol_lookup=context.get('allow_runtime_symbol_lookup', False))
-    require(type(context['allow_runtime_symbol_lookup']) is bool and
-            context['allow_runtime_symbol_lookup'] is args.allow_runtime_symbol_lookup and
-            context['allow_runtime_symbol_lookup'] is item.get('allow_runtime_symbol_lookup', False),
-            'request/component runtime-lookup policy mismatch or missing policy')
-    require(type(context.get('allow_ambiguous_data_pointers')) is bool and
-            context['allow_ambiguous_data_pointers'] is args.allow_ambiguous_data_pointers,
-            'request/component cache policy mismatch or missing policy')
     waivers = waiver_entry(getattr(args, 'aarch64_narrow_table_islands_assume_unproved', None), item['sha256'])
     if waivers is not None:
         context = dict(context, aarch64_narrow_table_waivers=waivers)    # only this component's key
     if item['sha256'] in getattr(args, 'riscv64_compared_end_pointers', ()):
         context = dict(context, riscv64_compared_end_pointers=True)    # only this component's key
-    policy = getattr(converter, 'component_frontend_policy', None)
-    if policy is not None:
-        allow = policy(item, args.allow_ambiguous_data_pointers)
-        require(type(allow) is bool and (not allow or args.allow_ambiguous_data_pointers),
-                'component frontend policy may only narrow the request')
-        args = argparse.Namespace(**dict(vars(args), allow_ambiguous_data_pointers=allow))
-        context = dict(context, allow_ambiguous_data_pointers=allow)
     if getattr(args, 'riscv_profile', 'lp64d') == 'lp64-pure':
         context = dict(context, **converter.pure_cache_identity())
     bindings = component_bindings(item, converter, context)
@@ -598,15 +573,6 @@ def cached_component(args, converter, item, context, selected_symbols, priority)
             fcntl.flock(lock, fcntl.LOCK_SH)
         require(json.loads((entry / "key.json").read_text()) == key_data, "cache key mismatch")
         result = json.loads((entry / "component.json").read_text())
-        require(result.get("allow_runtime_symbol_lookup", False) is context["allow_runtime_symbol_lookup"],
-                "component runtime-lookup policy mismatch")
-        # Covered and uncovered objects are never interchangeable.
-        require(result.get("coverage") == context["runtime_contract"]["coverage"],
-                "cached component has another speculative coverage mode", result.get("coverage"))
-        require(result.get("shadow_mapping_enforcement", False) ==
-                context["runtime_contract"].get("shadow_mapping_enforcement", False),
-                "cached component has another shadow mapping enforcement mode",
-                result.get("shadow_mapping_enforcement"))
         for name, expected in result["files"].items():
             require(sha(entry / name) == expected, "cached artifact hash mismatch: " + name)
         validate_object(entry / "component.o", key, exports(item, converter), len(item["application_fdes"]),

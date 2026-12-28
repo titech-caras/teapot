@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from teapot.passes.text.dift import base
+from llvm_support import optimized
 
 IR = 'define i64 @func(i64 %x) { %y = add i64 %x, 1\n ret i64 %y }'
 
@@ -39,7 +40,7 @@ class LLVMCompileCacheTests(unittest.TestCase):
                                  ('aarch64-unknown-linux-gnu', '+neon'),
                                  ('riscv64-unknown-linux-gnu', '+m,+a,+f,+d')]:
             obj = self.compiler(triple, features)
-            module = obj._parse_and_optimize_llvm(IR)
+            module = optimized(obj, IR)
             expected = obj.target_machine.emit_assembly(module)
             module.close()
             with patch.object(base, 'compile_assembly', wraps=base.compile_assembly) as parse:

@@ -1,6 +1,6 @@
 """LLVM's uncompressed AArch64 jump tables (adr xB, . ; ldrsw ; add ; br) that the lift leaves raw are
-recovered before any pass, or the rewrite is refused (Defect A of the 12-09 build pilot: the rewritten
-BR landed at anchor + stale offset and entered the transient copy at depth 0)."""
+recovered before any pass, or the rewrite is refused (otherwise the rewritten
+BR lands at anchor + stale offset and enters the transient copy at depth 0)."""
 import shutil
 import subprocess
 import tempfile
@@ -118,8 +118,8 @@ class Dest32TableTests(unittest.TestCase):
             self.recover(module)
 
     def test_dispatch_is_intraprocedural_for_the_canary_pass(self):
-        """The pilot's class-1 canary misses on AArch64 Clang (BZ2_decompress, yaml_parser_parse): the
-        unrecovered BR had a proxy edge, which the exit proof took for leaving the function poisoned."""
+        """An unrecovered BR has a proxy edge, which the canary pass's exit proof takes for leaving the
+        function poisoned; Clang's BZ2_decompress and yaml_parser_parse have such a dispatch."""
         arch = AArch64Architecture()
         helper = canary_tests.CanarySlotTests()
         chunks = ["sub sp, sp, #0x30\nadrp x2, 0\nldr x2, [x2]\nldr x3, [x2]\nstr x3, [sp, #0x28]\nmov x3, #0\n"

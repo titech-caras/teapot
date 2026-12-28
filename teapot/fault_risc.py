@@ -231,7 +231,6 @@ class Template:
     code: bytes
     relocations: tuple
     copy_offset: int
-    fail_offset: int
 
 
 def guard_template(load, recipe):
@@ -323,6 +322,6 @@ def guard_template(load, recipe):
         # the existing rollback wrapper; never gp/tp/sp or a continuation.
         address(5, "rollback")
         emit(rv_i(0x67, 0, 5))
-    return Template(load.isa, struct.pack("<" + "I" * len(words), *words), tuple(relocs), copy, fail)
+    return Template(load.isa, struct.pack("<" + "I" * len(words), *words), tuple(relocs), copy)
 
 

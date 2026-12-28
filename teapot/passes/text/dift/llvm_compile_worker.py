@@ -80,6 +80,8 @@ def _serve():
             with llvm.parse_assembly(ir) as module:
                 module.data_layout = str(machine.target_data)
                 module.verify()
+                # llvmlite installs per-run instrumentation callbacks on the builder. Reusing it for
+                # independent modules retains callbacks to dead analysis managers and crashes on the next one.
                 with llvm.create_pass_builder(machine, tuning) as builder:
                     with builder.getModulePassManager() as manager:
                         manager.run(module, builder)

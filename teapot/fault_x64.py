@@ -10,13 +10,12 @@ Relative fields, including a displaced RIP-relative operand, remain symbolic.
 Startup validation uses the template, not a promise in JSON.
 """
 from dataclasses import dataclass
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 import struct
 
 WINDOW_VERSION = 3
 WINDOW_ENTRY_SIZE = 128
 WINDOW_FLAGS = 2
-MAX_WINDOW = 19  # a <5-byte prefix followed by one <=15-byte instruction
 ORIG, MEMLOG = 1, 2
 REGISTERS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
              "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")

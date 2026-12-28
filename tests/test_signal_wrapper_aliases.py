@@ -1,4 +1,4 @@
-"""B20 aliases compose with canonical B92 using the actual GTIRB pass."""
+"""Aliases of the signal functions are wrapped where imported and kept where defined."""
 import unittest
 
 from teapot.configs.blacklist import RUNTIME_WRAPPER_FUNCTIONS

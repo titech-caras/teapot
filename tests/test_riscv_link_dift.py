@@ -13,6 +13,7 @@ from teapot.arch import RISCV64Architecture
 from teapot.arch.decoders import riscv64_decoder
 from teapot.passes.text.dift.riscv64 import RISCV64TextDiftPropagationLLVMPass
 from teapot.passes.transient.lazy_dift import transient_replay_pass
+from llvm_support import optimized
 
 
 class RISCVLinkDiftTests(unittest.TestCase):
@@ -50,7 +51,7 @@ class RISCVLinkDiftTests(unittest.TestCase):
                     dift.port_reader = None
                     dift.insert_at = Mock()
                     dift.visit_inst(inst, 0, 0, block)
-                    ir = dift._parse_and_optimize_llvm(dift._format_llvm_ir(
+                    ir = optimized(dift, dift._format_llvm_ir(
                         "\n".join(dift.llvm_ir), target_triple=dift.target_triple))
                     (root / "replay.o").write_bytes(dift.target_machine.emit_object(ir))
                     (root / "check.c").write_text(f"""

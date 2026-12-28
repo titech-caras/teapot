@@ -1,9 +1,4 @@
-"""S2/S3 composition regressions using full imported production functions.
-
-No AST extraction, no copied policy predicates, no target execution. Synthetic
-symbol metadata is input to actual closure/export/cache-policy implementations;
-these tests do not claim a complete ELF lift or end-to-end CLI qualification.
-"""
+"""Combinations of the opt-ins for refused files, on synthetic symbol records."""
 import argparse
 import copy
 import unittest
@@ -98,27 +93,6 @@ class ComposedConverterPolicyTests(unittest.TestCase):
                 converter.ordinary_object_recipe(changed, args.cache_context)))
         self.assertNotEqual(ordinary[0], ordinary[1])
         self.assertNotEqual(lifted[0], lifted[1])
-
-    def test_named_integral_permission_does_not_admit_other_diagnostics(self):
-        warning = 'WARNING: Found integral symbol pointing into existing block: .L_constant\n'
-        for lookup in (False, True):
-            source = dict(self.source(lookup), role='executable', entry=1)
-            with self.subTest(lookup=lookup):
-                with self.assertRaises(converter.Unsupported):
-                    converter.validate_frontend_diagnostics(None, source, warning)
-                source['allow_integral_constant_symbols'] = ['.L_constant']
-                rows = converter.validate_frontend_diagnostics(None, source, warning)
-                self.assertEqual(len(rows), 1)
-                self.assertEqual(rows[0]['category'], 'integral-constant')
-                self.assertEqual(rows[0]['symbol'], '.L_constant')
-                self.assertFalse(rows[0]['constant_value_preservation_claimed'])
-                for bad in (
-                    warning.replace('.L_constant', '.L_other'),
-                    warning.replace('.L_constant', '.L_constant trailing'),
-                    'WARNING: unrelated\n', 'ERROR: unrelated\n',
-                ):
-                    with self.subTest(diagnostic=bad), self.assertRaises(converter.Unsupported):
-                        converter.validate_frontend_diagnostics(None, source, bad)
 
 
 if __name__ == '__main__':

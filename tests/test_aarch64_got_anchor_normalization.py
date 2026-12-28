@@ -152,7 +152,7 @@ anchor: .xword 0
 """
 EXPORTED = ".globl {name}"
 HIDDEN = ".globl {name}\n.hidden {name}"
-# Independent Claude review of 38792e5 (F1-F4): library-internal globals that
+# Library-internal globals that
 # a "local: *" version script (or .hidden) makes LOCAL, not first in their
 # section. (case, exported functions, source, caller, expected output)
 LOCAL_TARGET_CASES = (
@@ -185,7 +185,7 @@ helper: mov x0, #21
      '#include <stdio.h>\ntypedef unsigned long (*fn)(void);\nextern fn get_fn(void);\n'
      'int main(void) { printf("%lu\\n", get_fn()()); return 0; }\n', b"21\n"),
 )
-# REVIEW-GOT-3 on 38792e5: a target named like a needed ELF version, and one
+# A target named like a needed ELF version, and one
 # named "." (the location counter), followed by a witness object.
 NAMED_TARGET = """
 .data
@@ -223,7 +223,7 @@ int main(void) {
     return 0;
 }
 """
-# REVIEW-2 P2 on 228b034: a GNU ld PIE (no libc) whose zero-size hidden
+# A GNU ld PIE (no libc) whose zero-size hidden
 # data_end ends .data where hidden bss_first starts .bss; _start exits with
 # data_end - arr, 16, loading data_end through the ADR-anchored GOT load.
 BOUNDARY_PIE = """
@@ -550,8 +550,8 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                 module.aux_data["symbolForwarding"].data[target] = external
                 self.refuse_relative(ir, offset, "A64_GOT_RELATIVE_FORWARDED", stored=stored)
 
-    def review_dso(self, root, source, *, linker="lld", soname=True, extra=(), libs=(), rename=None):
-        """Independent review fixtures (REVIEW-GOT*.md, claude-got-review): real DSOs.
+    def linked_dso(self, root, source, *, linker="lld", soname=True, extra=(), libs=(), rename=None):
+        """A real DSO, linked, lifted and inspected.
 
         extra applies to the original link only (a version script); libs also
         to the relink; rename=(old, new) renames a symbol after linking.
@@ -600,7 +600,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
         source = source.replace("    ldr x2, [x1]\n    add x0, x0, x2\n", "") + GOT_CELL
         for forwarded in (True, False):
             with self.subTest(forwarded=forwarded), artifact_directory("relative-got-cell-" + str(forwarded)) as root:
-                flags, ir, item = self.review_dso(root, source)
+                flags, ir, item = self.linked_dso(root, source)
                 self.assertEqual(sorted(row[1] for row in item["aarch64_got_relocations"]), [257, 1027])
                 module = ir.modules[0]
                 self.assertEqual(module.aux_data["binaryType"].data, ["DYN", "SHARED"])
@@ -627,13 +627,13 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
     def test_relative_got_rejects_interp_dso_global_default_target(self):
         # A -shared DSO with PT_INTERP, RELA and no SONAME: DDisasm infers PIE.
         # Its RELATIVE slot names a private label at exported provider_value;
-        # relinking :got:provider_value gave GLOB_DAT for it on 1d11897.
+        # relinking :got:provider_value would give GLOB_DAT for it.
         source = ASM.format(extra="").replace(":gotpage_lo15:provider_value", ":gotpage_lo15:.Lbacking")
         source += DEFINED_PROVIDER.replace("provider_value:", ".Lbacking:\nprovider_value:")
         source += '.section .interp,"a",%progbits\n.asciz "/lib/ld-linux-aarch64.so.1"\n'
         for linker, code in (("lld", "A64_GOT_RELATIVE_TARGET_ADDRESS"), ("bfd", "A64_GOT_RELATIVE_BINDING")):
             with self.subTest(linker=linker), artifact_directory("relative-interp-dso-" + linker) as root:
-                flags, ir, item = self.review_dso(root, source, linker=linker, soname=False)
+                flags, ir, item = self.linked_dso(root, source, linker=linker, soname=False)
                 self.assertEqual((item["role"], item["soname"]), ("selected", None))
                 self.assertEqual([row[1] for row in item["aarch64_got_relocations"]], [1027])
                 self.assertEqual(ir.modules[0].aux_data["binaryType"].data, ["DYN", "PIE"])
@@ -650,7 +650,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
             for linker in ("lld", "bfd"):
                 with self.subTest(target=name, linker=linker), \
                         artifact_directory("relative-skipped-{}-{}".format(name, linker)) as root:
-                    flags, ir, item = self.review_dso(root, GET_ADDRESS + definition, linker=linker)
+                    flags, ir, item = self.linked_dso(root, GET_ADDRESS + definition, linker=linker)
                     self.assertEqual([row[1] for row in item["aarch64_got_relocations"]], [1027])
                     module = ir.modules[0]
                     target = next(module.symbols_named(name))
@@ -678,7 +678,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
         source = ASM.format(extra="").replace("provider_value", '"sample+0"') + ARITHMETIC_NAME
         for linker in ("lld", "bfd"):
             with self.subTest(linker=linker), artifact_directory("relative-arithmetic-name-" + linker) as root:
-                _, ir, item = self.review_dso(root, source, linker=linker)
+                _, ir, item = self.linked_dso(root, source, linker=linker)
                 module = ir.modules[0]
                 target = next(module.symbols_named("sample+0"))
                 other = next(module.symbols_named("sample"))
@@ -724,7 +724,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                 with self.subTest(case=case, linker=linker), \
                         artifact_directory("relative-local-{}-{}".format(case, linker)) as root:
                     (root / "exports.map").write_text("{ global: %s; local: *; };\n" % exports)
-                    flags, ir, item = self.review_dso(root, source, linker=linker,
+                    flags, ir, item = self.linked_dso(root, source, linker=linker,
                                                       extra=["-Wl,--version-script," + str(root / "exports.map")])
                     rows = item["aarch64_got_relocations"]
                     self.assertTrue(rows and all(row[1] == 1027 for row in rows), rows)
@@ -749,7 +749,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                     self.refuse_or_show_relink(root, ir, flags, code, same_output)
 
     def test_relative_got_rejects_version_and_location_counter_names(self):
-        # REVIEW-GOT-3: the printer omits a symbol named like a needed ELF
+        # The printer omits a symbol named like a needed ELF
         # version (GLIBC_2.17), and ":got:." is the location counter. Refused
         # as lifted (LOCAL) and as the accepted GLOBAL HIDDEN shape.
         for name in ("GLIBC_2.17", "."):
@@ -767,7 +767,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                         else:
                             source += USES_LIBC
                             libs = ["-lc"]
-                        flags, ir, item = self.review_dso(
+                        flags, ir, item = self.linked_dso(
                             root, source + NAMED_TARGET.format(name=source_name), linker=linker, libs=libs,
                             rename=("cell_real", ".") if name == "." else None)
                         module = ir.modules[0]
@@ -795,7 +795,7 @@ class AArch64GotAnchorE2ETests(unittest.TestCase):
                         self.refuse_or_show_relink(root, ir, flags, code, same_output, libs=libs)
 
     def test_relative_got_rejects_target_at_section_boundary(self):
-        # REVIEW-2 P2: the addend is both the end of .data (data_end, at_end)
+        # The addend is both the end of .data (data_end, at_end)
         # and the start of .bss (bss_first). Normalized as :got:bss_first, an
         # object linked after the rewritten one lands between the two: the
         # program exits 64 (GNU ld) or 48 (lld) instead of 16.

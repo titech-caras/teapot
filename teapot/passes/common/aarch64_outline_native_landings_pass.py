@@ -1,5 +1,4 @@
 """Keep native PAC/BTI/trap instructions outside the guarded target range."""
-import gtirb
 from gtirb_capstone.instructions import GtirbInstructionDecoder
 from gtirb_rewriting import Pass, Patch, patch_constraints
 

@@ -24,10 +24,8 @@ from teapot.passes.common.dift.base import DiftPassBase
 from teapot.passes.text.dift.llvm_compile_worker import compile_assembly
 
 
-TEXT_DIFT_CAPTURE_SCRATCH_SAVE_OFFSET = ScratchpadSlots.TEXT_DIFT_CAPTURE_SCRATCH_SAVE
 TEXT_DIFT_LLVM_SCRATCH_SAVE_OFFSET = ScratchpadSlots.TEXT_DIFT_LLVM_SCRATCH_SAVE
 TEXT_DIFT_LLVM_ORIGINAL_SP_SLOT = ScratchpadSlots.TEXT_DIFT_LLVM_ORIGINAL_SP_SLOT
-TEXT_DIFT_LLVM_STACK_OFFSET = ScratchpadSlots.TEXT_DIFT_LLVM_STACK
 TEXT_DIFT_LLVM_STACK_SIZE = ScratchpadSlots.TEXT_DIFT_LLVM_STACK_SIZE
 TEXT_DIFT_LLVM_STACK_SP_OFFSET = ScratchpadSlots.TEXT_DIFT_LLVM_STACK_SP
 
@@ -71,15 +69,6 @@ class TextDiftLLVMBase(DiftPassBase):
             dift_layout=dift_layout, insert_memlog=insert_memlog)
         if self.TARGET_TRIPLE is not None:
             self._init_llvm_target(self.TARGET_TRIPLE)
-
-    def _init_llvm_native(self):
-        llvm.initialize_native_target()
-        llvm.initialize_native_asmprinter()
-        self.target_triple = None
-        self.target_machine = self._create_llvm_target_machine(
-            llvm.Target.from_default_triple(), features=self.TARGET_FEATURES,
-            opt=3, reloc="static")
-        self._init_llvm_pass_manager()
 
     def _init_llvm_target(self, target_triple: str):
         llvm.initialize_all_targets()
@@ -139,19 +128,6 @@ attributes #0 = {{ "no-builtins" }}
 !4 = distinct !{{!4, !3, !"teapot.runtime"}}
 !3 = distinct !{{!3, !"teapot.dift.alias"}}
         """
-
-    def _parse_and_optimize_llvm(self, ir: str):
-        ir_parsed = llvm.parse_assembly(ir)
-        # Give optimization the same layout as cross-target code generation.
-        ir_parsed.data_layout = str(self.target_machine.target_data)
-        ir_parsed.verify()
-        # llvmlite installs per-run instrumentation callbacks on the builder.
-        # Reusing it for independent modules retains callbacks to dead analysis
-        # managers (and crashes on the next batch). Keep both objects per batch.
-        with llvm.create_pass_builder(self.target_machine, self.pipeline_options) as builder:
-            with builder.getModulePassManager() as manager:
-                manager.run(ir_parsed, builder)
-        return ir_parsed
 
     def _reset(self):
         self.scratchpad_offset = 0

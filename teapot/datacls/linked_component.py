@@ -38,23 +38,3 @@ class LinkedComponent:
     def bounds(self, module):
         return tuple(self.external_symbol(module, "__teapot_linked_" + name)
                      for name in ("normal_start", "normal_end", "transient_start", "transient_end"))
-
-    @staticmethod
-    def make_liveness_caller_independent(module):
-        """Legacy all-live experiment, not the independent-library ABI policy.
-
-        Retained for reproducing historical experiments. The current component
-        pipeline preserves standalone DDisasm masks, including ABI boundary
-        information; it does not call this over-approximation. Missing masks
-        already mean all-live in LiveRegisterManager.
-        """
-        names = module.aux_data["liveRegisterNames"].data
-        masks = module.aux_data["liveRegisterSets"].data
-        all_live = (1 << min(64, len(names))) - 1
-        for offset in masks:
-            masks[offset] = all_live
-        if len(names) > 64:
-            module.aux_data['liveRegisterSetsHigh'] = gtirb.AuxData(
-                {offset: (1 << (len(names) - 64)) - 1 for offset in masks},
-                'mapping<Offset,uint64_t>')
-        return len(masks)

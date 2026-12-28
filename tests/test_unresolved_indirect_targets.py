@@ -1,5 +1,5 @@
 """Transient indirect transfers to a target the lift could not name are decided
-by the runtime marker check, not by a static EXT_LIB rollback (Lin 2026-11-22).
+by the runtime marker check, not by a static EXT_LIB rollback.
 Named external targets (direct calls, PLT, GOT slots naming an external symbol)
 keep the static rollback."""
 from contextlib import redirect_stdout

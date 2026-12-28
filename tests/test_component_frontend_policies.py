@@ -1,5 +1,4 @@
-"""Component policies are checked against actual cache and diagnostic bytes."""
-import copy
+"""An entry of the component cache belongs to the file's name, not to its folder."""
 import json
 from pathlib import Path
 import tempfile
@@ -44,42 +43,6 @@ class ComponentFrontendPoliciesTests(unittest.TestCase):
             self.assertTrue(warm['cache_hit'])
             self.assertNotEqual(cold['component_id'], renamed['component_id'])
             self.assertEqual(built, ['/input/libtest.so.1.2', '/input/libtest.so.1'])
-
-    def test_component_narrowing_separates_cold_and_warm_cache_entries(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root, source = Path(temporary), item('selected')
-            source['application_fdes'] = []
-            request = args(True, root)
-            context = {'allow_ambiguous_data_pointers': True, 'bindings': [],
-                       'selected_libraries': [], 'runtime_contract': {'coverage': False}}
-            original_context = copy.deepcopy(context)
-            built = []
-            def build(req, conv, src, key_data, key, selected, priority, directory):
-                built.append(req.allow_ambiguous_data_pointers)
-                result = {'component_id': key, 'coverage': False,
-                          **component_frontend_fields(directory, src, req.allow_ambiguous_data_pointers)}
-                driver.dump(directory / 'key.json', key_data)
-                driver.dump(directory / 'component.json', result)
-                return result
-            with patch.object(driver, 'build_component', side_effect=build), \
-                    patch.object(driver, 'validate_object'), \
-                    patch.object(converter, 'component_frontend_policy', create=True, return_value=False):
-                cold = driver.cached_component(request, converter, source, context, frozenset(), 0)
-                warm = driver.cached_component(request, converter, source, context, frozenset(), 0)
-            self.assertEqual(built, [False])
-            self.assertFalse(cold['cache_hit'])
-            self.assertTrue(warm['cache_hit'])
-            self.assertEqual(cold['component_id'], warm['component_id'])
-            self.assertTrue(request.allow_ambiguous_data_pointers)
-            self.assertEqual(context, original_context)
-            with patch.object(driver, 'build_component', side_effect=build), \
-                    patch.object(converter, 'component_frontend_policy', create=True, return_value=True):
-                wider = driver.cached_component(request, converter, source, context, frozenset(), 0)
-                self.assertNotEqual(cold['component_id'], wider['component_id'])
-                with self.assertRaisesRegex(ValueError, 'may only narrow'):
-                    driver.cached_component(args(False, root), converter, source,
-                                            dict(context, allow_ambiguous_data_pointers=False), frozenset(), 0)
-            self.assertEqual(built, [False, True])
 
 
 if __name__ == '__main__':

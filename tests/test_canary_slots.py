@@ -1,5 +1,5 @@
-"""Stack-protector canary slots are poisoned from their store to each epilogue check (Lin 2026-11-22), and
-again from each check's reload until the frame is left (Lin 2026-11-26, option b)."""
+"""Stack-protector canary slots are poisoned from their store to each epilogue check, and
+again from each check's reload until the frame is left."""
 from contextlib import redirect_stdout
 import io
 import unittest

@@ -37,7 +37,7 @@ class FarConditionalTests(unittest.TestCase):
         self.assertGreater(target.address-branch.address,1<<20)
         arch=RISCV64Architecture();arch.register_abi(_ABIS)
         adjusted=arch.relax_late_branches(module=m,text_section=s,transient_section=s,
-            text_transient_mapping=CopiedSectionMapping({}, {}, {}),landing_pad_targets=set(),
+            text_transient_mapping=CopiedSectionMapping({}, {}),landing_pad_targets=set(),
             run_pass_manager=lambda manager,label:manager.run(ir))
         self.assertGreater(adjusted[0],0)
         decoder=GtirbInstructionDecoder(m.isa)
@@ -70,7 +70,7 @@ class FarConditionalTests(unittest.TestCase):
         m.aux_data['sectionProperties']=gtirb.AuxData({s:(1,6)},'mapping<UUID,tuple<uint64_t,uint64_t>>')
         arch=RISCV64Architecture();arch.register_abi(_ABIS)
         arch.relax_late_branches(module=m,text_section=s,transient_section=s,
-            text_transient_mapping=CopiedSectionMapping({}, {}, {}),landing_pad_targets=set(),
+            text_transient_mapping=CopiedSectionMapping({}, {}),landing_pad_targets=set(),
             run_pass_manager=lambda manager,label:manager.run(ir))
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);ir.save_protobuf(root/'fixed.gtirb')

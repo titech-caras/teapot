@@ -369,7 +369,7 @@ int main(void) {
 
         from teapot.arch import RISCV64Architecture
 
-        # Only a relocation-proven AUIPC+JALR pair skips the check (Codex review).
+        # Only a relocation-proven AUIPC+JALR pair skips the check.
         attrs = gtirb.SymbolicExpression.Attribute
         arch = RISCV64Architecture()
         auipc_t1, jr_t1, jr_t2 = "17030000", "67000300", "67800300"

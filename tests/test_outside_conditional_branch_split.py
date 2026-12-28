@@ -1,4 +1,4 @@
-"""A conditional branch whose taken target is outside .text gets a checkpoint (Lin 2026-12-05).
+"""A conditional branch whose taken target is outside .text gets a checkpoint.
 
 Clang's conditional tail call through the PLT, ``test dil, 0x10; je callee@PLT;
 ret`` (zlib's gzclose, libyaml's yaml_free), had no taken successor in the

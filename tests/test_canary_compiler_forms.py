@@ -1,5 +1,4 @@
-"""Compiler canary forms the slot analysis missed in the 12-09 build pilot (Lin 2026-12-10): a copy of the
-guard's address, a slot beyond the displacement range reached through sp/fp + constant, and Clang RV64's
+"""Compiler canary forms beyond the plain one: a copy of the guard's address, a slot beyond the displacement range reached through sp/fp + constant, and Clang RV64's
 spilled guard address. Each is recognised exactly; anything else keeps the existing refusal."""
 import unittest
 

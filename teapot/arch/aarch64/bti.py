@@ -30,11 +30,11 @@ class AArch64BTIArchitecture(AArch64Architecture):
             NormalizeOriginalPacBtiPass,
         )
 
-        # Design step 4: native hint PAC/BTI is transformed in place before the
+        # Native hint PAC/BTI is transformed in place before the
         # speculative copy, so both copies carry the same code and the landing
         # scan sees only Teapot markers. It replaces the first word of blocks
         # that return signing inserts in front of, so it runs in a round of
-        # its own (Mythos review M-14).
+        # its own.
         return [NormalizeOriginalPacBtiPass(decoder)]
 
     def indirect_branch_hardware_check_patch(self, operand_str, transient_start_symbol,

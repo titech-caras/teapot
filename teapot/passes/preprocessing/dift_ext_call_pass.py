@@ -26,10 +26,6 @@ class DiftExtCallPass(VisitorPassMixin):
         self.linked_function_symbols = frozenset(linked_function_symbols)
         self.symbols_to_rename = set()
 
-    @staticmethod
-    def should_ignore_dift_wrapper(name: str) -> bool:
-        return name not in DIFT_WRAPPER_FUNCTIONS
-
     def begin_module(self, module: gtirb.Module, functions, rewriting_ctx: RewritingContext) -> None:
         super().begin_module(module, functions, rewriting_ctx)
 

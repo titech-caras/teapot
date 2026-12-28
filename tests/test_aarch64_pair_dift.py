@@ -16,6 +16,7 @@ from teapot.configs.slots import AARCH64_SHADOW_STACK_SIZE
 from teapot.passes.transient.lazy_dift import transient_replay_pass
 from dift_replay_test_support import replay_asm
 from teapot.passes.text.dift.aarch64 import AArch64TextDiftPropagationLLVMPass
+from llvm_support import optimized
 
 
 class AArch64PairDiftTests(unittest.TestCase):
@@ -69,7 +70,7 @@ class AArch64PairDiftTests(unittest.TestCase):
                 "\n".join(text.llvm_ir), target_triple=text.target_triple)
             for optimize in (True,) if vector else (False, True):
                 with self.subTest(instruction=inst.op_str, mnemonic=mnemonic, width=width, optimize=optimize):
-                    parsed = (text._parse_and_optimize_llvm(ir) if optimize
+                    parsed = (optimized(text, ir) if optimize
                               else llvm.parse_assembly(ir))
                     parsed.verify()
                     assembly = text.target_machine.emit_assembly(parsed)

@@ -6,7 +6,7 @@ from gtirb_rewriting import _auxdata
 
 from teapot.arch import AArch64Architecture, RISCV64Architecture, X64Architecture
 from teapot.passes.preprocessing.dift_ext_call_pass import DiftExtCallPass
-from teapot.configs.blacklist import MAPPING_WRAPPER_FUNCTIONS
+from teapot.configs.blacklist import DIFT_WRAPPER_FUNCTIONS, MAPPING_WRAPPER_FUNCTIONS
 
 
 class DiftExtCallVersionTests(unittest.TestCase):
@@ -153,12 +153,12 @@ class DiftExtCallVersionTests(unittest.TestCase):
         self.assertEqual(symbol.name, "memcpy")
 
     def test_inflate_lifecycle_calls_are_wrapped(self):
-        # The pass renames exactly the names this predicate accepts; the renaming itself is
-        # checked by test_only_wrapped_symbols_lose_their_versions.
+        # The pass renames exactly these names; the renaming itself is checked by
+        # test_only_wrapped_symbols_lose_their_versions.
         lifecycle = ("inflate", "inflateInit_", "inflateInit2_", "inflateReset", "inflateReset2",
                      "inflateResetKeep", "inflateEnd", "inflateCopy", "inflateSetDictionary",
                      "inflatePrime", "inflateSync")
-        self.assertEqual([name for name in lifecycle if DiftExtCallPass.should_ignore_dift_wrapper(name)], [])
+        self.assertLessEqual(set(lifecycle), DIFT_WRAPPER_FUNCTIONS)
 
     def test_only_wrapped_symbols_lose_their_versions(self):
         for wrap in (False, True):

@@ -10,6 +10,7 @@ from teapot.arch import AArch64Architecture, RISCV64Architecture, X64Architectur
 from teapot.passes.text.dift.aarch64 import AArch64TextDiftPropagationLLVMPass
 from teapot.passes.text.dift.riscv64 import RISCV64TextDiftPropagationLLVMPass
 from teapot.passes.text.dift.x64 import X64TextDiftPropagationLLVMPass
+from llvm_support import optimized
 
 
 class TextDiftSafetyTests(unittest.TestCase):
@@ -39,7 +40,7 @@ class TextDiftSafetyTests(unittest.TestCase):
         body = "\n".join(
             f"store i8 0, ptr getelementptr inbounds ([48 x i8], ptr @dift_reg_tags, i64 0, i64 {i})"
             for i in range(1, 32))
-        ir = dift._parse_and_optimize_llvm(dift._format_llvm_ir(body, target_triple=dift.target_triple))
+        ir = optimized(dift, dift._format_llvm_ir(body, target_triple=dift.target_triple))
         ir.verify()
         assembly = dift.target_machine.emit_assembly(ir)
         self.assertNotRegex(assembly, r"\b(?:call|tail)\s+")
@@ -78,7 +79,7 @@ class TextDiftSafetyTests(unittest.TestCase):
         body = 'call void @llvm.memset.p0.i64(ptr @scratchpad, i8 0, i64 1024, i1 false)'
         source = dift._format_llvm_ir(body, target_triple=dift.target_triple)
         source += '\ndeclare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)'
-        assembly = dift.target_machine.emit_assembly(dift._parse_and_optimize_llvm(source))
+        assembly = dift.target_machine.emit_assembly(optimized(dift, source))
         if re.search(r"\b(?:call|tail)\s+", assembly):
             with self.assertRaisesRegex(ValueError, "call"):
                 dift._extract_function_asm(assembly)

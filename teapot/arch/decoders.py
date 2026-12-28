@@ -5,7 +5,7 @@ defaults with details enabled; these helpers give tests and tools the same view.
 decoded through the rewriting fork's shared ``riscv64_decoder`` configuration.
 """
 import capstone
-from gtirb_rewriting.decoder import RISCV64_MODE, configure_riscv64, riscv64_decoder
+from gtirb_rewriting.decoder import riscv64_decoder  # noqa: F401 (part of this module's interface)
 
 
 def x64_decoder() -> capstone.Cs:

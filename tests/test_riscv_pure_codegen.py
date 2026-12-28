@@ -17,6 +17,7 @@ from teapot.passes.text.dift.riscv64 import RISCV64TextDiftPropagationLLVMPass
 from teapot.passes.transient.lazy_dift import transient_replay_pass
 from teapot.rewrite_state import RewriteState, TransientPads
 from test_live_register_preservation import make_module
+from llvm_support import optimized
 
 
 def record_object_bytes(data):
@@ -89,7 +90,7 @@ def build_effect(dift, inst):
         if body != rebuilt:
             raise AssertionError("enforcing rebuild changed czero's captured-value rule")
         body = rebuilt
-    parsed = dift._parse_and_optimize_llvm(dift._format_llvm_ir(
+    parsed = optimized(dift, dift._format_llvm_ir(
         body, target_triple=dift.target_triple))
     if getattr(dift.arch, "riscv_profile", "lp64d") == "lp64-pure":
         record_object_bytes(dift.target_machine.emit_object(parsed))
@@ -272,7 +273,7 @@ class PureRISCVCodegenTests(unittest.TestCase):
 %r = or <16 x i8> %v, <i8 1,i8 2,i8 4,i8 8,i8 16,i8 32,i8 64,i8 -128,i8 1,i8 2,i8 4,i8 8,i8 16,i8 32,i8 64,i8 -128>
 store <16 x i8> %r, ptr @dift_reg_tags, align 16
 """
-        parsed = dift._parse_and_optimize_llvm(dift._format_llvm_ir(body, target_triple=dift.target_triple))
+        parsed = optimized(dift, dift._format_llvm_ir(body, target_triple=dift.target_triple))
         record_object_bytes(dift.target_machine.emit_object(parsed))
         emitted = dift._extract_function_asm(dift.target_machine.emit_assembly(parsed))
         snippet = dift._build_optimized_dift_values_patch(emitted, dift._get_register_usage(emitted))(

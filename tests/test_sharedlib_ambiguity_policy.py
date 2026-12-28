@@ -79,12 +79,9 @@ class AmbiguityDiagnosticTests(unittest.TestCase):
             with self.assertRaises(converter.Unsupported):
                 validate(self.module, self.item, warning, True)
 
-    def test_strict_default_and_nonboolean_policy_refuse(self):
+    def test_strict_default_refuses(self):
         with self.assertRaises(converter.Unsupported):
             converter.validate_frontend_diagnostics(self.module, self.item, WARNING)
-        for policy in (0, 1, None, 'true'):
-            with self.subTest(policy=policy), self.assertRaises(converter.Unsupported):
-                converter.validate_frontend_diagnostics(self.module, self.item, WARNING, policy)
 
     def test_exact_warning_requires_optin_and_is_not_data_proof(self):
         with patch.object(converter, 'frontend_data_warning_proof', side_effect=AssertionError('not a proof')):

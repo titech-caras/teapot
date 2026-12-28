@@ -50,7 +50,7 @@ class RelaxOverlappingEntryTests(unittest.TestCase):
                 ir, module, section, _ = build_jump_cycle(compressed)
                 adjustments = arch.relax_late_branches(
                     module=module, text_section=section, transient_section=section,
-                    text_transient_mapping=CopiedSectionMapping({}, {}, {}),
+                    text_transient_mapping=CopiedSectionMapping({}, {}),
                     landing_pad_targets=set(),
                     run_pass_manager=lambda manager, label: manager.run(ir),
                 )

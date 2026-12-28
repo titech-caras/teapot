@@ -2,7 +2,6 @@ import gtirb
 from capstone import CsInsn
 from gtirb_functions import Function
 from gtirb_rewriting import InsertionContext
-from gtirb_rewriting.assembly import Register
 
 from teapot.configs.runtime import SYMBOL_SUFFIX
 from teapot.configs.tags import (

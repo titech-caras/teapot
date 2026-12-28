@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 
 import gtirb
+from llvm_support import optimized
 
 
 def replay_asm(replay, inst, regs_read, regs_write, *, block=None,
@@ -14,7 +15,7 @@ def replay_asm(replay, inst, regs_read, regs_write, *, block=None,
     plan = replay._plan_scratch_registers(2, live_registers)
     capture = replay._build_dift_patch(block, inst, 0, regs_read, regs_write,
                                      scratch_plan=plan, **effects)
-    parsed = replay._parse_and_optimize_llvm(replay._format_llvm_ir(
+    parsed = optimized(replay, replay._format_llvm_ir(
         '\n'.join(replay.llvm_ir), target_triple=replay.target_triple))
     asm = replay._extract_function_asm(replay.target_machine.emit_assembly(parsed))
     registers = replay._get_register_usage(asm)

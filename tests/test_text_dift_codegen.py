@@ -18,6 +18,7 @@ from teapot.passes.text.dift.aarch64 import AArch64TextDiftPropagationLLVMPass
 from teapot.passes.text.dift.riscv64 import RISCV64TextDiftPropagationLLVMPass
 from teapot.passes.text.dift.x64 import X64TextDiftPropagationLLVMPass
 from test_live_register_preservation import make_module
+from llvm_support import optimized
 
 
 class TextDiftCodegenTests(unittest.TestCase):
@@ -44,7 +45,7 @@ class TextDiftCodegenTests(unittest.TestCase):
             for offset in range(4):
                 with self.subTest(arch=arch.name, batch=offset):
                     body = f"store i8 {offset}, ptr getelementptr ([48 x i8], ptr @dift_reg_tags, i64 0, i64 {offset})"
-                    module = dift._parse_and_optimize_llvm(dift._format_llvm_ir(
+                    module = optimized(dift, dift._format_llvm_ir(
                         body, target_triple=dift.target_triple))
                     module.verify()
                     asm = dift._extract_function_asm(dift.target_machine.emit_assembly(module))

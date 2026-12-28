@@ -10,6 +10,7 @@ from teapot.configs.runtime import SCRATCHPAD_SIZE
 from tag_elision_support import replay_for, format_ir, build_run
 from test_tag_elision import LANES
 from test_x64_rep_dift import wrapped_patch, runner_function
+from llvm_support import optimized
 
 
 class TagElisionWrapperTests(unittest.TestCase):
@@ -29,7 +30,7 @@ class TagElisionWrapperTests(unittest.TestCase):
                 replay._store_shadow_mem_tags(tag,ptr,0,15)
                 raw=format_ir(replay,'func')
                 (root/'body.ll').write_text(raw)
-                module=replay._parse_and_optimize_llvm(raw)
+                module=optimized(replay, raw)
                 body=replay._extract_function_asm(replay.target_machine.emit_assembly(module))
                 live=set(arch.abi.all_registers())
                 plan=replay._plan_scratch_registers(2,live)

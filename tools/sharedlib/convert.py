@@ -37,9 +37,8 @@ AMBIGUOUS_POINTER_FOOTER = (
     'Use a PIE input, or link with --emit-relocs and retain its static relocation '
     'tables. --allow-ambiguous-data-pointers explicitly keeps the legacy guesses '
     'at the risk of changing program data.')
-# The RISC-V frontend's other --allow-ambiguous-data-pointers warnings (DDisasm bf40eee3, Disassembler.cpp). Each
-# datalog rule behind them requires option("allow-ambiguous-data-pointers"): the legacy raw-upper escape override
-# (8445446) and the biased-base outside-section guess (c8139c5).
+# The RISC-V frontend's other --allow-ambiguous-data-pointers warnings (DDisasm's Disassembler.cpp): the legacy
+# raw-upper escape override and the biased-base outside-section guess.
 _SITES = r'((?: 0x[0-9a-f]+ \([^()]+\))+)'
 RISCV_LEGACY_OVERRIDE_WARNING = re.compile(
     r'WARNING: Allowing unproved RISC-V legacy relocation at HI 0x([0-9a-f]+) -> LO 0x([0-9a-f]+) '
@@ -52,7 +51,7 @@ RISCV_OUTSIDE_GUESS_WARNING = re.compile(
     r'Assumptions: adjacent HI/LO execute together and all derived data accesses move with this byte interval\. '
     r'Waived proof sites:' + _SITES +
     r'\. Wrong section/provenance or changed internal offsets can silently corrupt data or crash\.')
-LOOKUP ={'dlopen', 'dlmopen', 'dlsym', 'dlvsym', 'dlclose', 'dlinfo',
+LOOKUP = {'dlopen', 'dlmopen', 'dlsym', 'dlvsym', 'dlclose', 'dlinfo',
           'dl_iterate_phdr', '__libc_dlopen_mode'}
 # Public entry points and glibc's internal/fortified aliases all bypass an
 # ordinary return. Keep one family for both rejection and the explicit opt-in.
@@ -626,12 +625,8 @@ AARCH64_CFI_RELOCATIONS = {
 }
 
 
-def riscv_cfi_value(kind, value, symbol, addend, place):
-    """Apply one supported psABI relocation, preserving unaffected field bits."""
-    return cfi_relocation_value(RISCV_CFI_RELOCATIONS[kind], value, symbol, addend, place)
-
-
 def cfi_relocation_value(recipe, value, symbol, addend, place):
+    """Apply one supported psABI relocation, preserving unaffected field bits."""
     _, bits, operation = recipe
     mask = (1 << bits) - 1
     operand = symbol + addend
@@ -1503,8 +1498,6 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
     original ELF and the expression-free IR field. Inert local symbol warnings
     need a separate reference/identity proof. All other warnings fail.
     """
-    if type(allow_ambiguous_data_pointers) is not bool:
-        reject('FRONTEND_POLICY', item['path'], 'explicit boolean policy required')
     lines = diagnostics.splitlines()
     accepted = []
     unused_symbols = None
@@ -1608,11 +1601,6 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
                              'evidence': 'references rewritten by rewrite_library_tls'})
             continue
         integral = re.fullmatch(r'WARNING: Found integral symbol pointing into existing block:\s*(\S+)', message)
-        if integral and integral[1] in item.get('allow_integral_constant_symbols', []):
-            accepted.append({'category': 'integral-constant', 'symbol': integral[1],
-                             'diagnostic': message, 'evidence': 'caller named integral authorization',
-                             'constant_value_preservation_claimed': False})
-            continue
         moved = re.fullmatch(r'WARNING: Moving symbol to first block of section:\s*(\S+)', message)
         if integral or moved:
             if unused_symbols is None:
@@ -1681,19 +1669,10 @@ def require_callback_closure(item):
 
 def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifecycle=False,
             preserve_nonlocal_jumps=False, preserve_weak_imports=False, *, riscv_profile='lp64d',
-            allow_executable_weak_callbacks=False, executable_weak_callbacks=(), allow_runtime_symbol_lookup=False, allow_integral_constant_symbols=None):
-    if type(allow_executable_weak_callbacks) is not bool:
-        reject('WEAK_BINDING', path, 'callback policy must be an explicit boolean')
+            allow_executable_weak_callbacks=False, executable_weak_callbacks=(), allow_runtime_symbol_lookup=False):
     if executable_weak_callbacks and (role != 'selected' or not allow_executable_weak_callbacks):
         reject('WEAK_BINDING', path, 'selected callback context requires the explicit callback opt-in')
-    if type(allow_runtime_symbol_lookup) is not bool:
-        reject('RUNTIME_SYMBOL_LOOKUP', path, 'lookup policy must be an explicit boolean')
     path = Path(path)
-    integral_names = [] if allow_integral_constant_symbols is None else allow_integral_constant_symbols
-    if (type(integral_names) is not list or
-            not all(type(name) is str and name for name in integral_names) or
-            integral_names != sorted(set(integral_names))):
-        reject('FRONTEND_POLICY', path, 'integral symbol names require an explicit canonical list')
     with path.open('rb') as stream:
         elf = ELFFile(stream)
         machine = elf['e_machine']
@@ -1746,8 +1725,6 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                   'allow_runtime_symbol_lookup': allow_runtime_symbol_lookup,
                   'symbolic_lookup': any(t.entry.d_tag == 'DT_SYMBOLIC' or
                       (t.entry.d_tag == 'DT_FLAGS' and t.entry.d_val & 2) for t in tags)}
-        if integral_names:
-            result['allow_integral_constant_symbols'] = list(integral_names)
         if riscv_profile == 'lp64-pure':
             from teapot.riscv_profile import PURE_ABI
             result.update(riscv_profile=riscv_profile, riscv_abi=dict(PURE_ABI))

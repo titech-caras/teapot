@@ -1,4 +1,4 @@
-"""Pad the speculative copy's reachable indirect targets (design step 5).
+"""Pad the speculative copy's reachable indirect targets.
 
 Only the targets an indirect branch inside the copy can arrive at are padded:
 address-taking references remapped by ``copy_section`` (relocations, data
@@ -268,7 +268,7 @@ class PadTransientTargetsPass(Pass):
 
 
 class AnchorTransientPadsPass(Pass):
-    """Make the pad the first thing at its block's address (design step 5).
+    """Make the pad the first thing at its block's address.
 
     Later passes insert guard push, memory logging and landing restore code at
     the copy's block starts, in front of a pad placed there earlier. Moving the

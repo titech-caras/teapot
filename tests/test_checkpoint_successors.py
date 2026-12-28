@@ -37,7 +37,7 @@ class CheckpointSuccessorTests(unittest.TestCase):
                 decoder = mock.Mock()
                 decoder.get_instructions.return_value = [SimpleNamespace(size=2, mnemonic='jne', op_str='target')]
                 arch = X64Architecture()
-                visitor = CreateTrampolinesPass(text, *sections, CopiedSectionMapping(mapping, {}, {}), decoder, arch)
+                visitor = CreateTrampolinesPass(text, *sections, CopiedSectionMapping(mapping, {}), decoder, arch)
                 visitor.module, visitor.rewriting_ctx = module, mock.Mock()
                 if shape == 'copied':
                     visitor.visit_code_block(source)

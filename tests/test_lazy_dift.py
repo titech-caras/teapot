@@ -16,6 +16,7 @@ from teapot.passes.transient.lazy_dift import transient_replay_pass
 from teapot.passes.transient.gadget_policy.mem_operand.x64 import X64TransientMemOperandPoliciesPass
 from test_live_register_preservation import make_module
 from runtime_contract_support import fixture_layout
+from llvm_support import optimized
 
 
 class LazyDiftTests(unittest.TestCase):
@@ -135,7 +136,7 @@ int main(void) {
             self.skipTest('target compiler and execution environment required')
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            ir = replay._parse_and_optimize_llvm(replay._format_llvm_ir(
+            ir = optimized(replay, replay._format_llvm_ir(
                 '\n'.join(replay.llvm_ir), target_triple=replay.target_triple))
             # Validate the exact extractor too: no hidden runtime calls/pools.
             replay._extract_function_asm(replay.target_machine.emit_assembly(ir))

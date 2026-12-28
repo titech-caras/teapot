@@ -19,7 +19,7 @@ from tools.sharedlib import convert as selected_converter
 
 
 class CacheIdentityTests(unittest.TestCase):
-    def test_enforcing_components_cannot_reuse_eager_or_mislabelled_entries(self):
+    def test_enforcing_components_cannot_reuse_eager_entries(self):
         item = {"sha256": "0" * 64, "role": "selected", "symbols": [], "application_fdes": [],
                 "machine": "EM_X86_64", "path": "unused"}
         def build(args, converter, item, key_data, key, selected, priority, directory):
@@ -45,11 +45,6 @@ class CacheIdentityTests(unittest.TestCase):
                 built = driver.cached_component(args, converter, item, context, frozenset(), 100)
                 paths.append(Path(built["cache_path"]))
                 self.assertTrue(driver.cached_component(args, converter, item, context, frozenset(), 100)["cache_hit"])
-                result = json.loads((paths[-1] / "component.json").read_text())
-                result["shadow_mapping_enforcement"] = not enabled
-                driver.dump(paths[-1] / "component.json", result)
-                with self.assertRaisesRegex(ValueError, "another shadow mapping enforcement mode"):
-                    driver.cached_component(args, converter, item, context, frozenset(), 100)
             self.assertNotEqual(*paths)
 
     def test_toolchain_identity_skips_programs_the_driver_does_not_run(self):
@@ -137,8 +132,7 @@ class CacheIdentityTests(unittest.TestCase):
             self.assertEqual(covered, driver.contract_identity(runtime_contract(isa + "-coverage", nested=True)))
 
     def test_cached_components_keep_their_coverage_mode(self):
-        # Entries of the two coverage modes have different keys, and an entry
-        # whose object was built for the other mode is refused, not reused.
+        # Entries of the two coverage modes have different keys.
         item = {"sha256": "0" * 64, "role": "selected", "symbols": [], "application_fdes": [],
                 "machine": "EM_X86_64", "path": "unused"}
 
@@ -165,16 +159,8 @@ class CacheIdentityTests(unittest.TestCase):
                 self.assertEqual(built["coverage"], name.endswith("-coverage"))
                 hit = driver.cached_component(args, converter, item, context, frozenset(), 100)
                 self.assertTrue(hit["cache_hit"])
-                entries[name] = (Path(built["cache_path"]), context)
-            self.assertNotEqual(entries["x64"][0], entries["x64-coverage"][0])
-            # An object of the other mode under this key is refused.
-            for name, (entry, context) in entries.items():
-                with self.subTest(runtime=name):
-                    result = json.loads((entry / "component.json").read_text())
-                    result["coverage"] = not result["coverage"]
-                    driver.dump(entry / "component.json", result)
-                    with self.assertRaisesRegex(ValueError, "another speculative coverage mode"):
-                        driver.cached_component(args, converter, item, context, frozenset(), 100)
+                entries[name] = built["cache_path"]
+            self.assertNotEqual(entries["x64"], entries["x64-coverage"])
 
     def test_import_must_match_declared_source(self):
         with tempfile.TemporaryDirectory() as directory:

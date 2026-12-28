@@ -1,7 +1,7 @@
 """Normalize the original program's PAC/BTI encodings in the BTI modes.
 
-Design step 4: instead of stripping or outlining native PAC/BTI, transform it in
-place, before the speculative copy is made, so both copies see the same code.
+Instead of stripping or outlining native PAC/BTI, transform it in place,
+before the speculative copy is made, so both copies see the same code.
 
 - The BTI-compatible signing/authentication hints become their non-hint twins:
   same key, same SP modifier, same semantics, still four bytes, but no longer

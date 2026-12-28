@@ -1,4 +1,4 @@
-"""Native PAC/BTI normalization in the BTI modes (design step 4)."""
+"""Native PAC/BTI normalization in the BTI modes."""
 import unittest
 
 import gtirb

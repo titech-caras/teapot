@@ -1,10 +1,4 @@
-"""S2/S3 complete inspect() admission with an ELF reader boundary double.
-
-The actual inspect, symbol conversion, closure predicates, and result recording
-are imported. Only ELFFile supplies synthetic section/header records; no AST
-fragments or replacement policy implementation are used. This is a parser-boundary
-unit test, not qualification of a real ELF, toolchain, or workload.
-"""
+"""inspect() with a stand-in for the ELF reader: only ELFFile's section and header records are synthetic."""
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -73,11 +67,10 @@ class CompleteInspectPolicyTests(unittest.TestCase):
         self.assertEqual(ordinary['executable_weak_callbacks'], [])
         accepted = self.invoke(
             'executable', symbols, allow_executable_weak_callbacks=True,
-            allow_runtime_symbol_lookup=True, allow_integral_constant_symbols=['.L_constant'])
+            allow_runtime_symbol_lookup=True)
         self.assertEqual(accepted['executable_weak_callbacks'], ['application_callback'])
         self.assertFalse(accepted['weak_callback_closure_validated'])
         self.assertTrue(accepted['allow_runtime_symbol_lookup'])
-        self.assertEqual(accepted['allow_integral_constant_symbols'], ['.L_constant'])
         selected = self.invoke(
             'selected', [Symbol('application_callback', binding='STB_WEAK', kind='STT_NOTYPE')],
             allow_executable_weak_callbacks=True,

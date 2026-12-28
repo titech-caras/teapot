@@ -516,8 +516,8 @@ class TeapotPipeline:
         """Count what stays all-live: instructions without a mask, discarded entries.
 
         Both are safe, since every register stays live there; the count says how
-        many there are (the A2 coverage ledger found none on the evaluation
-        corpus). Teapot's manager has already refused unusable tables.
+        many there are, usually none. Teapot's manager has already refused
+        unusable tables.
         """
         manager = self.reg_manager
         masks = manager.masks
@@ -663,7 +663,7 @@ class TeapotPipeline:
         functions = Function.build_functions(self.module)
         rules = potential_indirect_targets(self.module, self.text_section, functions,
                                            self.decoder, self.arch)
-        # Few on the evaluation corpus (0-2 per binary beyond the other rules).
+        # Few: 0-2 per binary beyond the other rules.
         rules["unsymbolized-data-word"] = unsymbolized_data_targets(self.module, self.text_section)
         self.state.potential_targets.set(frozenset().union(*rules.values()))
         counts = ", ".join(f"{name} {len(blocks)}" for name, blocks in sorted(rules.items()))
@@ -804,7 +804,7 @@ class TeapotPipeline:
         self.checkpoint_site_indices = {}
 
     def _run_pad_passes(self):
-        """Arch pad passes for the freshly made speculative copy (design step 5)."""
+        """Arch pad passes for the freshly made speculative copy."""
         # Commit entry replacements before inserting markers and recording
         # their owners; a replacement may split or retarget an input block.
         for arch_pass in self.arch.transient_pad_passes(self.transient_section, self.decoder, self.state):

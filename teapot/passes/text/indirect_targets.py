@@ -18,8 +18,8 @@ address-taken rule covers.
 Blocks without a predecessor, and return sites, are handled by the text pass
 itself. ``unsymbolized_data_targets`` adds data words that equal a block address
 without being symbolized. An integer can coincide with an address, most often in
-non-PIE binaries, so each hit costs a pad for nothing; on the evaluation corpus
-they are 0-2 per binary beyond the other rules.
+non-PIE binaries, so each hit costs a pad for nothing; there are 0-2 per binary
+beyond the other rules.
 
 Everything is computed on the original IR, before instrumentation.
 """

@@ -155,7 +155,7 @@ class X64ControlFlowPatchesMixin:
                 and operands[0].type == CS_OP_MEM and operands[1].type == CS_OP_REG):
             # A register bit offset can select any word from the memory operand
             # on, while the memory log saves the operand's own word. These forms
-            # are rare enough to end the speculation instead (Mythos review M-06).
+            # are rare enough to end the speculation instead.
             return True
         if instruction.mnemonic in {
             "lfence", "mfence", "sfence", "serialize", "cpuid",

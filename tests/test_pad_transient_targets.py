@@ -1,4 +1,4 @@
-"""Speculative-copy pad target selection (design step 5)."""
+"""Speculative-copy pad target selection."""
 import io
 from contextlib import redirect_stdout
 import types
@@ -213,7 +213,7 @@ class PadTransientTargetsTests(unittest.TestCase):
         self.assertEqual(bytes(block.contents)[:8], marker)
 
     def test_only_padded_blocks_are_anchored(self):
-        # Pad ownership (Codex review): a marker-like sequence in a block the
+        # Pad ownership: a marker-like sequence in a block the
         # pad pass did not pad is not a pad, and is left where it is.
         module, section, marker = self.marker_module(marker_at_start=False)
         pad = AnchorTransientPadsPass(section, (0xd50324df, 0xd280a29f))

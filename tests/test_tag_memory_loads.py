@@ -12,6 +12,7 @@ from teapot.datacls.dift_layout import TAG_WINDOW_SHIFT
 from teapot.passes.transient.lazy_dift import transient_replay_pass
 from dift_layout_data import layout_data_path, load_layouts
 from runtime_contract_support import fixture_layout
+from llvm_support import optimized
 
 CHECK = r'''
 #include <assert.h>
@@ -88,7 +89,7 @@ class TagMemoryLoadTests(unittest.TestCase):
                         "i8", "dift_reg_tags", 3, ptr_type=replay.DIFT_REG_TAGS_TYPE))
 
                     def build(root):
-                        ir = replay._parse_and_optimize_llvm(replay._format_llvm_ir(
+                        ir = optimized(replay, replay._format_llvm_ir(
                             "\n".join(replay.llvm_ir), target_triple=replay.target_triple))
                         (root / "replay.o").write_bytes(replay.target_machine.emit_object(ir))
                         return root / "replay.o"

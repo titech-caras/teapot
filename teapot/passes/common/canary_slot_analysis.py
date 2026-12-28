@@ -44,7 +44,7 @@ class CanarySlotAnalysis:
     callee-saved registers' facts. RISC-V lifts split AUIPC pairs into blocks
     of their own, GCC merges epilogue tails and keeps the guard's address in a
     callee-saved register across calls.
-    Three compiler forms are tracked exactly as well (Lin 2026-12-10):
+    Three compiler forms are tracked exactly as well:
     - register copies (`mov`, RISC-V `mv`) carry a register's fact, as GCC
       copies the guard's address before the epilogue load;
     - a frame slot beyond the load/store displacement range is reached through
@@ -52,7 +52,7 @@ class CanarySlotAnalysis:
       `add xN, sp, #K, lsl #12`, RISC-V `lui`/`addi` + `add ..., sp`); such a
       register's access names the slot by sp/fp and the summed displacement,
       until that base is written. Accesses through sp/fp themselves keep their
-      own name, as before;
+      own name;
     - Clang RV64 spills the guard's address to an 8-byte frame slot and reloads
       it for the check: a reload of a slot that every path filled with the
       guard's address (and no store has overwritten since) holds that address.

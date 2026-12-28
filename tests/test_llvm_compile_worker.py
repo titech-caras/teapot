@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from teapot.passes.text.dift import llvm_compile_worker as worker
 from teapot.passes.text.dift.base import TextDiftLLVMBase
+from llvm_support import optimized
 
 IR = 'define i64 @func(i64 %x) { %y = add i64 %x, 1\n ret i64 %y }'
 
@@ -14,7 +15,7 @@ class LLVMWorkerTests(unittest.TestCase):
         pipeline = tuple((name, getattr(obj.pipeline_options, name))
                          for name, prop in vars(type(obj.pipeline_options)).items()
                          if isinstance(prop, property))
-        with obj._parse_and_optimize_llvm(IR) as module:
+        with optimized(obj, IR) as module:
             expected = obj.target_machine.emit_assembly(module)
         service = worker._CompilerWorker()
         try:

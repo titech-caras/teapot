@@ -197,7 +197,7 @@ def _log_printer_structure(module: gtirb.Module) -> None:
     proxy_count = len(module.proxies)
 
     # A symbol with a referent carries two UUIDs plus field framing. Most
-    # framed block records in the x64 census used 28–29 bytes. The name,
+    # framed block records use 28–29 bytes. The name,
     # offset and size encodings vary, so these figures are diagnostic only.
     estimated = {
         "symbols": 40 * symbol_count + sum(len(s.name.encode("utf-8")) for s in module.symbols),
