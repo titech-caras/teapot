@@ -146,6 +146,7 @@ class InstrumentationOptions:
     # None: not asked for, which a runtime without nesting accepts.
     nested_density: Optional[int] = None
     # Rewrite-time fault-continue (both default off; byte-identical output off).
+    # The command lines switch fault-continue and the store guard on (teapot/cli_options.py).
     enable_fault_continue: bool = False
     enable_fault_continue_secret_indirect: bool = False
     enable_transient_store_guard: bool = False

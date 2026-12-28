@@ -57,12 +57,12 @@ PYTHONPATH=$TEAPOT python3 -m tools.sharedlib.validate_linked --inputs parts/inp
 <!-- output: x64 -->
 ```
 [teapot], Gadget Type, Gadget Address, Mem Access Address, Tag, Instruction Counter, Checkpoint Addresses
-[teapot], 41 KASPER_MDS, 0x213efb, 0x502000000050, 0x1, 0, 0x20e3e2,
-[teapot], 42 KASPER_CACHE, 0x214484, 0x2224e0, 0x3, 0, 0x20e3e2,
+[teapot], 42 KASPER_CACHE, 0x214a42, 0x224340, 0x3, 3, 0x20e3e6,
+[teapot], 41 KASPER_MDS, 0x2144b9, 0x502000000050, 0x1, 0, 0x20e432,
 read 2 bytes
 ```
 
-The addresses belong to `look__teapot__`, the copy of the library function for wrong paths.
+The addresses belong to `look__teapot__`, the copy of the library function for wrong paths. The first report comes from the first call, on the wrong path that skips `calloc`: `table` is still zero, so the load of `table[x]` faults, gives 0, and the path goes on.
 
 - `--select` names a library to rewrite, `--external` one that stays a normal shared library. Together they must cover everything that the program and its libraries need, down to libc and the dynamic loader.
 - `parts` holds one object file for each part (`component-000.o` is the program), sometimes small extra objects, the linker script `layout.ld`, and the records `components.json` and `inputs.json`. The folder must not exist before.
@@ -99,7 +99,7 @@ For another architecture, `--cc` names its GCC and `--external` its libraries, f
 
 ### Rewriting
 
-`--nested-density`, `--fault-continue`, `--fault-continue-secret-indirect`, `--transient-store-guard` and the options for AArch64 jump tables mean the same as in [docs/options.md](../../docs/options.md) and hold for all parts. Adaptive prechecks, source lines and `--disable` are not available.
+`--nested-density`, `--no-fault-continue`, `--fault-continue-secret-indirect`, `--no-transient-store-guard` and the options for AArch64 jump tables mean the same as in [docs/options.md](../../docs/options.md) and hold for all parts. Adaptive prechecks, source lines and `--disable` are not available.
 
 `--riscv64-compared-end-pointers` answers the refusal `RV64_SKIPPED_ANCHOR … compared only`: an address that points into a section that is not printed, and that is only compared, is taken as the end of the data block in front of it, as in a loop over an array.
 

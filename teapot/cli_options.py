@@ -61,13 +61,13 @@ def add_shared_options(parser):
     simulation.add_argument("--nested-density", type=int, choices=range(4), metavar="J",
                             help="nested speculation: take 2^J samples (0 to 3, default 0) each time the visits of a "
                                  "branch outcome double")
-    simulation.add_argument("--fault-continue", action="store_true",
-                            help="a load that faults on a wrong path gives 0 and a store is dropped; without it, a "
-                                 "fault ends the path")
+    simulation.add_argument("--fault-continue", action=argparse.BooleanOptionalAction, default=None,
+                            help="a load that faults on a wrong path gives 0 and a store is dropped (on, except with "
+                                 "--adaptive-fault-precheck); when off, a fault ends the path")
     simulation.add_argument("--fault-continue-secret-indirect", action="store_true",
-                            help="with --fault-continue, label this 0 as secret if the address was read out of bounds")
-    simulation.add_argument("--transient-store-guard", action="store_true",
-                            help="end a wrong path that would write into the runtime's own data")
+                            help="label this 0 as secret if the address was read out of bounds")
+    simulation.add_argument("--transient-store-guard", action=argparse.BooleanOptionalAction, default=True,
+                            help="end a wrong path that would write into the runtime's own data (on)")
     simulation.add_argument("--target-identification", choices=("software", "aarch64-bti-pac"), default="software",
                             help="how targets of indirect jumps are recognized; aarch64-bti-pac needs its runtime and "
                                  "linker script")
@@ -83,7 +83,10 @@ def add_shared_options(parser):
 
 def shared_fields(args):
     """The fields of InstrumentationOptions that add_shared_options sets."""
-    return dict(nested_density=args.nested_density, enable_fault_continue=args.fault_continue,
+    fault_continue = args.fault_continue
+    if fault_continue is None:  # the two do not work together
+        fault_continue = not getattr(args, "adaptive_fault_precheck", False)
+    return dict(nested_density=args.nested_density, enable_fault_continue=fault_continue,
                 enable_fault_continue_secret_indirect=args.fault_continue_secret_indirect,
                 enable_transient_store_guard=args.transient_store_guard,
                 target_identification=args.target_identification,

@@ -15,11 +15,11 @@
 | Option | Default | Meaning |
 |---|---|---|
 | `--nested-density J` | 0 | Only with the runtime for [nested speculation](fuzzing.md#nested-speculation). 0 to 3: 2^J samples for each doubling of a branch outcome's visits. |
-| `--fault-continue` | off | A load that faults on a wrong path gives 0 and the path goes on; a store that faults is dropped. Without it, a fault ends the wrong path. |
-| `--fault-continue-secret-indirect` | off | With `--fault-continue`: the 0 gets label 8 if the address came from a value with label 4. |
-| `--transient-store-guard` | off | Ends a wrong path that would write into the runtime's own data. |
+| `--no-fault-continue` | | By default, a load that faults on a wrong path gives 0 and the path goes on; a store that faults is dropped. With this option, a fault ends the wrong path. |
+| `--fault-continue-secret-indirect` | off | The 0 of a load that faults gets label 8 if the address came from a value with label 4. |
+| `--no-transient-store-guard` | | By default, a wrong path ends before it writes into the runtime's own data. This option leaves out the check of every store. |
 | `--target-identification software\|aarch64-bti-pac` | `software` | How targets of indirect jumps are recognized on wrong paths. `aarch64-bti-pac` uses the CPU's BTI and PAC, see [BTI.md](../experiments/hardware_targets/BTI.md). |
-| `--adaptive-fault-precheck` | off | Loads that often fault on wrong paths get a check in front, which is faster than the fault, see [adaptive-prechecks.md](adaptive-prechecks.md). |
+| `--adaptive-fault-precheck` | off | Loads that often fault on wrong paths get a check in front, which is faster than the fault, see [adaptive-prechecks.md](adaptive-prechecks.md). A fault then ends the wrong path. |
 
 ## AArch64 jump tables
 

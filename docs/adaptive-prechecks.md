@@ -29,7 +29,8 @@ riscv64-linux-gnu-gcc -Wa,--no-pad-sections -c demo.inst.S -o demo.inst.o
 
 ## Limits
 
-- For whole programs only: not with `--fault-continue`, `--debug-source`, `--target-identification=aarch64-bti-pac`, an `lp64-pure` runtime or the component driver.
+- A load that faults ends the wrong path: `--adaptive-fault-precheck` switches fault-continue off and does not work with `--fault-continue`.
+- For whole programs only: not with `--debug-source`, `--target-identification=aarch64-bti-pac`, an `lp64-pure` runtime or the component driver.
 - One thread, because the runtime changes code while the program runs.
 - Mappings at low addresses and changes of the address-tagging mode after the start are not supported.
 - The program refuses to start if the linked tables do not fit, for example when a linker or assembler option is missing.
