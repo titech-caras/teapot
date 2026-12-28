@@ -21,10 +21,8 @@ COPY --from=libehp-archive /libehp/ /
 FROM scratch AS souffle-src
 ADD --keep-git-dir=true https://github.com/souffle-lang/souffle.git#b60c8e9f3b9cc6b3e8b980a44fa53033328accee /
 
-# Upstream 0.16.6. dependency-patches/lief.patch adds its iterator fix, which the
-# evaluation stack already uses; GitHub no longer serves that fix's commit.
 FROM scratch AS lief-src
-ADD --keep-git-dir=true https://github.com/lief-project/LIEF.git#d52c66d6da4d67c69438989df83a5415236ae08b /
+ADD --keep-git-dir=true https://github.com/lief-project/LIEF.git#a4fcb58cfb5f0016a944f7ac20dcf4fca08aa6a9 /
 
 FROM scratch AS pprinter-src
 ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-pprinter.git#aebd06d988531d889d363cfaeb2752f5c57c47b6 /
@@ -58,10 +56,7 @@ RUN cmake -S /src/capstone -B /build/capstone -G Ninja \
 
 FROM frontend-build-base AS gtirb-build
 COPY --from=gtirb-src / /src/gtirb/
-COPY docker/dependency-patches/gtirb.patch /patches/gtirb.patch
-# Never silently use unpatched or already-patched inputs.
-RUN cd /src/gtirb && git apply /patches/gtirb.patch \
-    && cmake -S /src/gtirb -B /build/gtirb -G Ninja \
+RUN cmake -S /src/gtirb -B /build/gtirb -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/teapot-frontend \
     -DCMAKE_INSTALL_LIBDIR=lib -DGTIRB_ENABLE_TESTS=OFF \
     -DGTIRB_RUN_CLANG_TIDY=OFF -DGTIRB_PY_API=OFF \
@@ -89,9 +84,7 @@ RUN cmake -S /src/souffle -B /build/souffle -G Ninja \
 
 FROM frontend-build-base AS lief-build
 COPY --from=lief-src / /src/lief/
-COPY docker/dependency-patches/lief.patch /patches/lief.patch
-RUN cd /src/lief && git apply /patches/lief.patch \
-    && cmake -S /src/lief -B /build/lief -G Ninja \
+RUN cmake -S /src/lief -B /build/lief -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/teapot-frontend \
     -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF \
     -DLIEF_PYTHON_API=OFF -DLIEF_TESTS=OFF -DLIEF_EXAMPLES=OFF \

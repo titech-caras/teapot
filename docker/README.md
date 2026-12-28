@@ -16,15 +16,9 @@ Mount your checkout at `/workspace/teapot`; it is on `PYTHONPATH`. The runtime l
 
 The build takes about half an hour. `--build-arg BUILD_JOBS=N` sets the compile jobs of each stage (default 8); stages run at the same time, so plan memory for more than one, about 15 GB with the default.
 
-## Patches
+## Patch
 
-Three dependencies get a small patch from `dependency-patches/`. A patch that does not apply stops the build.
-
-| Patch | Why |
-|---|---|
-| `gtirb.patch` | The C++ reader accepts GTIRB files above 2 GiB. |
-| `libehp.patch` | An unwind instruction of AArch64 without operands is kept instead of refused. |
-| `lief.patch` | LIEF's own fix for its issue #1228, which 0.16.6 does not have yet. |
+libehp gets a small patch from `dependency-patches/`: an unwind instruction of AArch64 without operands is kept instead of refused.
 
 ## Building from local sources
 
@@ -36,6 +30,6 @@ docker build -t teapot-eval \
   --build-context pprinter-src=/path/to/gtirb-pprinter .
 ```
 
-The names are `capstone-src`, `gtirb-src`, `libehp-src`, `souffle-src`, `lief-src`, `pprinter-src` and `ddisasm-src`. The folder must hold the sources themselves, for GTIRB, libehp and LIEF without our patch.
+The names are `capstone-src`, `gtirb-src`, `libehp-src`, `souffle-src`, `lief-src`, `pprinter-src` and `ddisasm-src`. The folder must hold the sources themselves, for libehp without our patch.
 
 Every commit is named once: those of the programs in the Dockerfile, the one of gtirb-rewriting in `requirements.txt`. To try a changed gtirb-rewriting, mount it at `/workspace/gtirb-rewriting`; it comes before the installed one.
