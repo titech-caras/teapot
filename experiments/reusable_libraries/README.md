@@ -88,6 +88,7 @@ These options are off by default, because each accepts something that the driver
 | `--allow-runtime-symbol-lookup` | `RUNTIME_SYMBOL_LOOKUP` | Allows `dlopen`, `dlsym` and similar functions. Libraries loaded this way are not rewritten, and `dlsym` may not find functions of selected libraries. |
 | `--allow-ambiguous-data-pointers` | DDisasm stops at ambiguous data words | DDisasm guesses which numbers in the data are pointers and warns. A wrong guess changes a number of the program. Linking the inputs with `-Wl,--emit-relocs` is the better way. |
 | `--relocation-complete-data` | | You assert that a relocation exists for every pointer in the data, so all other words are numbers. Only for inputs linked with `-Wl,--emit-relocs`. |
+| `--riscv-materialize-pages` | On RISC-V, DDisasm refuses a spilled or copied AUIPC | DDisasm relocates the page that the AUIPC writes as a whole, and Teapot adds an instruction. |
 
 ### Architecture and runtime
 

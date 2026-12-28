@@ -6,7 +6,6 @@ from collections import Counter
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -44,6 +43,26 @@ RISCV_OUTSIDE_GUESS_WARNING = re.compile(
     r'Assumptions: adjacent HI/LO execute together and all derived data accesses move with this byte interval\. '
     r'Waived proof sites:' + _SITES +
     r'\. Wrong section/provenance or changed internal offsets can silently corrupt data or crash\.')
+# RISC-V: what DDisasm decides without a proof, also without that option. (category, needs the option, first line)
+_PAIR = r'0x[0-9a-f]+ with low half at 0x[0-9a-f]+ \(value 0x[0-9a-f]+'
+RISCV_DECISION_WARNINGS = [(category, guess, re.compile('WARNING: ' + text)) for category, guess, text in (
+    ('riscv-lui-constant-kept-as-number', False,
+     r'LUI constant kept as a number although it equals an address: ' + _PAIR + r'\)\.'),
+    ('riscv-lui-constant-kept-as-address', True,
+     r'LUI constant kept as an address only because a name is at its value: ' + _PAIR + r', .+\)\.'),
+    ('riscv-lui-constant-kept-as-address', True,
+     r'LUI constant kept as an address only because no compiled function reaches data with AUIPC: ' + _PAIR + r'\)\.'),
+    ('riscv-section-boundary-guess', True,
+     r'section boundary taken as the start of the next section without proof: ' + _PAIR +
+     r', compared at 0x[0-9a-f]+\)\.'),
+    ('riscv-jump-table-end-guess', True,
+     r'jump table at 0x[0-9a-f]+ read by the switch at 0x[0-9a-f]+: end not proven, the bound holds on some paths '
+     r'only\. Entries from 0x[0-9a-f]+ on are guessed\.'),
+    ('riscv-lui-constant-kept-as-address', True,
+     r'Allowing ambiguous LUI constants without address evidence\. These values may be numbers; relayout would '
+     r'change them\.'),
+    ('riscv-relative-data-table-guess', True,
+     r'Guessing the end of relative data tables that point into another section\.'))]
 LOOKUP = {'dlopen', 'dlmopen', 'dlsym', 'dlvsym', 'dlclose', 'dlinfo',
           'dl_iterate_phdr', '__libc_dlopen_mode'}
 # Public entry points and glibc's internal/fortified aliases all bypass an
@@ -1112,48 +1131,6 @@ def preserved_plain_word(module, item, address, size, value):
     return original == expected == bytes(interval.contents[offset:offset + size])
 
 
-def validate_spill_guess_warning(module, item, message):
-    """Private board gate: digest-scoped admission, with expression cross-checks."""
-    keyfile = os.environ.get('TEAPOT_RV_SPILL_GUESS_KEYS')
-    if not keyfile or item['sha256'] not in json.loads(Path(keyfile).read_text()):
-        reject('FRONTEND_POLICY', item['path'], 'spill guess digest is not enabled')
-    match = re.fullmatch(r'WARNING: guessed RISC-V spill pairing at 0x([0-9a-f]+)((?:; [^\n]+)+)', message)
-    if not match or item['machine'] != 'EM_RISCV':
-        reject('FRONTEND_DIAGNOSTIC', item['path'], 'malformed spill guess warning')
-    high = int(match[1], 16)
-    rows = []
-    for part in match[2].split('; ')[1:]:
-        row = re.fullmatch(r'slot CFA([+-][0-9]+), low 0x([0-9a-f]+) -> 0x([0-9a-f]+), overridden: ([^;\n]+)', part)
-        if not row:
-            reject('FRONTEND_DIAGNOSTIC', item['path'], 'malformed spill guess member')
-        rows.append(dict(slot=int(row[1]), low=int(row[2],16), target=int(row[3],16), reason=row[4]))
-    expressions = {interval.address + offset: expression for interval in module.byte_intervals
-                   if interval.address is not None for offset, expression in interval.symbolic_expressions.items()}
-    attrs = gtirb.SymbolicExpression.Attribute
-    def address(symbol):
-        return symbol.referent.address if symbol.referent is not None else symbol.value
-    def expression_at(ea, attribute):
-        found = [expressions[ea + offset] for offset in range(4) if ea + offset in expressions]
-        if (len(found) != 1 or not isinstance(found[0], gtirb.SymAddrConst)
-                or not {attrs.PCREL, attribute} <= found[0].attributes):
-            reject('FRONTEND_DIAGNOSTIC', item['path'], 'spill guess expression mismatch')
-        return found[0]
-    hi = expression_at(high, attrs.HI)
-    lows = {row['low'] for row in rows}
-    for row in rows:
-        lo = expression_at(row['low'], attrs.LO)
-        if (address(hi.symbol) + hi.offset != row['target']
-                or address(lo.symbol) != high or lo.offset != 0):
-            reject('FRONTEND_DIAGNOSTIC', item['path'], 'spill guess target mismatch')
-    anchored = {ea for ea, expression in expressions.items()
-                if isinstance(expression, gtirb.SymAddrConst) and attrs.LO in expression.attributes
-                and address(expression.symbol) == high}
-    if not lows or anchored != lows:
-        reject('FRONTEND_DIAGNOSTIC', item['path'], 'spill guess low-half inventory mismatch')
-    return dict(category='riscv-spill-pairing-guess', evidence='unproven heuristic',
-                input_sha256=item['sha256'], high=high, members=rows, diagnostic=message)
-
-
 def certain_page_target(module, high, target, lows):
     """Does a listed low half use the page on the straight line behind the AUIPC, before anything writes its register?
 
@@ -1191,10 +1168,7 @@ def certain_page_target(module, high, target, lows):
 
 
 def validate_materialized_page_warning(module, item, message):
-    """Private board gate for the frontend page-materialization opt-in."""
-    keyfile = os.environ.get('TEAPOT_RV_SPILL_GUESS_KEYS')
-    if not keyfile or item['sha256'] not in json.loads(Path(keyfile).read_text()):
-        reject('FRONTEND_POLICY', item['path'], 'page materialization digest is not enabled')
+    """Compare the message about a page that DDisasm relocates as a whole with the lifted program."""
     match = re.fullmatch(r'WARNING: materialized RISC-V AUIPC page at 0x([0-9a-f]+): target 0x([0-9a-f]+) '
                          r'\(tier ([0-9])\), page 0x([0-9a-f]+) = \S+; lows((?: 0x[0-9a-f]+)+)(; ignored[^;]*)?; '
                          r'replaces:.*', message)
@@ -1220,7 +1194,7 @@ def validate_materialized_page_warning(module, item, message):
     # relocated page serves it, too. Outside it, the access must belong to another
     # value: the target must be certain, because a linked AUIPC has one displacement,
     # and nothing may name the completed address. Enforced here as well as in the
-    # frontend, so that an enabled digest cannot admit an unsafe old lift.
+    # frontend.
     if match[6]:
         ignored = re.fullmatch(r'; ignored((?: 0x[0-9a-f]+->0x[0-9a-f]+)+)', match[6])
         if ignored is None:
@@ -1239,8 +1213,7 @@ def validate_materialized_page_warning(module, item, message):
                and not symbol.at_end for symbol in module.symbols):
             reject('FRONTEND_DIAGNOSTIC', item['path'],
                    'ignored low completes a named address outside the target section')
-    return dict(category='riscv-page-materialization', evidence='unproven heuristic',
-                input_sha256=item['sha256'], high=high, target=target, lows=lows, diagnostic=message)
+    return dict(category='riscv-page-materialization', evidence='unproven heuristic', high=high, target=target, lows=lows, diagnostic=message)
 
 
 def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_data_pointers=False):
@@ -1252,7 +1225,10 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
     as unproven heuristics under explicit permission. A warning about a word
     kept as plain data also requires permission and agreement between the
     original ELF and the expression-free IR field. Inert local symbol warnings
-    need a separate reference/identity proof. All other warnings fail.
+    need a separate reference/identity proof. On RISC-V DDisasm names each decision
+    without a proof. A constant that it keeps as a number is only recorded; the
+    others are guesses and need the permission. All other warnings fail, also the
+    one about a switch whose table stays numeric.
     """
     lines = diagnostics.splitlines()
     accepted = []
@@ -1271,9 +1247,6 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
         if 'WARNING' not in line:
             continue
         message = line[line.index('WARNING'):].strip()
-        if message.startswith('WARNING: guessed RISC-V spill pairing '):
-            accepted.append(validate_spill_guess_warning(module, item, message))
-            continue
         if message.startswith('WARNING: materialized RISC-V AUIPC page '):
             accepted.append(validate_materialized_page_warning(module, item, message))
             continue
@@ -1336,6 +1309,18 @@ def validate_frontend_diagnostics(module, item, diagnostics, allow_ambiguous_dat
                            addend=int(match[7], 16), emitted_base=match[8], waived_proof_sites=sites)
             accepted.append(row)
             continue
+        decision = next(((category, guess) for category, guess, text in RISCV_DECISION_WARNINGS
+                         if item['machine'] == 'EM_RISCV' and text.fullmatch(message)), None)
+        if decision:
+            category, guess = decision
+            if guess and not allow_ambiguous_data_pointers:
+                reject('FRONTEND_DIAGNOSTIC', item['path'], message)
+            begin = index - 1
+            while index < len(lines) and lines[index].startswith('\t'):  # the places
+                index += 1
+            accepted.append({'category': category, 'evidence': 'unproven heuristic',
+                             'diagnostic': '\n'.join([message, *lines[begin + 1:index]])})
+            continue
         # The RV frontend forwards a module-local tls_index GOT pair to a symbol
         # named after its relocation, which is unnamed. rewrite_library_tls
         # replaces every reference to the pair and refuses any it cannot.
@@ -1380,6 +1365,8 @@ def frontend_argv(args, item, irpath):
         command.append('--allow-ambiguous-data-pointers')
     if args.relocation_complete_data:
         command.append('--relocation-complete-data')
+    if args.riscv_materialize_pages and item['machine'] == 'EM_RISCV':
+        command.append('--riscv-materialize-pages')
     return command
 
 

@@ -582,6 +582,9 @@ def main():
                         help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
     parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
                         help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
+    parser.add_argument('--riscv-materialize-pages', action='store_true', default=False,
+                        help='pass this option on to DDisasm: it relocates an AUIPC page as a whole if it is spilled, '
+                             'copied or passed on')
     parser.add_argument("--riscv64-compared-end-pointers", action="store_true",
                         help="on RISC-V, take an address in a section that is not printed, and that is only compared "
                              "(the end pointer of a loop), as the end of the data block in front of it")
@@ -666,6 +669,8 @@ def main():
         context.update(converter.pure_cache_identity())
     if args.riscv64_compared_end_pointers:
         context['riscv64_compared_end_pointers'] = True
+    if args.riscv_materialize_pages:
+        context['riscv_materialize_pages'] = True
     dump(args.out / "inputs.json", {"executable": executable, "selected": selected, "external": external})
     # Do the expensive reusable library work first. Keep final link order main,
     # then selected libraries, independently of the order of cache population.

@@ -1,10 +1,9 @@
 """Frontend-materialized RV64 pages get "addi rd,rd,%pcrel_lo" and run correctly when moved.
 
-Needs a DDisasm with --riscv-spill-materialize-sha256 (DDISASM), gtirb-pprinter,
+Needs DDisasm (DDISASM), gtirb-pprinter,
 riscv64-linux-gnu-gcc and qemu-riscv64 (QEMU); skipped otherwise.
 """
 from contextlib import redirect_stdout
-import hashlib
 import io
 import os
 from pathlib import Path
@@ -12,8 +11,6 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
-import json
 
 import gtirb
 from gtirb_rewriting import PassManager
@@ -85,11 +82,8 @@ class RiscvMaterializePagesTests(unittest.TestCase):
     def lift(self, root, source=SOURCE):
         binary = self.link(root, 'bin', source, '0x20000')
         self.assertEqual(subprocess.run([QEMU, str(binary)]).returncode, 0)
-        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         result = subprocess.run([DDISASM, str(binary), '--ir', str(root / 'in.gtirb'), '-j', '1',
-                                 '--riscv-spill-materialize-sha256', digest], capture_output=True, text=True)
-        if result.returncode and 'unrecognised option' in result.stderr:
-            self.skipTest('DDisasm lacks --riscv-spill-materialize-sha256')
+                                 '--riscv-materialize-pages'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         return gtirb.IR.load_protobuf(str(root / 'in.gtirb'))
 
@@ -142,21 +136,18 @@ class RiscvMaterializePagesTests(unittest.TestCase):
             words = {code.address + o: int.from_bytes(code.contents[o:o + 4], 'little') for o in range(0, code.size, 4)}
             # The low halves: ld with the page's displacement (.option norvc).
             lows = [a for a, w in words.items() if w & 0x707f == 0x3003 and w >> 20 == (target - page) & 0xfff]
-            keys = root / 'keys.json'
-            keys.write_text(json.dumps(['a' * 64]))
-            item = dict(path='/fixture', sha256='a' * 64, machine='EM_RISCV')
-            with patch.dict(os.environ, TEAPOT_RV_SPILL_GUESS_KEYS=str(keys)):
-                for other, reason in cases(high, target):
-                    warning = (f'WARNING: materialized RISC-V AUIPC page at 0x{high:x}: '
-                               f'target 0x{target:x} (tier 0), page 0x{page:x} = target; '
-                               f'lows{"".join(f" 0x{low:x}" for low in lows)}; ignored 0x{high + 4:x}->0x{other:x}; '
-                               'replaces: test; target certain by 0x1;')
-                    with self.subTest(other=other):
-                        if reason is None:
+            item = dict(path='/fixture', machine='EM_RISCV')
+            for other, reason in cases(high, target):
+                warning = (f'WARNING: materialized RISC-V AUIPC page at 0x{high:x}: '
+                           f'target 0x{target:x} (tier 0), page 0x{page:x} = target; '
+                           f'lows{"".join(f" 0x{low:x}" for low in lows)}; ignored 0x{high + 4:x}->0x{other:x}; '
+                           'replaces: test; target certain by 0x1;')
+                with self.subTest(other=other):
+                    if reason is None:
+                        converter.validate_materialized_page_warning(module, item, warning)
+                    else:
+                        with self.assertRaisesRegex(converter.Unsupported, reason):
                             converter.validate_materialized_page_warning(module, item, warning)
-                        else:
-                            with self.assertRaisesRegex(converter.Unsupported, reason):
-                                converter.validate_materialized_page_warning(module, item, warning)
 
     def test_converter_admits_a_foreign_access_of_a_certain_page(self):
         # The low half on the straight line behind the AUIPC fixes the page's one displacement.

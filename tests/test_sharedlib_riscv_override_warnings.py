@@ -1,8 +1,7 @@
-"""The RISC-V frontend's --allow-ambiguous-data-pointers warnings: admitted and recorded only with the opt-in.
+"""The RISC-V frontend's warnings about guesses: admitted and recorded only with --allow-ambiguous-data-pointers.
 
-Fixtures are the unmodified stderr of two DDisasm bf40eee3 lifts from the 2026-11-22 library rewrites: RV GCC
-pcre2test (grouped ambiguous pointers plus one outside-section base guess) and RV Clang libcjson (seven legacy
-relocation overrides).
+Fixtures are the unmodified stderr of two DDisasm lifts: pcre2test built with GCC (grouped ambiguous pointers plus one
+outside-section base guess) and libcjson built with Clang (seven legacy relocation overrides).
 """
 from pathlib import Path
 import unittest
@@ -20,6 +19,25 @@ LEGACY = ('WARNING: Allowing unproved RISC-V legacy relocation at HI 0x12d14 -> 
 OUTSIDE = next(line for line in PCRE2TEST.splitlines() if 'outside-section' in line)
 UNRESOLVED = ('WARNING: unresolved RISC-V AUIPC pair at 0x4b1e -> 0x4b82 (multiple reaching definitions). '
               'Retained numeric operands may not survive relayout.')
+
+NUMBER = ('WARNING: LUI constant kept as a number although it equals an address: 0x14346 with low half at 0x1434a '
+          '(value 0x249f0).')
+PAIR = '0x14346 with low half at 0x1434a (value 0x249f0'
+GUESSES = [
+    f'WARNING: LUI constant kept as an address only because a name is at its value: {PAIR}, start of .data).',
+    f'WARNING: LUI constant kept as an address only because no compiled function reaches data with AUIPC: {PAIR}).',
+    f'WARNING: section boundary taken as the start of the next section without proof: {PAIR}, compared at 0x14360).',
+    'WARNING: jump table at 0x2100 read by the switch at 0x1010: end not proven, the bound holds on some paths only. '
+    'Entries from 0x2110 on are guessed.',
+    'WARNING: Allowing ambiguous LUI constants without address evidence. These values may be numbers; relayout would '
+    'change them.\n\tambiguous LUI constant at 0x14346 with low half at 0x1434a (value 0x249f0)\nLink with --emit-relocs '
+    'and retain the static relocation tables, or build with -mcmodel=medany. --allow-ambiguous-data-pointers keeps '
+    'them as addresses.',
+    'WARNING: Guessing the end of relative data tables that point into another section.\n\trelative data table at '
+    '0x2100 read at 0x1010: 4 possible entries into another section, end not proven\nLink with --emit-relocs and '
+    'retain the static relocation tables. --allow-ambiguous-data-pointers takes every word that decodes as an entry.']
+NUMERIC_SWITCH = ('WARNING: unrecognized RISC-V switch at 0x1010 with table 0x2100: its entries stay numbers and its '
+                  'targets are unknown.')
 
 
 def item(role='executable', machine='EM_RISCV'):
@@ -78,6 +96,27 @@ class RiscvOverrideWarningTests(unittest.TestCase):
         for text in bad:
             with self.subTest(text=text[:100]), self.assertRaises(converter.Unsupported):
                 validate(text + '\n', True)
+
+    def test_a_constant_kept_as_a_number_is_recorded(self):
+        for policy in (False, True):
+            row, = validate(NUMBER + '\n', policy)
+            self.assertEqual((row['category'], row['diagnostic']), ('riscv-lui-constant-kept-as-number', NUMBER))
+        with self.assertRaises(converter.Unsupported):
+            validate(NUMBER + '\n', True, item(machine='EM_AARCH64'))
+
+    def test_guesses_need_the_override(self):
+        for text in GUESSES:
+            with self.subTest(text=text[:80]):
+                with self.assertRaises(converter.Unsupported):
+                    validate(text + '\n', False)
+                row, = validate(text + '\n', True)
+                places = [line for line in text.splitlines() if line.startswith('\t')]
+                self.assertEqual(row['diagnostic'].splitlines(), [text.splitlines()[0], *places])
+
+    def test_a_switch_with_a_numeric_table_is_refused(self):
+        for policy in (False, True):
+            with self.assertRaises(converter.Unsupported):
+                validate(NUMERIC_SWITCH + '\n', policy)
 
 
 if __name__ == '__main__':

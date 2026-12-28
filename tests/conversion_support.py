@@ -19,7 +19,7 @@ def link_converted(out, executable, selected, external, *, ddisasm, cc='gcc', **
     policy = dict(resolve_selected_versions=False, preserve_selected_lifecycle=False, preserve_weak_imports=True)
     policy.update(options)
     args = SimpleNamespace(out=out, cc=cc, ddisasm=ddisasm, jobs=1, allow_ambiguous_data_pointers=False,
-                           relocation_complete_data=False, **policy)
+                           relocation_complete_data=False, riscv_materialize_pages=False, **policy)
     executable = convert.inspect(executable, 'executable', **policy)
     selected = [convert.inspect(path, 'selected', **policy) for path in selected]
     external = [convert.inspect(path, 'external') for path in external]

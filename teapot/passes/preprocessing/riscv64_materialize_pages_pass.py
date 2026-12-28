@@ -7,8 +7,8 @@ MATERIALIZED = "materialized page"
 
 
 class RISCV64MaterializePagesPass(Pass):
-    """The frontend opt-in (--riscv-spill-materialize-sha256) gives each listed
-    AUIPC %pcrel_hi(original page) and leaves every low half numeric. Append
+    """DDisasm's option --riscv-materialize-pages gives each listed AUIPC
+    %pcrel_hi(original page) and leaves every low half numeric. Append
     "addi rd,rd,%pcrel_lo" so rd holds that exact page in every copy, then drop
     the frontend's refusal rows for exactly these AUIPCs. An unmatched row is
     left for NormalizeRISCV64GPReferencesPass to refuse.

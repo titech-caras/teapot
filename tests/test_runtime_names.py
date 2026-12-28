@@ -590,7 +590,8 @@ def build_component(ir, role):
     args = SimpleNamespace(ddisasm="ddisasm", jobs=1, resolve_selected_versions=True,
                            allow_ambiguous_data_pointers=False,
                            selected_sonames={"libversions.so"}, preserve_selected_lifecycle=False,
-                           relocation_complete_data=False, instrumentation_options=InstrumentationOptions(),
+                           relocation_complete_data=False, riscv_materialize_pages=False,
+                           instrumentation_options=InstrumentationOptions(),
                            contract=fixture_contract("x64"))
     rewritten = []
 
