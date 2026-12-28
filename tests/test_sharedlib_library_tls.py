@@ -1,15 +1,14 @@
 """A selected library's own TLS is merged: its __tls_get_addr calls become static helpers over its block."""
-import json
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
 from elftools.elf.elffile import ELFFile
 import gtirb
 
+from conversion_support import link_converted
 from tools.sharedlib import convert
 from tools.sharedlib.validate_linked import validate_linked_library_tls
 
@@ -55,12 +54,12 @@ int main(void) {
 '''
 CLANG_AARCH64 = ['clang', '--target=aarch64-linux-gnu', '--sysroot=/', '--gcc-toolchain=/usr']
 ISAS = {
-    'x64': dict(cc='gcc', ld='ld', ddisasm='ddisasm-x64', run=[], libdir=None,
+    'x64': dict(cc='gcc', ddisasm='ddisasm-x64', run=[], libdir=None,
                 model=['-ftls-model=local-dynamic']),
-    'aarch64': dict(cc='aarch64-linux-gnu-gcc', ld='aarch64-linux-gnu-ld', ddisasm='ddisasm-aarch64',
+    'aarch64': dict(cc='aarch64-linux-gnu-gcc', ddisasm='ddisasm-aarch64',
                     run=['qemu-aarch64', '-L', '/usr/aarch64-linux-gnu'], libdir='/usr/aarch64-linux-gnu/lib',
                     model=[]),
-    'riscv64': dict(cc='riscv64-linux-gnu-gcc', ld='riscv64-linux-gnu-ld', ddisasm='ddisasm-riscv64',
+    'riscv64': dict(cc='riscv64-linux-gnu-gcc', ddisasm='ddisasm-riscv64',
                     run=['qemu-riscv64', '-L', '/usr/riscv64-linux-gnu'], libdir='/usr/riscv64-linux-gnu/lib',
                     model=[]),
 }
@@ -96,16 +95,6 @@ class LibraryTlsTests(unittest.TestCase):
             return [str(Path(tools['libdir']) / name) for name in names]
         return [subprocess.check_output([tools['cc'], '-print-file-name=' + name], text=True).strip() for name in names]
 
-    def convert(self, isa, directory):
-        tools = ISAS[isa]
-        out = directory / 'out'
-        argv = [sys.executable, convert.__file__, '--executable', directory / 'main', '--select', directory / 'libtls.so',
-                *[a for path in self.externals(isa) for a in ('--external', path)], '--out', out,
-                '--ddisasm', shutil.which(tools['ddisasm']), '--pprinter', shutil.which('gtirb-pprinter'),
-                '--cc', tools['cc'], '--linker', tools['ld'], '--jobs', '1', '--preserve-weak-imports']
-        result = subprocess.run([str(a) for a in argv], capture_output=True, text=True)
-        return result, out
-
     def check_isa(self, isa, compiler=None, link=(), library=LIBRARY, main=MAIN, expected='611 833\n',
                   descriptor_section=None):
         tools = ISAS[isa]
@@ -126,28 +115,27 @@ class LibraryTlsTests(unittest.TestCase):
         run = lambda binary: subprocess.run([*tools['run'], str(binary)], capture_output=True, text=True,
                                             env={'LD_LIBRARY_PATH': str(directory)})
         self.assertEqual(run(directory / 'main').stdout, expected)
-        result, out = self.convert(isa, directory)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        monolith = out / 'monolith'
-        executed = run(monolith)
+        out = directory / 'out'
+        records, (_, rewrite) = link_converted(out, directory / 'main', [directory / 'libtls.so'], self.externals(isa),
+                                               ddisasm=tools['ddisasm'], cc=tools['cc'])
+        program = out / 'program'
+        executed = run(program)
         self.assertEqual((executed.returncode, executed.stdout), (0, expected), executed.stderr)
-        manifest = json.loads((out / 'manifest.json').read_text())
-        rewrite = json.loads((out / 'selected-000/library-tls.json').read_text())
         self.assertTrue(rewrite['sites'])
-        with monolith.open('rb') as stream:
+        with program.open('rb') as stream:
             elf = ELFFile(stream)
-            validate_linked_library_tls(elf, manifest, None)
+            validate_linked_library_tls(elf, records, None)
             segment = next(s for s in elf.iter_segments() if s['p_type'] == 'PT_TLS')
             helper = elf.get_section_by_name('.symtab').get_symbol_by_name(next(iter(rewrite['helpers'])))[0]
             text = next(s for s in elf.iter_sections() if s['sh_addr'] <= helper['st_value'] < s['sh_addr'] + s['sh_size'])
             helper_offset = helper['st_value'] - text['sh_addr'] + text['sh_offset']
         # A changed initializer or a helper that misses the block is refused.
         for name, position in (('image', segment['p_offset']), ('helper', helper_offset + (5 if isa == 'aarch64' else 12))):
-            bad = bytearray(monolith.read_bytes())
+            bad = bytearray(program.read_bytes())
             bad[position] ^= 1
             (out / name).write_bytes(bad)
             with (out / name).open('rb') as stream, self.assertRaisesRegex(ValueError, 'linked library TLS'):
-                validate_linked_library_tls(ELFFile(stream), manifest, None)
+                validate_linked_library_tls(ELFFile(stream), records, None)
 
     def test_x64_local_dynamic_runs_after_merging(self):
         self.check_isa('x64')

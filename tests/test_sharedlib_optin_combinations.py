@@ -1,5 +1,4 @@
 """Combinations of the opt-ins for refused files, on synthetic symbol records."""
-import argparse
 import copy
 import unittest
 
@@ -57,43 +56,6 @@ class ComposedWeakCallbackTests(unittest.TestCase):
                 selected[0]['weak_callback_closure_validated'] = False
                 with self.assertRaisesRegex(converter.Unsupported, 'WEAK_BINDING'):
                     driver.exports(selected[0], converter)
-
-class ComposedConverterPolicyTests(unittest.TestCase):
-    def source(self, lookup=False):
-        return dict(path='/inputs/libselected.so', sha256='2' * 64, role='selected',
-                    machine='EM_RISCV', entry=0, allow_runtime_symbol_lookup=lookup,
-                    allow_executable_weak_callbacks=True,
-                    executable_weak_callbacks=['application_callback'],
-                    weak_callback_closure_validated=True)
-
-    def args(self, lookup=False):
-        return argparse.Namespace(
-            allow_runtime_symbol_lookup=lookup, allow_executable_weak_callbacks=True,
-            allow_ambiguous_data_pointers=False,
-            cache_context={'allow_runtime_symbol_lookup': lookup,
-                           'allow_executable_weak_callbacks': True,
-                           'allow_ambiguous_data_pointers': False, 'executable': 'caller'},
-            tool_identities={'ddisasm': {'sha256': 'frontend'}},
-            source_provenance_data={}, jobs=1)
-
-    def test_lookup_and_callback_identity_survive_the_composed_cache_recipe(self):
-        ordinary, lifted = [], []
-        for lookup in (False, True):
-            source, args = self.source(lookup), self.args(lookup)
-            original = copy.deepcopy(args.cache_context)
-            recipe = converter.ordinary_object_recipe(source, args.cache_context)
-            ordinary.append(converter.content_key(recipe))
-            lifted.append(converter.content_key(converter.recovered_ir_recipe(source, args)))
-            self.assertIs(recipe['context']['allow_runtime_symbol_lookup'], lookup)
-            self.assertEqual(recipe['executable_weak_callbacks'], ['application_callback'])
-            self.assertNotIn('executable', recipe['context'])
-            self.assertEqual(args.cache_context, original)
-            changed = dict(source, executable_weak_callbacks=['another_callback'])
-            self.assertNotEqual(ordinary[-1], converter.content_key(
-                converter.ordinary_object_recipe(changed, args.cache_context)))
-        self.assertNotEqual(ordinary[0], ordinary[1])
-        self.assertNotEqual(lifted[0], lifted[1])
-
 
 if __name__ == '__main__':
     unittest.main()

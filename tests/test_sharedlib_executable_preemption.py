@@ -74,10 +74,6 @@ class ExecutablePreemptionTests(unittest.TestCase):
             context = dict(selected_libraries=[('libpreempt.so', 'bytes')],
                            bindings=[('api', 'executable'), ('call', 'libpreempt.so')])
             self.assertIn(('api', 'executable'), driver.component_bindings(selected, convert, context))
-            before = convert.ordinary_object_recipe(selected, {'allow_ambiguous_data_pointers': False})
-            after = convert.ordinary_object_recipe(dict(selected, executable_interpositions=[]),
-                                                  {'allow_ambiguous_data_pointers': False})
-            self.assertNotEqual(before, after)
 
             module = gtirb.Module(name='lib', isa=gtirb.Module.ISA.X64)
             gtirb.IR(modules=[module])

@@ -10,9 +10,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 import gtirb
 from elftools.elf.elffile import ELFFile
@@ -58,19 +56,21 @@ class RiscvPreinitAlignmentTests(unittest.TestCase):
             subprocess.run(['riscv64-linux-gnu-gcc', '-no-pie', '-Wl,--emit-relocs',
                             '-Wl,--no-relax', str(source), '-o', str(binary)],
                            check=True, capture_output=True)
-            with binary.open('rb') as stream:
-                elf = ELFFile(stream)
-                converter.validate_linked_riscv_startup(elf, binary)
-                sections = list(elf.iter_sections())
-                relocation = next(s for s in sections if s.name == '.rela.preinit_array')
-                self.assertFalse(relocation['sh_flags'] & 2)
-                self.assertEqual(elf.get_section(relocation['sh_link'])['sh_type'], 'SHT_SYMTAB')
-                # Mark that same slot as loader-relocated: it must still refuse.
-                relocation.header['sh_flags'] |= 2
-                relocation.header['sh_link'] = next(i for i,s in enumerate(sections) if s.name == '.dynsym')
-                with patch.object(elf, 'iter_sections', side_effect=lambda: iter(sections)):
-                    with self.assertRaisesRegex(converter.Unsupported, 'unrelocated pointer'):
-                        converter.validate_linked_riscv_startup(elf, binary)
+            self.assertIn('preinit_contract', converter.inspect(binary, 'executable'))
+            data = bytearray(binary.read_bytes())
+            elf = ELFFile(io.BytesIO(data))
+            names = [section.name for section in elf.iter_sections()]
+            index = names.index('.rela.preinit_array')
+            relocation = elf.get_section(index)
+            self.assertFalse(relocation['sh_flags'] & 2)
+            self.assertEqual(elf.get_section(relocation['sh_link'])['sh_type'], 'SHT_SYMTAB')
+            # Mark that same slot as loader-relocated: it must be refused.
+            header = elf['e_shoff'] + index * elf['e_shentsize']
+            struct.pack_into('<Q', data, header + 8, relocation['sh_flags'] | 2)
+            struct.pack_into('<I', data, header + 40, names.index('.dynsym'))
+            binary.write_bytes(data)
+            with self.assertRaisesRegex(converter.Unsupported, 'unrelocated pointer|UNSUPPORTED_RELOCATION'):
+                converter.inspect(binary, 'executable')
 
     def test_raise_alignment_without_changing_bytes_and_retain_it_in_serialized_ir(self):
         for initial in (None, 1, 4, 8, 16):

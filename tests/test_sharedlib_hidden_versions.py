@@ -1,15 +1,14 @@
 """A selected library's hidden foo@V1 next to an external foo@@V2: references bind by version, as ld.so does."""
 import copy
-import json
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
 from elftools.elf.elffile import ELFFile
 
+from conversion_support import link_converted
 from tools.sharedlib import convert
 from tools.sharedlib.validate_linked import validate_linked_version_namesakes
 
@@ -88,18 +87,13 @@ class HiddenVersionTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('ddisasm-x64') and shutil.which('gtirb-pprinter'), 'frontend and printer required')
     def test_merged_link_calls_the_external_version(self):
         out = self.root / 'out'
-        argv = [sys.executable, convert.__file__, '--executable', self.root / 'main', '--select', self.root / 'libsel.so',
-                *[a for path in self.externals for a in ('--external', path)], '--out', out,
-                '--ddisasm', shutil.which('ddisasm-x64'), '--pprinter', shutil.which('gtirb-pprinter'),
-                '--jobs', '1', '--preserve-weak-imports', '--resolve-selected-versions']
-        result = subprocess.run([str(a) for a in argv], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        executed = self.run_binary(out / 'monolith')
+        records, _ = link_converted(out, self.root / 'main', [self.root / 'libsel.so'], self.externals,
+                                    ddisasm='ddisasm-x64', resolve_selected_versions=True)
+        executed = self.run_binary(out / 'program')
         self.assertEqual((executed.returncode, executed.stdout), (0, '23\n'), executed.stderr)
-        manifest = json.loads((out / 'manifest.json').read_text())
-        executable, selected = manifest['executable'], manifest['selected']
+        executable, selected = records['executable'], records['selected']
         self.assertEqual([row['name'] for row in selected[0]['version_namesakes']], ['foo'])
-        with (out / 'monolith').open('rb') as stream:
+        with (out / 'program').open('rb') as stream:
             validate_linked_version_namesakes(ELFFile(stream), executable, selected)
         # Refused: the unmerged original (no hidden body) and a link whose own code defines foo.
         (self.root / 'plain.c').write_text(SELECTED.replace('foo_v1', 'foo').replace('__asm__', '//'))

@@ -332,6 +332,45 @@ def validate_component_frontend(converter, module, item, lifted, diagnostics, al
     return proofs
 
 
+def convert_module(args, converter, module, item, priority, directory):
+    """Make the lifted file a part of one program, before any rewriting. The changes are recorded in directory."""
+    library_tls = None
+    if item["role"] == "selected":
+        converter.localize_private_library_definitions(module, item)
+        converter.bind_executable_interpositions(module, item)
+        library_tls = converter.rewrite_library_tls(module, item)
+    dump(directory / 'cfi-lsda-bindings.json', converter.resolve_arm64_lsda_references(module, item))
+    converter.validate_copy_forwarding(module, item)
+    converter.align_executable_preinit_array(module, item)
+    version_bindings = (converter.resolve_selected_symbol_versions(module, item, args.selected_sonames)
+                        if args.resolve_selected_versions else [])
+    dump(directory / "selected-version-bindings.json", version_bindings)
+    if args.preserve_selected_lifecycle:
+        dump(directory / "lifecycle.json", converter.preserve_selected_lifecycle(module, item, priority))
+    return library_tls
+
+
+def order_startup_arrays(args, module, item, priority):
+    """Constructors of selected libraries run in the order of their dependencies; the inert .init and .fini stubs,
+    which printer_options leaves out, have no entry any more."""
+    if item["role"] == "selected" and not args.preserve_selected_lifecycle:
+        for section in module.sections:
+            if section.name in (".init_array", ".fini_array"):
+                section.name += ".{:05d}".format(priority)
+        module.aux_data.pop("elfDynamicInit", None)
+        module.aux_data.pop("elfDynamicFini", None)
+
+
+def printer_options(args, item):
+    # --layout: rewritten intervals keep their original addresses while growing, so they can
+    # overlap; the pprinter finds function aliases by address and would otherwise print a
+    # normal function's .size inside a transient function that shares its address.
+    options = ["--policy", "complete", "--shared", "no", "--layout"]
+    if item["role"] == "selected" and not args.preserve_selected_lifecycle:
+        options += ["--skip-section", ".init", ".fini"]
+    return options
+
+
 def build_component(args, converter, item, key_data, component_id, selected_symbols, priority, directory):
     dump(directory / "key.json", key_data)
     lifted = directory / "lift.gtirb"
@@ -376,19 +415,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
             UUID(row['function_uuid']): (function_fingerprint(module, UUID(row['function_uuid'])), row['id'])
             for row in evidence['records']}, SCHEMA)
         dump(directory / 'pointer-return-contracts.json', evidence)
-    library_tls = None
-    if item["role"] == "selected":
-        converter.localize_private_library_definitions(module, item)
-        converter.bind_executable_interpositions(module, item)
-        library_tls = converter.rewrite_library_tls(module, item)
-    dump(directory / 'cfi-lsda-bindings.json', converter.resolve_arm64_lsda_references(module, item))
-    converter.validate_copy_forwarding(module, item)
-    converter.align_executable_preinit_array(module, item, separate_crt=True)
-    version_bindings = (converter.resolve_selected_symbol_versions(module, item, args.selected_sonames)
-                        if args.resolve_selected_versions else [])
-    dump(directory / "selected-version-bindings.json", version_bindings)
-    if args.preserve_selected_lifecycle:
-        dump(directory / "lifecycle.json", converter.preserve_selected_lifecycle(module, item, priority))
+    library_tls = convert_module(args, converter, module, item, priority, directory)
     own_exports = exports(item, converter)
     private_namesakes = converter.rename_private_export_namesakes(module, item, own_exports)
     for name in own_exports:
@@ -437,12 +464,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     for label in ("__guard_start" + SYMBOL_SUFFIX, "__guard_end" + SYMBOL_SUFFIX):
         symbol, = module.symbols_named(label)
         symbol.name = label + "_" + component_id
-    if item["role"] == "selected" and not args.preserve_selected_lifecycle:
-        for section in module.sections:
-            if section.name in (".init_array", ".fini_array"):
-                section.name += ".{:05d}".format(priority)
-        module.aux_data.pop("elfDynamicInit", None)
-        module.aux_data.pop("elfDynamicFini", None)
+    order_startup_arrays(args, module, item, priority)
     instrumented = directory / "instrumented.gtirb"
     # Match --compact-output on the whole-program path. Analysis-only CFG and
     # code-width metadata can otherwise push a large component past protobuf's
@@ -451,11 +473,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     dump(directory / "compaction.json", asdict(compact_stats))
     print("[teapot] compact component output " + json.dumps(asdict(compact_stats)), flush=True)
     instrumented, expression_sidecar = save_pprinter_input(ir, instrumented)
-    # --layout: rewritten intervals keep their original addresses while growing, so they can
-    # overlap; the pprinter finds function aliases by address and would otherwise print a
-    # normal function's .size inside a transient function that shares its address.
-    printer = [args.pprinter, "--ir", instrumented, "--asm", directory / "raw.S",
-               "--policy", "complete", "--shared", "no", "--layout"]
+    printer = [args.pprinter, "--ir", instrumented, "--asm", directory / "raw.S", *printer_options(args, item)]
     if expression_sidecar is not None:
         # Rewriting is finished. Release analysis state before the printer
         # restores the expression maps in its own process.
@@ -466,8 +484,6 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
         dump(directory / "printer-input.json", {
             "ir": instrumented.name, "symbolic_expression_sidecar": expression_sidecar.name,
             "sidecar_required": True, "format": "GTIRBSE1"})
-    if item["role"] == "selected" and not args.preserve_selected_lifecycle:
-        printer += ["--skip-section", ".init", ".fini"]
     if instrumented.with_suffix('.payload').exists():
         printer = [sys.executable, args.teapot / 'tools/sharedlib/pprinter_payload.py',
                    '--ir', instrumented, '--', *printer]

@@ -4,42 +4,11 @@ To find gadgets in a program and its libraries, use the [component driver](../..
 
 | File | Purpose |
 |---|---|
-| `convert.py` | inspection and conversion; as a program, it makes one ordinary executable out of a program and its libraries |
+| `convert.py` | inspection and conversion: functions that the driver calls |
 | `validate_linked.py` | checks a linked, rewritten program |
 | `aarch64_return_abi.py` | finds functions that return pointers, from the debug information if there is any; used for AArch64 jump tables |
 | `aarch64_waivers.py` | checks lists for `--aarch64-narrow-table-islands-assume-unproved` |
 | `pprinter_payload.py` | starts the printer for parts above protobuf's limit of 2 GiB; works only in the image |
-
-## Converting without rewriting
-
-`convert.py` alone does everything except the instrumentation. If a rewritten program misbehaves, this shows whether already taking it apart is the reason. With `app` and `libtable.so` from the [driver's example](../../experiments/reusable_libraries/README.md#example-x86-64):
-
-<!-- run: x64 -->
-```shell
-cd /tmp/demo
-python3 $TEAPOT/tools/sharedlib/convert.py --executable app --select libtable.so \
-    --external /lib/x86_64-linux-gnu/libc.so.6 --external /lib64/ld-linux-x86-64.so.2 \
-    --ddisasm ddisasm --pprinter gtirb-pprinter --out plain
-./plain/monolith input
-```
-
-<!-- output: x64 -->
-```
-read 2 bytes
-```
-
-`plain/monolith` is the program with the library inside; it needs only libc. The folder also has the converted library as an archive (`selected.a`), the logs of all steps, and `manifest.json` with everything that was found in the inputs. If an input is refused, the program ends with status 2 and writes the reason to `rejection.json`.
-
-`teapot` does not accept `monolith` as input: program and library each bring their own `__dso_handle`, and it stops at the second one. Use the driver to rewrite them.
-
-The options for refused files are the [same as the driver's](../../experiments/reusable_libraries/README.md#if-a-file-is-refused). Others:
-
-| Option | Meaning |
-|---|---|
-| `--cc`, `--ar`, `--linker` | the tools of the target architecture (default `gcc`, `ar`, `ld`) |
-| `--jobs N` | threads of DDisasm, 1 to 8, default 4 |
-| `--cache-dir DIR` | keeps disassembled files and converted objects for the next run. Use one folder for runs with `--relocation-complete-data` and another one for runs without it. |
-| `--source-provenance JSON` | notes about the versions of the tools, stored with the results |
 
 ## Checking a link
 

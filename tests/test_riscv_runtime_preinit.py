@@ -19,10 +19,8 @@ class RiscvCrtPreinitTests(unittest.TestCase):
         gtirb.ByteInterval(contents=bytes(8), blocks=[block], section=section)
         module.aux_data['alignment'] = gtirb.AuxData({block: 1}, 'mapping<UUID,uint64_t>')
         item = {'role': 'executable', 'preinit_contract': 'validated CRT load_gp', 'path': 'fixture'}
-        align_executable_preinit_array(module, item)
-        self.assertEqual(section.name, ".preinit_array")
         for _ in range(2):
-            self.assertEqual(align_executable_preinit_array(module, item, separate_crt=True), 1)
+            self.assertEqual(align_executable_preinit_array(module, item), 1)
             self.assertEqual(section.name, '.teapot_crt_preinit')
             self.assertEqual(module.aux_data['alignment'].data[block], 8)
 

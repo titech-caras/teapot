@@ -1,25 +1,18 @@
-#!/usr/bin/env python3
-"""Fail-closed ELF64 selected-DSO to ET_REL/ET_EXEC research prototype.
+"""Shared libraries as parts of one program: what the component driver inspects, refuses and changes before a rewrite.
 
-Run in an isolated container exposing only this script, the ELF inputs, the
-pinned toolchain, the explicitly selected external ELF dependencies and output.
-No source/original object/archive is accepted. Assembly is never text-filtered.
+The inputs are finished ELF files only: a non-PIE executable, the selected shared libraries and the external ones.
 """
-import argparse
 from collections import Counter
-from contextlib import contextmanager
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
@@ -29,7 +22,6 @@ from elftools.elf.relocation import RelocationSection
 from elftools.dwarf.callframe import FDE
 
 
-CONTRACT = 'teapot-selected-elf64-v3'
 AMBIGUOUS_POINTER_WARNING = (
     'WARNING: Allowing ambiguous data pointers without relocation evidence. '
     'These words may be integer data; relayout can corrupt them.')
@@ -120,25 +112,9 @@ def executable_export_link_flags(item):
         | set(item.get('external_interposition_exports', ())))]
 
 
-@contextmanager
-def pure_refusal(path):
-    """Keep explicitly invoked pure-policy failures in the structured refusal path."""
-    try:
-        yield
-    except ValueError as error:
-        reject('PURE_PROFILE_REFUSAL', path, str(error))
-
-
 def pure_cache_identity():
     from teapot.riscv_profile import PURE, PURE_ABI
     return dict(riscv_profile=PURE, riscv_abi=dict(PURE_ABI), riscv_codegen_policy='integer-objdump-v1')
-
-
-def check_pure_final(path, compiler):
-    from teapot.riscv_profile import objdump_for
-    from teapot.riscv_pure_link import check_pure_code
-    with pure_refusal(path):
-        return check_pure_code(path, objdump_for(compiler))
 
 
 def sha(path):
@@ -151,31 +127,6 @@ def sha(path):
 
 def dump(path, value):
     Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
-
-
-GTIRB_HEADER_SIZE = 8  # "GTIRB", two reserved bytes and the protobuf version (GTIRB's file format)
-
-
-def save_protobuf_ordered(ir, path):
-    """ir.save_protobuf, with each module's symbols in name order.
-
-    gtirb writes a module's symbols in the order of a set hashed by identity,
-    which changes from process to process, and the printer prints one block's
-    labels in file order. This script runs alone, so it cannot use Teapot's
-    teapot.utils.serialization.save_protobuf_ordered; it reorders the written
-    file with public gtirb only. Nothing but the order changes.
-    """
-    from gtirb.proto import IR_pb2
-
-    ir.save_protobuf(path)
-    data = Path(path).read_bytes()
-    message = IR_pb2.IR()
-    message.ParseFromString(data[GTIRB_HEADER_SIZE:])
-    for module in message.modules:
-        module.symbols.sort(key=lambda symbol: (
-            symbol.name, symbol.at_end, symbol.WhichOneof('optional_payload') or '',
-            symbol.value, symbol.referent_uuid, symbol.uuid))
-    Path(path).write_bytes(data[:GTIRB_HEADER_SIZE] + message.SerializeToString())
 
 
 def content_key(recipe):
@@ -204,78 +155,6 @@ def python_identity():
             str(p.relative_to(directory)): sha(p) for p in sorted(directory.rglob('*'))
             if p.is_file() and p.suffix in ('.py', '.so')})
     return {'version': sys.version, 'executable_sha256': sha(sys.executable), 'packages': packages}
-
-
-class ArtifactCache:
-    """Content-addressed *ordinary* recovered-IR/object cache; never Teapot output.
-
-    Manifests are local trusted metadata, not signatures against a malicious
-    writer. Accidental corruption, path escapes and symlinks fail closed. Entries
-    are installed atomically, never updated in place, and copies (not hardlinks)
-    are returned to preserve the cache against later output edits.
-    """
-    def __init__(self, root):
-        self.root = root
-        root.mkdir(parents=True, exist_ok=True)
-
-    def restore(self, stage, recipe, destination):
-        key = content_key(recipe)
-        entry = self.root / stage / key
-        if not entry.exists():
-            return False
-        try:
-            if entry.is_symlink():
-                raise ValueError('entry is a symlink')
-            manifest = json.loads((entry / 'manifest.json').read_text())
-            if manifest['recipe'] != recipe or manifest['key'] != key:
-                raise ValueError('recipe/key mismatch')
-            artifacts = entry / 'artifacts'
-            actual = {}
-            for path in artifacts.rglob('*'):
-                if path.is_symlink():
-                    raise ValueError('artifact is a symlink')
-                if path.is_file():
-                    actual[str(path.relative_to(artifacts))] = sha(path)
-            if actual != manifest['files']:
-                raise ValueError('artifact hash/file set mismatch')
-            for name in actual:
-                if Path(name).is_absolute() or '..' in Path(name).parts:
-                    raise ValueError('unsafe relative artifact name')
-            for name in actual:
-                source, target = artifacts / name, destination / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target)
-        except (ValueError, KeyError, OSError) as error:
-            reject('CACHE_INTEGRITY', entry, str(error))
-        return True
-
-    def store(self, stage, recipe, directory, names):
-        key = content_key(recipe)
-        parent = self.root / stage
-        parent.mkdir(parents=True, exist_ok=True)
-        entry = parent / key
-        if entry.exists():
-            # This run cannot overwrite an existing entry, even after failure.
-            return
-        staging = Path(tempfile.mkdtemp(prefix='pending-', dir=parent))
-        artifacts = staging / 'artifacts'
-        artifacts.mkdir()
-        for name in names:
-            source, destination = directory / name, artifacts / name
-            if source.is_dir():
-                shutil.copytree(source, destination)
-            else:
-                shutil.copy2(source, destination)
-        files = {str(p.relative_to(artifacts)): sha(p) for p in artifacts.rglob('*') if p.is_file()}
-        dump(staging / 'manifest.json', {'key': key, 'recipe': recipe, 'files': files})
-        try:
-            staging.rename(entry)
-        except OSError:
-            # Another writer may have committed the same content key. Leave
-            # this generated staging entry for inspection rather than deleting
-            # anything based on an unexpected filesystem state.
-            if not entry.exists():
-                raise
 
 
 def run(out, name, command):
@@ -919,7 +798,7 @@ class StartupImage:
                     (((word >> 3) & 7) << 1) | (((word >> 2) & 1) << 5)
         self.named(pc + signed(immediate, 12), name)
 
-    def rv_preinit(self, section, static, allow_call_pair=False):
+    def rv_preinit(self, section, static):
         # glibc's RV executable CRT initializes GP before dependency constructors
         # and again at _start. Retain this array and its real callback; dropping
         # it would change the process-wide GP contract for selected libraries.
@@ -942,9 +821,9 @@ class StartupImage:
                    'load_gp must initialize the linker-defined global pointer')
         self.word(target + 8, 0x8082, size=2)  # ret; no other callback effect.
         entry = self.elf['e_entry']
-        if allow_call_pair and self.read(entry, 4) & 0xfff == 0x97:
-            # The reconstructed `call` pseudo-instruction remains an exact
-            # AUIPC ra / JALR ra,ra pair when final relaxation is disabled.
+        if self.read(entry, 4) & 0xfff == 0x97:
+            # The CRT's call stays an exact AUIPC ra / JALR ra,ra pair when
+            # the program was linked without relaxation.
             # Validate both registers/opcodes and the actual call destination.
             upper = self.word(entry, 0x97, 0xfff)
             lower = self.word(entry + 4, 0x80e7, 0xfffff)
@@ -1038,22 +917,6 @@ class StartupImage:
         self.named(self.rv_pair(address + 34, 10, 3), '__dso_handle')
         self.rv_jal(address + 44, self.address('deregister_tm_clones'))
         self.word(address + 50, 0x00f48023)  # sb a5,0(s1), the same completed.0.
-
-
-def validate_linked_riscv_startup(elf, path):
-    """Recheck the actual GP initializer after reconstruction and final link."""
-    table = elf.get_section_by_name('.symtab')
-    if table is None:
-        reject('MISSING_LINKED_GP_METADATA', path, 'symbol table required')
-    static = [sym_record(symbol) for symbol in table.iter_symbols() if symbol.name]
-    # Retained --emit-relocs entries are already applied, as in inspect().
-    relocations = {relocation['r_offset']: relocation
-                   for section in elf.iter_sections() if isinstance(section, RelocationSection)
-                   if not (not section['sh_flags'] & 2 and
-                           elf.get_section(section['sh_link'])['sh_type'] == 'SHT_SYMTAB')
-                   for relocation in section.iter_relocations()}
-    image = StartupImage(elf, static, relocations, elf.get_section_by_name('.dynsym'), path)
-    image.rv_preinit(elf.get_section_by_name('.preinit_array'), static, allow_call_pair=True)
 
 
 def arm64_input_data_regions(elf, symbols):
@@ -1737,7 +1600,7 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                 reject('UNSUPPORTED_INTERPRETER', path, str(interpreters))
         if not symtab:
             reject('STRIPPED_STARTUP_CONTRACT', path,
-                   'prototype requires symbol-table evidence for startup/unwind ownership')
+                   'the symbol table is needed to find the start code and the owners of unwind entries')
         if role == 'executable' and not any(s['name'] == '_start' and s['address'] == elf['e_entry']
                                             and isinstance(s['section'], int) for s in static):
             reject('NONSTANDARD_ENTRY_POINT', path, 'e_entry must match the preserved _start')
@@ -1949,10 +1812,7 @@ def inspect(path, role, resolve_selected_versions=False, preserve_selected_lifec
                 reject('CUSTOM_DT_INIT_OR_FINI', path, 'RV64 startup contract has no init/fini code section')
             if rv_executable:
                 StartupImage(elf, static, relocations, dynsym, path).rv_preinit(
-                    elf.get_section_by_name('.preinit_array'), static, allow_call_pair=True)
-                # Unrelaxed original executables use the same exact AUIPC/JALR
-                # CRT call already validated after reconstruction. Its register
-                # operands and actual load_gp target must still match.
+                    elf.get_section_by_name('.preinit_array'), static)
                 result['preinit_contract'] = 'retained single CRT load_gp; validated _start initialization'
         elif role in ('selected', 'executable'):
             validate_x64_init_fini(init, fini, relocations, dynsym, path)
@@ -2815,21 +2675,6 @@ def bind_executable_interpositions(module, item):
                     expression.offset, target, expression.attributes)
 
 
-def external_load_order(executable, selected, external):
-    """Retain the original breadth-first ELF dependency lookup scope."""
-    providers = {item['soname']: item for item in selected + external}
-    pending, seen, result = list(executable['needed']), set(), []
-    for name in pending:
-        if name in seen:
-            continue
-        seen.add(name)
-        provider = providers[name]
-        if provider['role'] == 'external':
-            result.append(provider)
-        pending.extend(provider['needed'])
-    return result
-
-
 def build_lifecycle_dispatcher(args, main_object, objects, initialization_order):
     """A normal ET_REL adapter, linked into the executable before rewriting."""
     descriptors = [json.loads((obj.parent / 'lifecycle.json').read_text()) for obj in objects]
@@ -2890,41 +2735,7 @@ def build_library_tls_adapter(args, selected):
     return obj
 
 
-def preserve_executable_data_blocks(module):
-    """Carry recovered in-text data boundaries through the ordinary ELF link.
-
-    A later fresh lift must not invent instructions in bytes already recovered
-    as data. A .byte directive alone carries no such information in an ELF;
-    local sized OBJECT symbols do. This changes metadata, not bytes or linkage.
-    Keep each block separate so alignment between blocks cannot inflate a size.
-    """
-    info = module.aux_data['elfSymbolInfo'].data
-    names = {s.name for s in module.symbols}
-    evidence = []
-    for section in sorted(module.sections, key=lambda s: (s.address or 0, s.name)):
-        if gtirb.Section.Flag.Executable not in section.flags:
-            continue
-        for block in sorted(section.data_blocks, key=lambda b: (b.address or 0, b.size)):
-            if not block.size:
-                continue
-            if block.address is None or any(module.code_blocks_on(
-                    range(block.address, block.address + block.size))):
-                reject('AMBIGUOUS_RECOVERED_DATA', module.name,
-                       'in-text data has no address or overlaps code')
-            name = '__teapot_recovered_data_{:x}'.format(block.address)
-            suffix = 0
-            while name in names:
-                suffix += 1
-                name = '__teapot_recovered_data_{:x}_{}'.format(block.address, suffix)
-            names.add(name)
-            symbol = gtirb.Symbol(name, payload=block, module=module)
-            info[symbol] = (block.size, 'OBJECT', 'LOCAL', 'DEFAULT', 0)
-            evidence.append({'name': name, 'address': block.address, 'size': block.size,
-                             'section': section.name})
-    return evidence
-
-
-def align_executable_preinit_array(module, item, *, separate_crt=False):
+def align_executable_preinit_array(module, item):
     """Print the retained RV CRT preinit pointer naturally aligned.
 
     rv_preinit accepts a crt1.o whose .preinit_array declares alignment 1, and
@@ -2944,383 +2755,5 @@ def align_executable_preinit_array(module, item, *, separate_crt=False):
     # Its input ELF was already checked as the single CRT load_gp pointer.
     # Give it a distinct input section so final linking can keep GP first,
     # followed by runtime shadow setup and then ASan, regardless of link order.
-    if separate_crt:
-        blocks[0].section.name = '.teapot_crt_preinit'
+    blocks[0].section.name = '.teapot_crt_preinit'
     return 1
-
-
-def ordinary_object_recipe(item, context, priority=None):
-    """Describe reconstruction inputs, not unrelated final executable bytes.
-
-    Every invocation still validates its complete ELF binding closure before
-    looking up an object. An ordinary selected-library object is reconstructed
-    only from that library's ELF, the tools and startup placement: it contains
-    symbolic references, not caller-resolved code or instrumentation plans.
-    Retain dependency contents/order and initialization order conservatively.
-    This exemption does NOT apply to resolved instrumented-object caches.
-    """
-    context = dict(context)
-    context.setdefault('allow_runtime_symbol_lookup', False)
-    if type(context['allow_runtime_symbol_lookup']) is not bool or \
-            context['allow_runtime_symbol_lookup'] is not item.get('allow_runtime_symbol_lookup', False):
-        reject('RUNTIME_SYMBOL_LOOKUP', item['path'], 'request/ordinary cache policy mismatch or missing policy')
-    if type(context.get('allow_ambiguous_data_pointers')) is not bool:
-        reject('FRONTEND_POLICY', item['path'], 'ordinary cache context needs an explicit boolean policy')
-    if item['role'] == 'selected':
-        context.pop('executable', None)
-    if item.get('riscv_profile') == 'lp64-pure':
-        context.update(pure_cache_identity())
-    return {'format': 3, 'stage': 'ordinary-et-rel', 'context': context,
-            'input_sha256': item['sha256'], 'role': item['role'],
-            'executable_interpositions': sorted(item.get('executable_interpositions', ())),
-            'executable_weak_callbacks': sorted(item.get('executable_weak_callbacks', ())),
-            'module_basename': Path(item['path']).name, 'array_priority': priority,
-            'printing_policy': 'complete', 'shared': False}
-
-
-def recovered_ir_recipe(item, args):
-    recipe = {'format': 2, 'stage': 'recovered-ir', 'frontend': args.tool_identities['ddisasm'],
-              'input_sha256': item['sha256'], 'module_basename': Path(item['path']).name,
-              'frontend_source_provenance': args.source_provenance_data, 'jobs': args.jobs,
-              'allow_runtime_symbol_lookup': item.get('allow_runtime_symbol_lookup', False),
-              'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers}
-    if item.get('riscv_profile') == 'lp64-pure':
-        recipe.update(pure_cache_identity())
-    return recipe
-
-
-def reconstruct(item, args, out, index=0, priority=None):
-    require_callback_closure(item)
-    directory = out / ('executable' if item['role'] == 'executable' else 'selected-{:03d}'.format(index))
-    directory.mkdir()
-    object_recipe = ordinary_object_recipe(item, args.cache_context, priority)
-    lift_recipe = recovered_ir_recipe(item, args)
-    if args.cache_context['allow_runtime_symbol_lookup'] is not args.allow_runtime_symbol_lookup:
-        reject('RUNTIME_SYMBOL_LOOKUP', item['path'], 'request/cache policy mismatch')
-    if args.cache_context['allow_ambiguous_data_pointers'] is not args.allow_ambiguous_data_pointers:
-        reject('FRONTEND_POLICY', item['path'], 'request/cache policy mismatch')
-    if args.cache and args.cache.restore('objects', object_recipe, directory):
-        ir = gtirb.IR.load_protobuf(directory / 'lift.gtirb')
-        if len(ir.modules) != 1:
-            reject('MULTIMODULE_INPUT', item['path'], 'one module per ELF required')
-        validate_frontend_diagnostics(ir.modules[0], item,
-                                      (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
-        dump(directory / 'cache.json', {'object': 'hit', 'object_key': content_key(object_recipe),
-            'lift_key': content_key(lift_recipe), 'lift': 'included-in-object-hit', 'instrumented': False,
-            'allow_runtime_symbol_lookup': item.get('allow_runtime_symbol_lookup', False),
-            'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers})
-        return directory / 'reconstructed.o'
-    irpath = directory / 'lift.gtirb'
-    lift_hit = args.cache is not None and args.cache.restore('ir', lift_recipe, directory)
-    if not lift_hit:
-        run(directory, 'lift', frontend_argv(args, item, irpath))
-    ir = gtirb.IR.load_protobuf(irpath)
-    if len(ir.modules) != 1:
-        reject('MULTIMODULE_INPUT', item['path'], 'one module per ELF required')
-    module = ir.modules[0]
-    validate_copy_forwarding(module, item)
-    # This standalone converter reconstructs uninstrumented ELF only. It does
-    # not own the adaptive RV assembler-option preparation stage; refuse an
-    # already-instrumented input rather than silently dropping that contract.
-    if ("teapotFaultRiscAssemblyScopes" in module.aux_data or
-            any(symbol.name.startswith("__teapot_fault_rv_scope_") for symbol in module.symbols)):
-        reject('INSTRUMENTED_RV_FAULT_INPUT', item['path'],
-               'use the component rewrite driver or teapot.fault_risc_assembly with matching instrumented IR')
-    validate_frontend_diagnostics(module, item,
-                                  (directory / "lift/stderr").read_text(), args.allow_ambiguous_data_pointers)
-    dump(directory / 'cfi-lsda-bindings.json', resolve_arm64_lsda_references(module, item))
-    cfi = module.aux_data.get('cfiDirectives')
-    starts = set()
-    if cfi:
-        for offset, directives in cfi.data.items():
-            if any(d[0] == '.cfi_startproc' for d in directives):
-                starts.add(offset.element_id.address + offset.displacement)
-    for fde in item['application_fdes']:
-        if fde['start'] not in starts:
-            reject('UNRECOVERED_UNWIND_RANGE', item['path'], hex(fde['start']))
-    liveness = module.aux_data.get('liveRegisterSets')
-    if liveness is None or 'liveRegisterNames' not in module.aux_data:
-        reject('MISSING_FRONTEND_LIVENESS', item['path'], 'fresh frontend tables required')
-    if args.cache and not lift_hit:
-        args.cache.store('ir', lift_recipe, directory,
-                         ['lift.gtirb', 'lift'])
-    summary = {'isa': str(module.isa), 'code_blocks': len(list(module.code_blocks)),
-               'data_blocks': len(list(module.data_blocks)),
-               'live_register_entries': len(liveness.data), 'cfi_starts': len(starts),
-               'application_fdes_checked': len(item['application_fdes']),
-               'allow_runtime_symbol_lookup': item.get('allow_runtime_symbol_lookup', False),
-               'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers}
-    dump(directory / 'ir-summary.json', summary)
-    print_ir = irpath
-    if item['role'] == 'selected':
-        localize_private_library_definitions(module, item)
-        bind_executable_interpositions(module, item)
-        library_tls = rewrite_library_tls(module, item)
-        if library_tls:
-            dump(directory / 'library-tls.json', library_tls)
-    preinit_aligned = align_executable_preinit_array(module, item)
-    data_metadata = preserve_executable_data_blocks(module)
-    dump(directory / 'recovered-data-metadata.json', data_metadata)
-    version_bindings = (resolve_selected_symbol_versions(module, item, args.selected_sonames)
-                        if args.resolve_selected_versions else [])
-    dump(directory / 'selected-version-bindings.json', version_bindings)
-    if args.preserve_selected_lifecycle:
-        lifecycle = preserve_selected_lifecycle(module, item, priority)
-        dump(directory / 'lifecycle.json', lifecycle)
-    elif item['role'] == 'selected':
-        # Keep library CRT callback bodies and their per-DSO __dso_handle.
-        # Only the byte-validated, inert DT_INIT/DT_FINI stubs are excluded.
-        # Array section priorities respect selected dependency startup order;
-        # fini arrays are traversed in reverse by the process startup code.
-        for section in module.sections:
-            if section.name in ('.init_array', '.fini_array'):
-                section.name += '.{:05d}'.format(priority)
-        module.aux_data.pop('elfDynamicInit', None)
-        module.aux_data.pop('elfDynamicFini', None)
-    if (item['role'] == 'selected' or version_bindings or args.preserve_selected_lifecycle or data_metadata
-            or preinit_aligned):
-        print_ir = directory / 'relocatable.gtirb'
-        save_protobuf_ordered(ir, print_ir)
-    assembly = directory / 'reconstructed.S'
-    print_command = [args.pprinter, '--ir', print_ir, '--asm', assembly,
-                     '--policy', 'complete', '--shared', 'no']
-    if item['role'] == 'selected' and not args.preserve_selected_lifecycle:
-        print_command += ['--skip-section', '.init', '.fini']
-    run(directory, 'print', print_command)
-    # No replacement/stripping of GOT, PLT, .symver or CFI assembly is allowed.
-    obj = directory / 'reconstructed.o'
-    run(directory, 'assemble', [args.cc, '-c', '-o', obj, assembly])
-    with obj.open('rb') as stream:
-        elf = ELFFile(stream)
-        if elf['e_type'] != 'ET_REL' or elf['e_machine'] != item['machine']:
-            raise RuntimeError('assembler did not create expected ET_REL')
-        if item['machine'] == 'EM_RISCV':
-            if item.get('riscv_profile') == 'lp64-pure':
-                from teapot.riscv_profile import validate_flags
-                try:
-                    validate_flags(elf['e_flags'], 'lp64-pure')
-                except ValueError as error:
-                    reject('ASSEMBLED_ABI_MISMATCH', item['path'], str(error))
-            elif elf['e_flags'] & 6 != 4 or elf['e_flags'] & ~5:
-                reject('ASSEMBLED_ABI_MISMATCH', item['path'], 'RV64 object must retain LP64D ABI')
-        table = elf.get_section_by_name('.symtab')
-        emitted = {s.name: s for s in table.iter_symbols() if s['st_shndx'] != 'SHN_UNDEF'}
-        for symbol in item['symbols']:
-            if (symbol['section'] == 'SHN_UNDEF' or symbol['binding'] == 'STB_LOCAL' or
-                    version_node_symbol(item, symbol) or
-                    any(symbol == copy['symbol'] for copy in item.get('copy_relocations', ())) or
-                    symbol['name'] in item.get('executable_interpositions', ())):
-                continue
-            expected = reconstructed_symbol_name(symbol, item)
-            if expected not in emitted:
-                reject('MISSING_RECONSTRUCTED_EXPORT', item['path'], expected)
-        reconstructed_fdes = sum(isinstance(e, FDE) for e in eh_cfi_entries(elf, obj))
-        if reconstructed_fdes < len(item['application_fdes']):
-            reject('MISSING_RECONSTRUCTED_UNWIND', item['path'], str(reconstructed_fdes))
-        summary.update({'elf_type': elf['e_type'], 'object_sha256': sha(obj),
-                        'reconstructed_fdes': reconstructed_fdes,
-                        'assembly_sha256': sha(assembly), 'ir_sha256': sha(irpath)})
-    dump(directory / 'object-summary.json', summary)
-    if args.cache:
-        args.cache.store('objects', object_recipe, directory,
-                         [p.name for p in directory.iterdir()])
-    dump(directory / 'cache.json', {'object': 'miss' if args.cache else 'disabled',
-        'object_key': content_key(object_recipe), 'lift_key': content_key(lift_recipe),
-        'lift': 'hit' if lift_hit else ('miss' if args.cache else 'disabled'), 'instrumented': False,
-        'allow_runtime_symbol_lookup': item.get('allow_runtime_symbol_lookup', False),
-        'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers})
-    return obj
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--executable', required=True, type=Path)
-    parser.add_argument('--riscv-profile', choices=('lp64d', 'lp64-pure'), default='lp64d')
-    parser.add_argument('--select', action='append', default=[], type=Path)
-    parser.add_argument('--external', action='append', default=[], type=Path)
-    parser.add_argument('--out', required=True, type=Path)
-    parser.add_argument('--ddisasm', required=True)
-    parser.add_argument('--pprinter', required=True)
-    parser.add_argument('--cc', default='gcc')
-    parser.add_argument('--ar', default='ar')
-    parser.add_argument('--linker', default='ld',
-                        help='linker command, shlex parsed without a shell')
-    parser.add_argument('--cache-dir', type=Path,
-                        help='cache ordinary recovered IR/ET_REL, never instrumentation')
-    parser.add_argument('--resolve-selected-versions', action='store_true',
-                        help='preserve and resolve selected-library ELF symbol versions at final link')
-    parser.add_argument('--preserve-selected-lifecycle', action='store_true',
-                        help='retain custom selected init/fini code, callback arrays and exit registration')
-    parser.add_argument('--preserve-nonlocal-jumps', action='store_true',
-                        help='retain ordinary libc setjmp/longjmp calls and saved continuations')
-    parser.add_argument('--preserve-weak-imports', action='store_true',
-                        help='retain undefined weak bindings and the pinned original external lookup scope')
-    parser.add_argument('--allow-executable-weak-callbacks', action='store_true', default=False,
-                        help='explicitly retain executable-defined weak function callbacks after full binding-closure validation')
-    parser.add_argument('--allow-runtime-symbol-lookup', action='store_true', default=False,
-                        help='allow executable/selected-DSO loader imports; dynamically loaded code stays uninstrumented')
-    parser.add_argument('--relocation-complete-data', action='store_true', default=False,
-                        help='assert all movable data pointers carry retained relocations; excludes literal-address pointers and stripped inputs')
-    parser.add_argument('--allow-ambiguous-data-pointers', action='store_true', default=False,
-                        help='explicitly allow unproven heuristic data-pointer guesses; warn and retain diagnostics')
-    parser.add_argument('--source-provenance', default='{}',
-                        help='JSON source revisions/patch hashes captured by the trusted launcher')
-    parser.add_argument('--jobs', type=int, default=4)
-    args = parser.parse_args()
-    if not 1 <= args.jobs <= 8:
-        parser.error('--jobs must be 1..8')
-    args.out.mkdir(parents=True, exist_ok=False)
-    if 'TEAPOT_CONTAINER_ARGV' in os.environ:
-        dump(args.out / 'container.command.json', json.loads(os.environ['TEAPOT_CONTAINER_ARGV']))
-    try:
-        executable = inspect(args.executable, 'executable', args.resolve_selected_versions,
-                             args.preserve_selected_lifecycle, args.preserve_nonlocal_jumps,
-                             args.preserve_weak_imports, riscv_profile=args.riscv_profile,
-                             allow_executable_weak_callbacks=args.allow_executable_weak_callbacks,
-                             allow_runtime_symbol_lookup=args.allow_runtime_symbol_lookup)
-        architecture = ARCHITECTURES[executable['machine']]
-        if args.riscv_profile == 'lp64-pure':
-            from teapot.riscv_profile import INTERPRETERS, validate_compiler
-            architecture = dict(architecture, interpreter=INTERPRETERS[args.riscv_profile])
-            with pure_refusal(args.cc):
-                dump(args.out / 'riscv-compiler.json', validate_compiler(args.cc))
-        selected = [inspect(path, 'selected', args.resolve_selected_versions,
-                            args.preserve_selected_lifecycle, args.preserve_nonlocal_jumps,
-                            args.preserve_weak_imports, riscv_profile=args.riscv_profile,
-                            allow_executable_weak_callbacks=args.allow_executable_weak_callbacks,
-                            executable_weak_callbacks=executable['executable_weak_callbacks'],
-                            allow_runtime_symbol_lookup=args.allow_runtime_symbol_lookup) for path in args.select]
-        args.selected_sonames = {item['soname'] for item in selected}
-        external = [inspect(path, 'external', riscv_profile=args.riscv_profile) for path in args.external]
-        initialization_order = validate_closure(executable, selected, external)
-        linked_external = external_load_order(executable, selected, external) if args.preserve_weak_imports else external
-        args.source_provenance_data = json.loads(args.source_provenance)
-        args.tool_identities = {name: native_tool_identity(getattr(args, name))
-                                for name in ('ddisasm', 'pprinter', 'cc', 'ar')}
-        args.tool_identities['as'] = native_tool_identity(subprocess.check_output(
-            [args.cc, '-print-prog-name=as'], text=True).strip())
-        args.tool_identities['cc1'] = native_tool_identity(subprocess.check_output(
-            [args.cc, '-print-prog-name=cc1'], text=True).strip())
-        args.tool_identities['linker_arguments'] = shlex.split(args.linker)
-        args.tool_identities['linker_files'] = {token: sha(token) for token in shlex.split(args.linker)
-                                               if Path(token).is_file()}
-        args.cache_context = {'contract': CONTRACT, 'converter_sha256': sha(__file__),
-            'machine': executable['machine'],
-            'architecture': {key: sorted(value) if isinstance(value, set) else value
-                             for key, value in architecture.items()},
-            'tools': args.tool_identities, 'python': python_identity(),
-            'source_provenance': args.source_provenance_data,
-            'resolve_selected_versions': args.resolve_selected_versions,
-            'preserve_selected_lifecycle': args.preserve_selected_lifecycle,
-            'preserve_nonlocal_jumps': args.preserve_nonlocal_jumps,
-            'preserve_weak_imports': args.preserve_weak_imports,
-            'allow_executable_weak_callbacks': args.allow_executable_weak_callbacks,
-            'allow_runtime_symbol_lookup': args.allow_runtime_symbol_lookup,
-            'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers,
-            "relocation_complete_data": getattr(args, "relocation_complete_data", False),
-            'executable': executable['sha256'],
-            'selected_order': [(i['soname'], i['sha256']) for i in selected],
-            'external_order': [(i['soname'], i['sha256']) for i in external],
-            'initialization_order': initialization_order,
-            'instrumentation': None, 'runtime_layout': None}
-        if args.riscv_profile == 'lp64-pure':
-            args.cache_context.update(pure_cache_identity())
-        # JSON canonicalization removes tuple/list distinctions on later cache reads.
-        args.cache_context = json.loads(json.dumps(args.cache_context))
-        args.cache = ArtifactCache(args.cache_dir) if args.cache_dir else None
-        manifest = {'contract': CONTRACT, 'script_sha256': sha(__file__),
-                    'allow_runtime_symbol_lookup': args.allow_runtime_symbol_lookup,
-                    'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers,
-                    "relocation_complete_data": getattr(args, "relocation_complete_data", False),
-                    'executable': executable, 'selected': selected, 'external': external,
-                    'selected_dependency_order': [item['soname'] for item in selected],
-                    'selected_initialization_order': initialization_order,
-                    'linked_external_order': [item['soname'] for item in linked_external],
-                    'tools': args.tool_identities, 'cache_context': args.cache_context,
-                    'assumptions': ['single thread', 'no LD_PRELOAD/LD_AUDIT/interposers',
-                                    ('runtime lookup uses libc; loaded modules are uninstrumented; '
-                                     'merged selected definitions need not be discoverable'
-                                     if args.allow_runtime_symbol_lookup else 'no alternate runtime symbol lookup'),
-                                    'validated ' + architecture['name'] + ' glibc process startup',
-                                    'no hot-swapped dependency providers'],
-                    'instrumentation': 'none; ordinary reconstruction only'}
-        dump(args.out / 'manifest.json', manifest)
-        main_object = reconstruct(executable, args, args.out)
-        objects = [reconstruct(item, args, args.out, index,
-                               100 + initialization_order.index(item['soname']))
-                   for index, item in enumerate(selected)]
-        lifecycle_objects = ([build_lifecycle_dispatcher(args, main_object, objects, initialization_order)]
-                             if args.preserve_selected_lifecycle else [])
-        lifecycle_objects += [obj for obj in [build_library_tls_adapter(args, selected)] if obj]
-        archive = args.out / 'selected.a'
-        # Distinct member filenames avoid ar silently replacing same-basename
-        # members. This archive contains only newly reconstructed ET_REL bytes.
-        members = []
-        for index, obj in enumerate(objects):
-            member = args.out / ('selected-{:03d}.o'.format(index))
-            member.write_bytes(obj.read_bytes())
-            members.append(member)
-        run(args.out, 'archive', [args.ar, 'rcsD', archive] + members)
-        run(args.out, 'archive-members', [args.ar, 't', archive])
-        output = args.out / 'monolith'
-        # The input CRT's .option norelax is not represented by instruction
-        # bytes. Without this, the linker may turn load_gp's AUIPC/ADDI pair
-        # into mv gp,gp, assuming the very GP value this code must initialize.
-        link_policy = ['--no-relax'] if executable['machine'] == 'EM_RISCV' else []
-        link_policy += executable_export_link_flags(executable)
-        if args.riscv_profile == 'lp64-pure':
-            link_policy += ['-z', 'separate-code']
-        run(args.out, 'link', shlex.split(args.linker) + link_policy + [
-            '-m', architecture['emulation'], '--dynamic-linker', architecture['interpreter'],
-            '--eh-frame-hdr', '--build-id=sha1', '--emit-relocs', '-z', 'noexecstack',
-            '-Map=' + str(args.out / 'link.map'), '-o', output, main_object, *lifecycle_objects,
-            '--whole-archive', archive, '--no-whole-archive',
-            '--no-as-needed' if args.preserve_weak_imports else '--as-needed']
-            + [item['path'] for item in linked_external])
-        with output.open('rb') as stream:
-            elf = ELFFile(stream)
-            if elf['e_type'] != 'ET_EXEC' or elf['e_machine'] != executable['machine']:
-                raise RuntimeError('output is not the expected architecture/non-PIE ET_EXEC')
-            validate_linked_copies(elf, executable, external, selected)
-            from tools.sharedlib.validate_linked import validate_linked_merged_copies, validate_linked_version_namesakes
-            validate_linked_merged_copies(elf, executable, selected)
-            validate_linked_version_namesakes(elf, executable, selected)
-            validate_linked_executable_exports(elf, executable)
-            if executable['machine'] == 'EM_RISCV':
-                validate_linked_riscv_startup(elf, output)
-        if args.riscv_profile == 'lp64-pure':
-            check_pure_final(output, args.cc)
-        with output.open('rb') as stream:
-            elf = ELFFile(stream)
-            needed = [t.needed for t in elf.get_section_by_name('.dynamic').iter_tags()
-                      if t.entry.d_tag == 'DT_NEEDED']
-            selected_names = {item['soname'] for item in selected}
-            if selected_names.intersection(needed):
-                raise RuntimeError('selected library still dynamically needed')
-            table = elf.get_section_by_name('.symtab')
-            defined = {s.name for s in table.iter_symbols()
-                       if isinstance(s['st_shndx'], int)}
-            for item in selected:
-                for symbol in item['symbols']:
-                    if symbol['section'] != 'SHN_UNDEF' and not version_node_symbol(item, symbol):
-                        expected = reconstructed_symbol_name(symbol, item)
-                        if expected not in defined:
-                            raise RuntimeError('missing selected body/data: ' + expected)
-            dump(args.out / 'result.json', {'status': 'ordinary_link_ready_not_yet_behavior_verified',
-                'allow_runtime_symbol_lookup': args.allow_runtime_symbol_lookup,
-                'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers,
-                "relocation_complete_data": getattr(args, "relocation_complete_data", False),
-                'elf_type': elf['e_type'], 'needed': needed,
-                'monolith_sha256': sha(output), 'archive_sha256': sha(archive),
-                'archive_members': [{'name': p.name, 'sha256': sha(p), 'type': 'ET_REL'} for p in members]})
-    except Unsupported as error:
-        dump(args.out / 'rejection.json', {'status': 'unsupported', 'reason': str(error),
-                                         'allow_runtime_symbol_lookup': args.allow_runtime_symbol_lookup,
-                                         'allow_ambiguous_data_pointers': args.allow_ambiguous_data_pointers})
-        print(str(error), file=sys.stderr)
-        return 2
-    return 0
-
-
-if __name__ == '__main__':
-    sys.exit(main())

@@ -11,18 +11,6 @@ from tools.sharedlib import convert as converter
 
 
 class SelectedLinkScopeTests(unittest.TestCase):
-    def test_external_scope_is_breadth_first_and_excludes_unused_providers(self):
-        def provider(name, role, needed=()):
-            return {'soname': name, 'role': role, 'needed': list(needed)}
-        selected = [provider('selected', 'selected', ('deep', 'first'))]
-        external = [provider('unused', 'external'),
-                    provider('deep', 'external', ('first',)),
-                    provider('second', 'external', ('deep',)),
-                    provider('first', 'external', ('second',))]
-        result = converter.external_load_order(
-            {'needed': ['selected', 'first', 'second']}, selected, external)
-        self.assertEqual([item['soname'] for item in result], ['first', 'second', 'deep'])
-
     def test_inferred_private_definitions_do_not_export_or_change_weak_imports(self):
         module = gtirb.Module(name='lib', isa=gtirb.Module.ISA.X64,
                               file_format=gtirb.Module.FileFormat.ELF)

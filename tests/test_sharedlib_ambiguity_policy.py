@@ -1,4 +1,4 @@
-"""Explicit N52 opt-in, diagnostic retention and all three cache boundaries."""
+"""--allow-ambiguous-data-pointers: which warnings it accepts, and that it separates cache entries."""
 import json
 from pathlib import Path
 import subprocess
@@ -28,9 +28,7 @@ def item(role='executable'):
 
 def args(policy, cache=None):
     return SimpleNamespace(allow_runtime_symbol_lookup=False, allow_ambiguous_data_pointers=policy, ddisasm='ddisasm', jobs=1,
-                           cache=cache, cache_context={'allow_ambiguous_data_pointers': policy, 'allow_runtime_symbol_lookup': False},
-                           tool_identities={'ddisasm': {'sha256': 'frontend'}},
-                           source_provenance_data={}, preserve_selected_lifecycle=False)
+                           cache=cache, preserve_selected_lifecycle=False)
 
 
 class AmbiguityDiagnosticTests(unittest.TestCase):
@@ -124,12 +122,8 @@ class AmbiguityDiagnosticTests(unittest.TestCase):
 
 
 class AmbiguityCacheTests(unittest.TestCase):
-    def test_all_three_layers_separate_policies(self):
+    def test_policies_have_separate_entries(self):
         source = item('selected')
-        self.assertNotEqual(converter.content_key(converter.recovered_ir_recipe(source, args(False))),
-                            converter.content_key(converter.recovered_ir_recipe(source, args(True))))
-        self.assertNotEqual(converter.content_key(converter.ordinary_object_recipe(source, args(False).cache_context)),
-                            converter.content_key(converter.ordinary_object_recipe(source, args(True).cache_context)))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             keys = []
@@ -152,33 +146,6 @@ class AmbiguityCacheTests(unittest.TestCase):
                     self.assertIs(warm['allow_ambiguous_data_pointers'], policy)
             self.assertNotEqual(*keys)
 
-    def populate_object(self, root, policy):
-        source = item()
-        cache = converter.ArtifactCache(root / 'cache')
-        request = args(policy, cache)
-        artifacts = root / 'artifacts'
-        artifacts.mkdir()
-        lift_record(artifacts, source, policy, WARNING if policy else '')
-        (artifacts / 'reconstructed.o').write_bytes(b'ordinary object fixture')
-        recipe = converter.ordinary_object_recipe(source, request.cache_context)
-        cache.store('objects', recipe, artifacts, [path.name for path in artifacts.iterdir()])
-        return source, request, recipe
-
-    def populate_ir(self, root, policy):
-        source = item()
-        request = args(policy, converter.ArtifactCache(root / 'cache'))
-        artifacts = root / 'artifacts'
-        artifacts.mkdir()
-        module = gtirb.Module(name='fixture', isa=gtirb.Module.ISA.X64,
-                              file_format=gtirb.Module.FileFormat.ELF)
-        module.aux_data['liveRegisterSets'] = gtirb.AuxData({}, 'mapping<Offset,uint64_t>')
-        module.aux_data['liveRegisterNames'] = gtirb.AuxData([], 'sequence<string>')
-        module.aux_data['elfSymbolInfo'] = gtirb.AuxData(
-            {}, 'mapping<UUID,tuple<uint64_t,string,string,string,uint64_t>>')
-        lift_record(artifacts, source, policy, WARNING if policy else '', module)
-        recipe = converter.recovered_ir_recipe(source, request)
-        request.cache.store('ir', recipe, artifacts, [path.name for path in artifacts.iterdir()])
-        return source, request, recipe
 
 if __name__ == '__main__':
     unittest.main()
