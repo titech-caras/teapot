@@ -38,7 +38,7 @@ qemu-aarch64-mte -cpu max -R 0x40000000000 -s 33554432 -L /opt/aarch64-mte-sysro
     -E GLIBC_TUNABLES=glibc.mem.tagging=1 ./demo.inst input
 ```
 
-`transfer_audit` checks the jumps of the linked program and then removes the relocations that it needed; run it for every AArch64 program before the first start. The tags are random: a read that lands in another allocation is missed if both have the same tag, in about 1 of 15 cases. Return addresses are not marked in this mode, because a tag covers 16 bytes. The heap addresses in reports carry the tag in their upper bits.
+If the rewritten program has more than 128 MB of code, add `-mno-fix-cortex-a53-843419` to the link command. `transfer_audit` checks the jumps of the linked program and then removes the relocations that it needed; run it for every AArch64 program before the first start. The tags are random: a read that lands in another allocation is missed if both have the same tag, in about 1 of 15 cases. Return addresses are not marked in this mode, because a tag covers 16 bytes. The heap addresses in reports carry the tag in their upper bits.
 
 ## AArch64 without memory tags
 

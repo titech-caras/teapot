@@ -66,6 +66,10 @@ An upstream `gtirb-pprinter` is in use. Take the version from the Dockerfile and
 
 **`Warning: segment override on 'lea' is ineffectual`** is harmless.
 
+**`relocation R_AARCH64_JUMP26 out of range` from `ld.lld`**
+
+The program has more than 128 MB of code after the rewrite. Add `-mno-fix-cortex-a53-843419`: the compiler driver asks the linker for a repair of an old CPU erratum, whose jumps do not reach that far.
+
 ## Running
 
 **`Map address … failed: Address already in use` or `File exists`**
