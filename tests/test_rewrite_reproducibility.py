@@ -20,8 +20,10 @@ from teapot.passes.text.dift.aarch64 import AArch64TextDiftPropagationLLVMPass
 from teapot.passes.text.dift.riscv64 import RISCV64TextDiftPropagationLLVMPass
 from teapot.passes.text.dift.x64 import X64TextDiftPropagationLLVMPass
 from teapot.pipeline import TeapotPipeline
+from teapot.runtime_contract import capability_bits
 from test_live_register_preservation import make_module
 from runtime_contract_support import fixture_contract, fixture_contract_path, fixture_layout
+from test_runtime_contract import edited_contract
 
 
 VARIANTS = (
@@ -130,47 +132,58 @@ class RewriteReproducibilityTests(unittest.TestCase):
                         self.assertEqual(outputs[0], outputs[1])
                         self.assertEqual(outputs[0], outputs[2])
 
-    @unittest.skipUnless(all(shutil.which(tool) for tool in ("gcc", "ddisasm", "gtirb-pprinter")),
-                         "gcc, ddisasm and gtirb-pprinter are required")
-    def test_lifted_rewrite_prints_the_same_assembly_across_heap_layouts(self):
-        # Sets of GTIRB nodes hash by identity and iterate in heap-address
-        # order, which ASLR moves between processes even under one hash seed.
-        # Allocating nodes before the rewrite moves them deterministically.
-        # The printed assembly must not change: section order and alignment
-        # (layout), coverage indices and trampoline order (block visits),
-        # copies' label names (their UUIDs), alias label order (symbols) and
-        # the labels of relaxed jrcxz branches. The runtime is the one built
-        # for a fuzzer, so that the rewrite numbers coverage guards.
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "probe.c").write_text(LIFTED_PROBE)
-            for command in (["gcc", "-O1", "-fno-pie", "-no-pie", "-nostdlib", "-fno-stack-protector",
-                             "-Wl,-e,main", "probe.c", "-o", "probe"],
-                            ["ddisasm", "probe", "--ir", "lift.gtirb", "-j", "1"]):
-                result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=300)
-                self.assertEqual(result.returncode, 0, f"{command}\n{result.stdout}\n{result.stderr}")
-            printed = []
-            for index, (nodes, seed) in enumerate(((0, 0), (997, 0), (3001, 42))):
-                commands = (
-                    [sys.executable, "-B", "-c", HEAP_SHIFTED_REWRITE, str(nodes), "lift.gtirb",
-                     f"out{index}.gtirb", "--runtime-contract", str(fixture_contract_path("x64-coverage"))],
-                    ["gtirb-pprinter", "--ir", f"out{index}.gtirb", "--asm", f"out{index}.S",
-                     "--policy", "complete", "--shared", "no"])
-                for command in commands:
+    def test_the_command_line_writes_the_same_bytes_in_every_process(self):
+        # Heap addresses and string hashes differ between processes. Allocating
+        # nodes before the rewrite moves the heap on purpose, so that the test
+        # does not depend on ASLR. The rewritten file and the assembly must not
+        # change: section order and alignment, coverage indices, trampolines,
+        # the names of copies, labels and fault windows, and alias labels.
+        for name, (compiler, manifest, options, printed) in LIFTED_CASES.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                if not all(shutil.which(tool) for tool in (compiler, "ddisasm", "gtirb-pprinter")):
+                    self.skipTest(f"{compiler}, ddisasm and gtirb-pprinter are required")
+                root = Path(directory)
+                contract = (edited_contract(directory, manifest, with_prechecks)
+                            if "--adaptive-fault-precheck" in options else fixture_contract_path(manifest))
+
+                def run(*command, seed=0):
                     result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=300,
                                             env={**os.environ, "PYTHONHASHSEED": str(seed)})
                     self.assertEqual(result.returncode, 0, f"{command}\n{result.stdout}\n{result.stderr}")
-                printed.append((root / f"out{index}.S").read_text())
-            self.assertIn("step_alias", printed[0])
-            self.assertIn(".teapot_trampolines", printed[0])
-            self.assertIn(".L__x64_jcxz_taken", printed[0])
-            self.assertIn("guard_list_top", printed[0])
-            self.assertEqual(printed[0], printed[1])
-            self.assertEqual(printed[0], printed[2])
 
+                (root / "probe.c").write_text(LIFTED_PROBE)
+                run(compiler, "-O1", "-fno-pie", "-no-pie", "-fno-stack-protector", "probe.c", "-o", "probe")
+                run("ddisasm", "probe", "--ir", "lift.gtirb", "-j", "1")
+                files = []
+                for nodes, seed in ((0, 1), (3001, 42)):
+                    run(sys.executable, "-B", "-c", HEAP_SHIFTED_REWRITE, str(nodes), "lift.gtirb", f"{seed}.gtirb",
+                        "--runtime-contract", str(contract), *options, seed=seed)
+                    run("gtirb-pprinter", "--ir", f"{seed}.gtirb", "--asm", f"{seed}.S",
+                        "--policy", "complete", "--shared", "no")
+                    files.append(((root / f"{seed}.S").read_text(), (root / f"{seed}.gtirb").read_bytes()))
+                for text in ("step_alias", ".teapot_trampolines", *printed):
+                    self.assertIn(text, files[0][0])
+                self.assertEqual(files[0][0], files[1][0])
+                self.assertTrue(files[0][1] == files[1][1], "the rewritten files differ")
+
+
+def with_prechecks(contract):
+    contract["abi"].update(fault_training=1, fault_publishing=1)
+    contract["capabilities"].update(fault_training=True, fault_publishing=True)
+    contract["capability_bits"] |= capability_bits({"fault_training", "fault_publishing"})
+
+
+# The runtime for a fuzzer makes the rewrite number coverage guards.
+LIFTED_CASES = {
+    "x64": ("gcc", "x64-coverage", (), (".L__x64_jcxz_taken", "guard_list_top")),
+    "aarch64": ("aarch64-linux-gnu-gcc", "aarch64", (), ()),
+    "riscv64": ("riscv64-linux-gnu-gcc", "riscv64", (), ("gtirb_pcrel",)),
+    "prechecks": ("gcc", "x64", ("--adaptive-fault-precheck",), ("__teapot_fault_bb_",)),
+    "bti": ("aarch64-linux-gnu-gcc", "aarch64-bti", ("--target-identification=aarch64-bti-pac",), ("__TMC_END__",)),
+}
 
 LIFTED_PROBE = r"""
-int counter;
+int counter, first = 3;
 
 __attribute__((noinline)) int step(int value) {
     if (value & 1)
@@ -185,15 +198,19 @@ __attribute__((noinline)) int step(int value) {
 
 int step_alias(int) __attribute__((alias("step")));
 
+#ifdef __x86_64__
 /* Teapot's last round relaxes this rel8-only branch. */
 __attribute__((noinline)) long count_zero(long count) {
     long result = 1;
     __asm__ volatile("mov %1, %%rcx\n\tjrcxz 1f\n\tinc %0\n1:" : "+r"(result) : "r"(count) : "rcx");
     return result;
 }
+#else
+#define count_zero(count) 0
+#endif
 
 int main(void) {
-    return step(7) + step_alias(4) + (int)count_zero(3);
+    return step(first) + step_alias(4) + (int)count_zero(3);
 }
 """
 

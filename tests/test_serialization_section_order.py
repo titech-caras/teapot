@@ -50,6 +50,7 @@ def fixture():
 def section_payload(section):
     # Compare payloads independently of the repeated-field insertion order.
     result = copy.deepcopy(section)
+    result.section_flags.sort()
     result.byte_intervals.sort(key=lambda interval: interval.uuid)
     for interval in result.byte_intervals:
         interval.blocks.sort(key=lambda block: getattr(block, block.WhichOneof("value")).uuid)

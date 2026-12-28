@@ -1,7 +1,7 @@
 """Private dependency internals Teapot relies on, and the versions they were inspected at.
 
 requirements.txt allows gtirb>=2.0.0, and the gtirb-rewriting fork accepts
-gtirb-layout~=1.0. Two Teapot modules use private parts of those packages, so
+gtirb-layout~=1.0. Three Teapot modules use private parts of those packages, so
 they refuse uninspected versions. The rewriting fork requires its exact public
 version and a Git suffix of at least seven digits matching the inspected revision.
 To accept another version, inspect these parts and update the pins below:
@@ -16,6 +16,8 @@ To accept another version, inspect these parts and update the pins below:
   prepare_for_rewriting laying the module out only when
   gtirb_layout.is_module_layout_required says so, and on split and rejoined
   byte intervals keeping their address.
+- teapot/utils/reproducible.py sets gtirb.node.Node.__hash__, which gtirb leaves
+  to the object's address, and the uuid4 that gtirb.node calls for a new node.
 - teapot/utils/serialization.py (save_protobuf_ordered) writes
   gtirb.IR._to_protobuf() under the header gtirb.IR.save_protobuf_file writes.
 """

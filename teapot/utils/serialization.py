@@ -179,14 +179,18 @@ def save_protobuf_ordered(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"]) ->
         # order used to print aliases after relayout. Sort the existing message
         # in place; leave the graph, payloads and all layout addresses unchanged.
         for section in module.sections:
+            section.section_flags.sort()  # these two are sets of enum members, which hash by their names
             section.byte_intervals.sort(key=lambda interval: (
                 not interval.has_address, interval.address, interval.size,
                 interval.uuid))
             for interval in section.byte_intervals:
                 interval.blocks.sort(key=_serialized_block_order)
+                for expression in interval.symbolic_expressions.values():
+                    if len(expression.attribute_flags) > 1:
+                        expression.attribute_flags.sort()
     with open(path, "wb") as stream:
         stream.write(GTIRB_MAGIC_CHARS + b"\0\0" + PROTOBUF_VERSION.to_bytes(1, byteorder="little"))
-        stream.write(message.SerializeToString())
+        stream.write(message.SerializeToString(deterministic=True))  # maps in the order of their keys
 
 
 def _log_printer_structure(module: gtirb.Module) -> None:

@@ -16,6 +16,7 @@ import sys
 import time
 import uuid
 
+import teapot  # noqa: F401  before the first gtirb node (teapot/utils/reproducible.py)
 import gtirb
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection

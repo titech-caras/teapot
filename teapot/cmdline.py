@@ -10,6 +10,7 @@ from teapot.arch import module_isa_name
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline
 from teapot.riscv_profile import PURE
 from teapot.runtime_contract import load_runtime_contract
+from teapot.utils.reproducible import load_ir
 from teapot.utils.serialization import compact_for_pprinter, save_protobuf_ordered
 
 
@@ -40,7 +41,7 @@ def parse_arguments():
 def rewrite(args):
     runtime_contract = load_runtime_contract(args.runtime_contract)
     runtime_contract.check_nested_density(args.nested_density)
-    ir = gtirb.IR.load_protobuf(args.input)
+    ir = load_ir(args.input)
     value_translation = None
     if args.aarch64_value_translation:
         from teapot.arch.aarch64.value_translation import ValueTranslation

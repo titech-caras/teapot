@@ -38,6 +38,7 @@ from teapot.datacls.linked_component import LinkedComponent
 from teapot.arch import get_arch
 from teapot.pipeline import InstrumentationOptions, TeapotPipeline, refuse_reserved_names
 from teapot.runtime_contract import RuntimeContractError, load_runtime_contract
+from teapot.utils.reproducible import load_ir
 from teapot.utils.serialization import compact_for_pprinter, save_pprinter_input
 from teapot import cli_options
 from teapot.riscv_profile import (
@@ -363,7 +364,7 @@ def build_component(args, converter, item, key_data, component_id, selected_symb
     dump(directory / "key.json", key_data)
     lifted = directory / "lift.gtirb"
     run(directory, "lift", converter.frontend_argv(args, item, lifted))
-    ir = gtirb.IR.load_protobuf(lifted)
+    ir = load_ir(lifted)
     require(len(ir.modules) == 1, f"{item['path']}: DDisasm gave {len(ir.modules)} modules")
     module = ir.modules[0]
     isa, target = for_machine(item['machine'])
