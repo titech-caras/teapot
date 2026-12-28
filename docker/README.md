@@ -34,8 +34,6 @@ docker build -t teapot-eval \
   --build-context pprinter-src=/path/to/gtirb-pprinter .
 ```
 
-The names are `capstone-src`, `gtirb-src`, `libehp-src`, `souffle-src`, `lief-src`, `pprinter-src`, `ddisasm-src` and `rewriting-src`. The folder must hold the sources themselves, for GTIRB, libehp and LIEF without our patch.
+The names are `capstone-src`, `gtirb-src`, `libehp-src`, `souffle-src`, `lief-src`, `pprinter-src` and `ddisasm-src`. The folder must hold the sources themselves, for GTIRB, libehp and LIEF without our patch.
 
-`rewriting-src` (gtirb-rewriting) needs a normal Git clone, because its version comes from Git. Its commit must be the one in `requirements.txt`; `--build-arg ALLOW_UNPINNED_FORKS=1` allows another one. When you change the commit in `requirements.txt`, change it in the Dockerfile, too, together with `GTIRB_REWRITING_VERSION`, and in `teapot/utils/dependencies.py`.
-
-To try a changed gtirb-rewriting without a new image, mount it at `/workspace/gtirb-rewriting`; it comes before the installed one.
+Every commit is named once: those of the programs in the Dockerfile, the one of gtirb-rewriting in `requirements.txt`. To try a changed gtirb-rewriting, mount it at `/workspace/gtirb-rewriting`; it comes before the installed one.

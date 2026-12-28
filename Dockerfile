@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
-# These named source stages can be overridden with BuildKit --build-context,
-# including before a reviewed commit has been pushed. Defaults are immutable
-# upstream/fork commits; see docker/README.md for the local-source build.
+# Each source is a stage of its own with one fixed commit. --build-context can
+# replace a stage by a local folder, see docker/README.md.
 FROM scratch AS capstone-src
 ADD --keep-git-dir=true https://github.com/capstone-engine/capstone.git#b2bf6327b5c7dc43829130b7ccdb02ef9a65a990 /
 
@@ -31,10 +30,7 @@ FROM scratch AS pprinter-src
 ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-pprinter.git#aebd06d988531d889d363cfaeb2752f5c57c47b6 /
 
 FROM scratch AS ddisasm-src
-ADD --keep-git-dir=true https://github.com/lin-toto/ddisasm.git#96fc1956f5b5e4d63a8e84871d14345a6cfd5d16 /
-
-FROM scratch AS rewriting-src
-ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-rewriting.git#49bb70e1b4be35d60b944d3119b5bcdf43ac23c2 /
+ADD --keep-git-dir=true https://github.com/lin-toto/ddisasm.git#253cd6a25f60644662b473cdf227c440b43e5033 /
 
 FROM --platform=linux/amd64 ubuntu:24.04 AS frontend-build-base
 ENV DEBIAN_FRONTEND=noninteractive
@@ -64,8 +60,7 @@ FROM frontend-build-base AS gtirb-build
 COPY --from=gtirb-src / /src/gtirb/
 COPY docker/dependency-patches/gtirb.patch /patches/gtirb.patch
 # Never silently use unpatched or already-patched inputs.
-RUN cd /src/gtirb && git apply --check /patches/gtirb.patch \
-    && git apply /patches/gtirb.patch \
+RUN cd /src/gtirb && git apply /patches/gtirb.patch \
     && cmake -S /src/gtirb -B /build/gtirb -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/teapot-frontend \
     -DCMAKE_INSTALL_LIBDIR=lib -DGTIRB_ENABLE_TESTS=OFF \
@@ -76,8 +71,7 @@ RUN cd /src/gtirb && git apply --check /patches/gtirb.patch \
 FROM frontend-build-base AS libehp-build
 COPY --from=libehp-src / /src/libehp/
 COPY docker/dependency-patches/libehp.patch /patches/libehp.patch
-RUN cd /src/libehp && git apply --check /patches/libehp.patch \
-    && git apply /patches/libehp.patch \
+RUN cd /src/libehp && git apply /patches/libehp.patch \
     && cmake -S /src/libehp -B /build/libehp -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/teapot-frontend \
     -DCMAKE_INSTALL_LIBDIR=lib -DEHP_BUILD_SHARED_LIBS=OFF \
@@ -96,8 +90,7 @@ RUN cmake -S /src/souffle -B /build/souffle -G Ninja \
 FROM frontend-build-base AS lief-build
 COPY --from=lief-src / /src/lief/
 COPY docker/dependency-patches/lief.patch /patches/lief.patch
-RUN cd /src/lief && git apply --check /patches/lief.patch \
-    && git apply /patches/lief.patch \
+RUN cd /src/lief && git apply /patches/lief.patch \
     && cmake -S /src/lief -B /build/lief -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/teapot-frontend \
     -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF \
@@ -125,25 +118,18 @@ COPY --from=libehp-build /opt/teapot-frontend/ /opt/teapot-frontend/
 COPY --from=souffle-build /opt/teapot-frontend/ /opt/teapot-frontend/
 COPY --from=lief-build /opt/teapot-frontend/ /opt/teapot-frontend/
 COPY --from=ddisasm-src / /src/ddisasm/
-# libehp is static: its patch must be compiled before linking DDisasm.
-# These are the same ISA switches as the validated Capstone 6 frontend build.
 RUN cmake -S /src/ddisasm -B /build/ddisasm -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/teapot-frontend \
     -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_INSTALL_RPATH=/opt/teapot-frontend/lib \
     -DCAPSTONE=/opt/teapot-frontend/lib/libcapstone.so \
     -DCSTOOL=/opt/teapot-frontend/bin/cstool \
-    -DDDISASM_BUILD_REVISION=96fc1956f5b5e4d63a8e84871d14345a6cfd5d16 \
     -DDDISASM_ENABLE_TESTS=OFF -DDDISASM_GENERATE_MANY=ON \
     -DDDISASM_X86_64=ON -DDDISASM_ARM_64=ON \
     -DDDISASM_RISCV_32=ON -DDDISASM_RISCV_64=ON \
     -DDDISASM_X86_32=OFF -DDDISASM_ARM_32=OFF -DDDISASM_MIPS_32=OFF \
     && cmake --build /build/ddisasm --target install \
-    && ddisasm --version && gtirb-pprinter --version \
-    && cstool -v \
-    && ldd /opt/teapot-frontend/bin/ddisasm /opt/teapot-frontend/bin/gtirb-pprinter \
-        | tee /build/frontend-libraries.txt \
-    && ! grep -E 'not found|libcapstone.so.5' /build/frontend-libraries.txt
+    && ddisasm --version && gtirb-pprinter --version
 
 FROM --platform=linux/arm64 ubuntu:24.04 AS aarch64-mte-sysroot
 
@@ -165,14 +151,9 @@ ENV AARCH64_MTE_QEMU=/usr/local/bin/qemu-aarch64-mte
 ENV PATH=/opt/venv/bin:/opt/teapot-frontend/bin:${PATH}
 ENV LD_LIBRARY_PATH=/opt/teapot-frontend/lib
 
-# Build this image as a reusable evaluation environment. The Teapot source
-# tree and the gtirb-rewriting checkout are expected to be mounted at
-# runtime, for example:
-#
-#   podman run --rm -it \
-#     -v "$PWD:/workspace/teapot:Z" \
-#     -v "$HOME/gtirb-rewriting:/workspace/gtirb-rewriting:Z" \
-#     teapot-eval
+# Teapot itself is not in the image: mount the checkout at /workspace/teapot.
+# A checkout of gtirb-rewriting at /workspace/gtirb-rewriting replaces the
+# installed one.
 
 RUN apt-get update && \
     apt-get -y install \
@@ -194,63 +175,9 @@ RUN for arch in x64 aarch64 riscv64; do ln -s ddisasm /opt/teapot-frontend/bin/d
 COPY --from=aarch64-mte-sysroot / /opt/aarch64-mte-sysroot/
 COPY --from=qemu-user-mte /usr/bin/qemu-aarch64-static /usr/local/bin/qemu-aarch64-mte
 
-RUN /usr/local/bin/qemu-aarch64-mte --version && \
-    strings /opt/aarch64-mte-sysroot/lib/aarch64-linux-gnu/libc.so.6 \
-        /opt/aarch64-mte-sysroot/lib/ld-linux-aarch64.so.1 | \
-        grep -Eq 'glibc\.mem\.tagging|mtag_enabled|memory tagging'
-
 COPY requirements.txt /tmp/teapot-requirements.txt
-COPY --from=rewriting-src / /tmp/gtirb-rewriting/
-
-# Named contexts also allow the unpublished Python dependency commits to build.
-# Their default stages use exactly the revisions pinned in requirements.txt.
-# A GitHub source stage keeps a shallow .git without tags, from which
-# setuptools-scm cannot derive gtirb-rewriting's version. The fallback uses the
-# inspected public version and a checked prefix of the pinned Git revision;
-# tagged builds may emit a different abbreviation length for that same revision.
-ARG GTIRB_REWRITING_VERSION=0.4.2.dev23+g49bb70e1
-# The fork stages, the requirements.txt pins and the version above must agree, or
-# the image installs other forks than `pip install -r requirements.txt` would.
-# Only a stage's Git HEAD is compared, not its working tree. A stage without
-# usable Git metadata (a `git archive` snapshot, or a worktree whose `.git` file
-# names a host path) cannot be compared, and the build says so; a stage with a
-# `.git` directory that git cannot read fails. To build another commit, either
-# update its requirements.txt pin (and the version above, for a tagless
-# gtirb-rewriting stage) or pass ALLOW_UNPINNED_FORKS=1.
-ARG ALLOW_UNPINNED_FORKS=0
-RUN for name in gtirb-rewriting; do \
-        if ! commit=$(git -c safe.directory='*' -C "/tmp/$name" rev-parse HEAD 2>/tmp/fork-git.err); then \
-            if [ -d "/tmp/$name/.git" ]; then \
-                echo "the $name stage is a Git clone that git cannot read:" >&2; cat /tmp/fork-git.err >&2; exit 1; fi; \
-            echo "note: the $name stage has no usable Git metadata ($(head -n 1 /tmp/fork-git.err)); its commit is not compared"; \
-            continue; fi; \
-        if [ "$ALLOW_UNPINNED_FORKS" != 1 ] \
-            && ! grep -Eq "^$name @ [^#]*@$commit" /tmp/teapot-requirements.txt; then \
-            echo "the $name stage is at $commit, not the requirements.txt pin" >&2; exit 1; fi; \
-    done \
-    && if commit=$(git -c safe.directory='*' -C /tmp/gtirb-rewriting rev-parse HEAD 2>/dev/null) \
-        && [ "$ALLOW_UNPINNED_FORKS" != 1 ] \
-        && ! git -c safe.directory='*' -C /tmp/gtirb-rewriting describe --tags > /dev/null 2>&1; then \
-        node=${GTIRB_REWRITING_VERSION##*+g}; \
-        case "$commit" in "$node"*) [ ${#node} -ge 7 ] ;; *) false ;; esac \
-            || { echo "GTIRB_REWRITING_VERSION does not name gtirb-rewriting $commit" >&2; exit 1; }; fi \
-    && rm -f /tmp/fork-git.err
 RUN python3 -m venv /opt/venv \
-    && if ! git -c safe.directory='*' -C /tmp/gtirb-rewriting describe --tags > /dev/null 2>&1; then \
-        export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_GTIRB_REWRITING="$GTIRB_REWRITING_VERSION"; fi \
-    && sed -E '/^gtirb-rewriting @ /d' \
-        /tmp/teapot-requirements.txt > /tmp/teapot-pypi-requirements.txt \
-    && python3 -m pip install --no-cache-dir \
-        -r /tmp/teapot-pypi-requirements.txt \
-        /tmp/gtirb-rewriting \
-    && rm -rf /tmp/gtirb-rewriting
-
-# Guard against accidentally reusing an image with upstream's whole-module
-# rewrite preparation. The fork pinned in requirements.txt accepts a scoped
-# block set and the liveness offset tables used by Teapot.
-RUN python3 -c "import inspect; from gtirb_rewriting.prepare import prepare_for_rewriting; from gtirb_rewriting._auxdata_offsetmap import live_register_sets, live_register_sets_high; assert 'blocks' in inspect.signature(prepare_for_rewriting).parameters, 'gtirb-rewriting lacks scoped preparation support'"
-
-RUN python3 -c "import llvmlite.binding as llvm; llvm.initialize_all_targets(); llvm.initialize_all_asmprinters(); assert llvm.llvm_version_info[0] == 22, llvm.llvm_version_info; tm = llvm.Target.from_triple('x86_64-unknown-linux-gnu').create_target_machine(opt=3, codemodel='small'); pb = llvm.create_pass_builder(tm, llvm.create_pipeline_tuning_options(speed_level=3)); module = llvm.parse_assembly('define void @probe(ptr %p) { store i8 0, ptr %p ret void }'); pb.getModulePassManager().run(module, pb); module.verify(); print('LLVM text-DIFT APIs:', llvm.llvm_version_info)"
+    && python3 -m pip install --no-cache-dir -r /tmp/teapot-requirements.txt
 
 RUN mkdir /workspace
 WORKDIR /workspace

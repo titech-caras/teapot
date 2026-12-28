@@ -31,8 +31,13 @@ where an instruction block's entry could become incompatible once inserted code
 moves it. Teapot's own sections have no input address to infer from, so the
 pipeline gives each an explicit 16-byte entry (set_interval_alignment).
 
-The private dependency parts used here are checked against the inspected
-versions (teapot/utils/dependencies.py).
+This reproduces gtirb_rewriting.prepare._layout_module and
+gtirb_layout.layout.layout_module, in a fixed section order, with the private
+functions that _dependency imports. It also relies on PassManager.run calling
+every pass's begin_module before it applies the round and end_module after it,
+on prepare_for_rewriting laying the module out only when
+gtirb_layout.is_module_layout_required says so, and on split and rejoined byte
+intervals keeping their address. requirements.txt names the exact versions.
 """
 import functools
 from types import SimpleNamespace
@@ -41,15 +46,12 @@ import weakref
 import gtirb
 from gtirb_rewriting import Pass
 
-from teapot.utils.dependencies import require_inspected
-
 TEAPOT_SECTION_ALIGNMENT = 16
 ALIGNMENT_AUX_TYPE = "mapping<UUID,uint64_t>"
 
 
 @functools.lru_cache(maxsize=None)
 def _dependency():
-    require_inspected("gtirb", "gtirb-layout", "gtirb-rewriting")
     from gtirb_layout import is_module_layout_required
     from gtirb_layout.layout import _block_sort_key, _default_alignment, _get_predecessor_byte_interval
     from gtirb_rewriting.intervalutils import _alignment_requirement

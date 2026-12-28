@@ -16,7 +16,6 @@ from google.protobuf.message import DecodeError
 from gtirb.ir import GTIRB_MAGIC_CHARS
 from gtirb.version import PROTOBUF_VERSION
 
-from teapot.utils.dependencies import require_inspected
 
 
 @dataclass(frozen=True)
@@ -156,7 +155,7 @@ def save_protobuf_ordered(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"]) ->
     one block in that order (C1/C2 constructors, .localalias), so it changed
     the assembly. Order by name, then position; only the order differs from
     IR.save_protobuf, whose private message builder and header this repeats
-    (checked: teapot/utils/dependencies.py).
+    (requirements.txt names the exact version of gtirb).
 
     Sections are also an identity-hashed set. Their serialized insertion order
     affects the C++ loader's allocation order and the printer's referent-index
@@ -165,7 +164,6 @@ def save_protobuf_ordered(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"]) ->
     Teapot-generated sections have unique names. Position and UUID break ties
     for same-named input sections, whose input UUIDs are preserved.
     """
-    require_inspected("gtirb")
     message = ir._to_protobuf()
     keys = {symbol.uuid.bytes: _symbol_order(symbol) for module in ir.modules for symbol in module.symbols}
     section_keys = {section.uuid.bytes: (
@@ -239,7 +237,6 @@ def save_pprinter_input(ir: gtirb.IR, path: Union[str, "os.PathLike[str]"],
     RV post-print processing. Blocks, symbols, UUIDs and addresses are unchanged.
     The partial protobuf requires its sidecars; subsequent rewriting is forbidden.
     """
-    require_inspected("gtirb")
     path = Path(path)
     for module in ir.modules:
         _log_printer_structure(module)

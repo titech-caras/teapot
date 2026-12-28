@@ -1,7 +1,8 @@
 capstone==6.0.0a11
-# teapot/utils/dependencies.py: the deterministic layout and the ordered GTIRB writer use private parts
-# of gtirb 2.3.2, gtirb-layout 1.0.0 and the gtirb-rewriting commit below, and refuse other versions.
-gtirb>=2.0.0
+# teapot/utils/layout.py, reproducible.py and serialization.py use private parts of the next three packages.
+# They name these parts; look at them before you change a version.
+gtirb==2.3.2
+gtirb-layout==1.0.0
 gtirb-rewriting @ git+https://github.com/lin-toto/gtirb-rewriting.git@49bb70e1b4be35d60b944d3119b5bcdf43ac23c2
 gtirb-functions>=1.0.9
 gtirb-capstone>=1.1.2
