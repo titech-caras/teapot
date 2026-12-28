@@ -160,7 +160,7 @@ class Plan:
         return self._owner.get(block.uuid)
 
     def _shared_symbols(self):
-        """{symbol: its name between the parts} for every symbol that another part than its own uses."""
+        """{(block, at its end): its name between the parts} for every place that another part than its own uses."""
         users = {}
         for interval in self.module.byte_intervals:
             for offset, expression in interval.symbolic_expressions.items():
@@ -177,7 +177,10 @@ class Plan:
         crossing = [symbol for symbol, parts in users.items()
                     if self.part_of(symbol.referent) is not None and parts - {self.part_of(symbol.referent)}]
         crossing.sort(key=lambda symbol: (symbol.name, symbol.uuid.bytes))
-        return {symbol: f"{SHARED_PREFIX}{number}__teapot__" for number, symbol in enumerate(crossing)}
+        names = {}
+        for symbol in crossing:  # one name for each place
+            names.setdefault((symbol.referent, symbol.at_end), f"{SHARED_PREFIX}{len(names)}__teapot__")
+        return names
 
 
 class Part:
@@ -346,8 +349,6 @@ def _share_symbols(pipeline, part):
     info = module.aux_data["elfSymbolInfo"].data
     forwarding = module.aux_data.get("symbolForwarding")
     forwarding = forwarding.data if forwarding is not None else {}
-    names = dict(plan.shared)
-    names.update(part.entries)
     replaced = {}
 
     def replacement(symbol):
@@ -358,8 +359,9 @@ def _share_symbols(pipeline, part):
             if symbol in forwarding:  # to a library or to the loader's copy: the printer writes that name
                 symbol.referent = gtirb.ProxyBlock(module=module)
                 replaced[symbol] = symbol
-            elif symbol in names:
-                replaced[symbol] = _external(module, names[symbol])
+            elif (symbol.referent, symbol.at_end) in plan.shared:
+                # Inserted code can have a second symbol for the place that an instruction of the input names.
+                replaced[symbol] = _external(module, plan.shared[symbol.referent, symbol.at_end])
             else:
                 raise PartError(f"part {part.number} uses {symbol.name}, which its owner does not share")
         return replaced[symbol]
@@ -389,10 +391,11 @@ def _share_symbols(pipeline, part):
         module.symbols.discard(symbol)
         info.pop(symbol, None)
         forwarding.pop(symbol, None)
-    for symbol, name in names.items():
-        if symbol.module is module and isinstance(symbol.referent, gtirb.ByteBlock):
-            alias = gtirb.Symbol(name=name, payload=symbol.referent, at_end=symbol.at_end, module=module)
-            info[alias] = (0, "NOTYPE", "GLOBAL", "HIDDEN", 0)
+    places = [(*place, name) for place, name in plan.shared.items() if not _is_gone(place[0])]
+    places += [(label.referent, label.at_end, name) for label, name in part.entries.items()]
+    for block, at_end, name in places:
+        alias = gtirb.Symbol(name=name, payload=block, at_end=at_end, module=module)
+        info[alias] = (0, "NOTYPE", "GLOBAL", "HIDDEN", 0)
 
 
 def _reduce_cfg(module):
