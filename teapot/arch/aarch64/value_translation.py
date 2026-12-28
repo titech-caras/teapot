@@ -145,7 +145,10 @@ class ValueTranslation:
             return None
         load, extend = body[l], (word >> 13) & 7
         if load.mnemonic == 'ldrsw' and word & 0xffe0fc00 == 0x8b000000:
-            return b, 'wide'  # the 32-bit entries stay with dest32_tables.py
+            return b, 'wide'  # LLVM's 32-bit entries stay with dest32_tables.py
+        if (_word(load) >> 30 == 2 and load.mnemonic == 'ldr' and word & 0xffe0fc00 in (0x8b20c800, 0x8b204800)
+                and any(isinstance(e.target, gtirb.CodeBlock) and not e.label.direct for e in block.outgoing_edges)):
+            return b, 'wide'  # GCC's 32-bit entries (LDR Wm; ADD Xd, Xn, Wm, SXTW #2) follow the code if the lift has them
         width = {'ldrb': 1, 'ldrh': 2}.get(load.mnemonic)
         shifted = word & 0xffe0fc00 == 0x8b000800  # ADD Xd, Xn, Xm, LSL #2
         extended = word & 0xffe01c00 == 0x8b200800 and extend in ((0, 4) if width == 1 else (1, 5))

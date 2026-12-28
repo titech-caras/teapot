@@ -72,6 +72,25 @@ class ValueTranslationTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, '0x2002: no known dispatch reads this jump-table entry'):
                         ValueTranslation().plan(module)
 
+    def test_gcc_32_bit_table_stays_if_the_lift_has_its_targets(self):
+        for resolved in (True, False):
+            with self.subTest(resolved=resolved):
+                module, block, data = self.fixture()
+                block.byte_interval.contents[20:24] = (0xb8685949).to_bytes(4, 'little')  # LDR W9, [X10, W8, UXTW #2]
+                block.byte_interval.contents[28:32] = (0x8b29c969).to_bytes(4, 'little')  # ADD X9, X11, W9, SXTW #2
+                for position in list(data.symbolic_expressions):
+                    del data.symbolic_expressions[position]
+                if not resolved:
+                    for edge in list(block.outgoing_edges):
+                        module.ir.cfg.discard(edge)
+                plan = ValueTranslation()
+                if resolved:
+                    plan.plan(module)
+                    self.assertEqual(plan.dispatches, [])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'BR target computed at .* is no known dispatch'):
+                        plan.plan(module)
+
     def test_list_names_original_addresses_and_one_stop(self):
         module, _, _ = self.fixture()
         plan = ValueTranslation()

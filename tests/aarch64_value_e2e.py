@@ -80,11 +80,12 @@ def main():
     data = b''.join(bytes((n, y)) for n in (*range(20), *range(20, 256, 5)) for y in (3, 200)) + bytes(
         b for n in (3, 9, 0, 40, 100, 255) for b in (n, n, 0, 3, 17 + n % 7, 9))
     ok = True
-    for cc, compiler in dict(clang=['clang', '--target=aarch64-linux-gnu'], gcc=['aarch64-linux-gnu-gcc']).items():
+    for cc, compiler in dict(clang=['clang', '--target=aarch64-linux-gnu', '-O2'], gcc=['aarch64-linux-gnu-gcc', '-O2'],
+                             gcc0=['aarch64-linux-gnu-gcc', '-O0']).items():  # with 32-bit tables, which stay
         work = out / cc
         work.mkdir(exist_ok=True)
         command(['aarch64-linux-gnu-gcc', '-shared', '-fPIC', '-o', work / 'libprobe.so', out / 'stub.c'], work / 'stub.log')
-        command([*compiler, '-O2', '-fno-pie', '-no-pie', '-fno-stack-protector', FIXTURES / 'taint.c', '-o', work / 'native', work / 'libprobe.so',
+        command([*compiler, '-fno-pie', '-no-pie', '-fno-stack-protector', FIXTURES / 'taint.c', '-o', work / 'native', work / 'libprobe.so',
                  f'-Wl,-rpath,{work}'], work / 'compile.log')
         native = run(work / 'native', data)
         command(['ddisasm-aarch64', work / 'native', '--ir', work / 'lift.gtirb', '-j', '1'], work / 'lift.log')
@@ -104,7 +105,7 @@ def main():
         checks = dict(
             output=native['output'] == old['output'] == new['output'] and native['exit'] == new['exit'] == 0,
             tags=old['probes'] == new['probes'] and len(new['probes']) > 0,
-            reports=old['reports'] == new['reports'] and (cc == 'gcc' or any(k[0].startswith('45') for k in new['reports'])),
+            reports=old['reports'] == new['reports'] and (cc != 'clang' or any(k[0].startswith('45') for k in new['reports'])),
             landing=any(k[1].startswith('inside') for k in new['reports']),
             nesting=bool(new['depths']) and any(new['depths'][1:]) == nested,
             unknown_rolls_back=new['rollbacks'] is not None and new['rollbacks'][4] > 0)
