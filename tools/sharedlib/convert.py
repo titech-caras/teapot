@@ -1876,9 +1876,8 @@ def tls_initial_image_matches(elf, original, linked, start=0):
     return hashlib.sha256(data).hexdigest() == original['image_sha256']
 
 
-# The honggfuzz ad03559 coverage archives that fuzzing links use (libhfuzz.a,
-# libhfcommon.a from /mnt/server-storage/lin/codex-fuzz-e2e-20261104-r1/honggfuzz/
-# <isa>), by sha256: the zero-initialized TLS variables (name, size) each defines.
+# The coverage archives of honggfuzz ad03559 that fuzzing links use (libhfuzz.a and
+# libhfcommon.a), by sha256: the zero-initialized TLS variables (name, size) each defines.
 FUZZER_ARCHIVE_TLS = {
     # x64
     '625ef3b4b567994abc7ca2a656e291a06dd42bcf095fd2fddb2286cd0a039d6e': (('__sancov_lowest_stack', 8), ('localInitOnce', 4)),
