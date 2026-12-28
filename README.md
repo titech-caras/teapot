@@ -136,7 +136,7 @@ In the container, in `/workspace/teapot`:
 python3 -m unittest discover -s tests -p 'test_runtime_*.py'    # one group; leave -p out for all of them
 ```
 
-All tests together take about ten minutes on one CPU. The runtime has its own tests, see [libcheckpoint/README.md](libcheckpoint/README.md).
+All tests together take about five minutes on two CPUs. The runtime has its own tests, see [libcheckpoint/README.md](libcheckpoint/README.md).
 
 ## License
 
