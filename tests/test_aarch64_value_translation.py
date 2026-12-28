@@ -201,7 +201,6 @@ class ValueTranslationTests(unittest.TestCase):
                         mask = sum(1 << registers.index(r) for r in live)
                         module.aux_data['liveRegisterSets'].data.update(
                             {gtirb.Offset(b, at): mask for b in module.code_blocks for at in range(0, b.size, 4)})
-                        gtirb.Symbol('scratchpad', payload=0, module=module)
                         plan = ValueTranslation()
                         plan.plan(module)
                         plan.emit(module)

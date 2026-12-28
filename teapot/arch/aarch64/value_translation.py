@@ -378,26 +378,23 @@ class ValueLookupPass(Pass):
             offset = block.size - d.tail
             if int.from_bytes(block.contents[offset:offset + 4], 'little') != d.word:
                 raise ValueError(f'the dispatch at {d.address:#x} changed before its value translation')
+            free, flags_live = (), True
             if self.reg_manager is not None:
                 self.reg_manager.analyze(owners[block])
-            if d.result in (16, 17):
-                known = self._free(owners[block], block, offset // 4) if self.reg_manager is not None else ()
-                patch = self._own_spills_patch(d, *known)
-            else:
-                patch = self._patch(d)
-                if self.reg_manager is not None:
-                    patch = self.reg_manager.allocate_registers(owners[block], block, offset // 4)(patch)
-            rewriting_ctx.replace_at(block, offset, 4, Patch.from_function(patch))
-
-    def _free(self, function, block, index):
-        live = {r.name for r in self.reg_manager.live_registers(function, block, index)}
-        return [f'x{n}' for n in range(18) if f'x{n}' not in live], 'nzcv' in live
+                live = {r.name for r in self.reg_manager.live_registers(owners[block], block, offset // 4)}
+                free, flags_live = [f'x{n}' for n in range(18) if f'x{n}' not in live], 'nzcv' in live
+            rewriting_ctx.replace_at(block, offset, 4, Patch.from_function(self._patch(d, free, flags_live)))
 
     @staticmethod
-    def _lookup(d, pointer):
-        value, result, limit = f'w{d.value}', f'w{d.result}', ''
+    def _patch(d, free, flags_live):
+        """The lookup, with a free register or with one of x0-x15, which it keeps on the shadow stack. The rewriter's
+        wrapper needs twice as many instructions, and it ends by giving back X16 and X17: one may hold the target."""
+        used = {f'x{d.value}', f'x{d.result}'}
+        pointer = next((r for r in free if r not in used), None)
+        saved = [] if pointer else [next(r for r in (f'x{n}' for n in range(16)) if r not in used)]
+        pointer = pointer or saved[0]
+        value, result, limit, short = f'w{d.value}', f'w{d.result}', '', 'w' + pointer[1:]
         if d.width == 2:
-            short = 'w' + pointer[1:]
             limit = f'''
                     mov {short}, #{d.low & 0xffff}
                     sub {result}, {value}, {short}
@@ -407,37 +404,17 @@ class ValueLookupPass(Pass):
                     csel {result}, {result}, {short}, lo
                 '''
             value = result
-        return f'''
+        spill = dict(save_flags=d.width == 2 and flags_live, frame_offset=AARCH64_SHADOW_STACK_ABI_OFFSET,
+                     preserve_sp=True, flag_reg=pointer)
+        text = AArch64ShadowStackMixin.save_regs_to_shadow_stack(saved, **spill) + f'''
                 {limit}
                 adrp {pointer}, {d.label.name}
                 add {pointer}, {pointer}, :lo12:{d.label.name}
                 ldrsw x{d.result}, [{pointer}, {value}, uxtw #2]
                 add x{d.result}, {pointer}, x{d.result}
-            '''
-
-    @classmethod
-    def _patch(cls, d):
-        @patch_constraints(scratch_registers=1, clobbers_flags=d.width == 2,
-                           reads_registers={f'x{d.value}', f'x{d.result}'})
-        def patch(ctx):
-            return cls._lookup(d, ctx.scratch_registers[0].name)
-        return patch
-
-    @classmethod
-    def _own_spills_patch(cls, d, free=(), flags_live=True):
-        """For a target in X16 or X17. The rewriter's wrapper works with these two and always ends by giving
-        them back, so it would put the old value over the target. Here the patch asks the wrapper for nothing
-        and keeps on the shadow stack what it borrows."""
-        used = {f'x{d.value}', f'x{d.result}'}
-        pointer = next((r for r in free if r not in used), None)
-        saved = [] if pointer else [next(r for r in (f'x{n}' for n in range(16)) if r not in used)]
-        pointer = pointer or saved[0]
-        spill = dict(save_flags=d.width == 2 and flags_live, frame_offset=AARCH64_SHADOW_STACK_ABI_OFFSET,
-                     preserve_sp=True, flag_reg=pointer)
-        before = AArch64ShadowStackMixin.save_regs_to_shadow_stack(saved, **spill)
-        after = AArch64ShadowStackMixin.restore_regs_from_shadow_stack(saved, **spill)
+            ''' + AArch64ShadowStackMixin.restore_regs_from_shadow_stack(saved, **spill)
 
         @patch_constraints()
         def patch(_ctx):
-            return before + cls._lookup(d, pointer) + after
+            return text
         return patch

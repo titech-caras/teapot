@@ -66,8 +66,7 @@ def review_driver(case):
     undefined = dict(a='n >= 20 && n <= 40', d='n >= 18 && n <= 31', g='n >= 18 && n <= 31').get(case, '0')
     if case in 'ad':
         undefined += ' || (!n && c < 2)'  # index 0 aborts: a run of its own
-    body = f'''char scratchpad[1 << 20]; // of Teapot's runtime, for the rewriter's spills
-#define main review_original_main
+    body = f'''#define main review_original_main
 #include "{FIXTURES / (case + ".c")}"
 #undef main
 int main(int c, char **v) {{
@@ -158,8 +157,7 @@ def review_case(case, cc, work):
 
 
 def program_case(case, work):
-    (work / 'driver.c').write_text(f'char scratchpad[1 << 20]; // of Teapot\'s runtime, for the rewriter\'s spills\n#include "{FIXTURES / (case + ".c")}"\n')
-    command([*COMPILERS['gcc'], '-O2', '-fno-pie', '-no-pie', work / 'driver.c', '-o', work / 'native'], work, 'compile')
+    command([*COMPILERS['gcc'], '-O2', '-fno-pie', '-no-pie', FIXTURES / (case + '.c'), '-o', work / 'native'], work, 'compile')
     return ()
 
 
@@ -168,7 +166,6 @@ def table_case(width, signed, count, work, registers=()):
     (work / 'dispatch.S').write_text(source)
     (work / 'main.c').write_text(f'''#include <stdio.h>
 #include <stdlib.h>
-char scratchpad[1 << 20]; // of Teapot's runtime, for the rewriter's spills
 extern int dispatch(unsigned);
 int main(int c, char **v) {{
  if (c > 1) return printf("%d\\n", dispatch(atoi(v[1]))) < 0;
