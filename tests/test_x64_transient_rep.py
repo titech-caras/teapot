@@ -21,7 +21,7 @@ from teapot.passes.transient.lazy_dift import transient_replay_pass
 from teapot.passes.transient.x64_rep import X64TransientRepPass
 from teapot.passes.transient.transient_coverage import TransientCoveragePass
 from teapot.passes.transient.transient_insert_restore_points_pass import TransientInsertRestorePointsPass
-from teapot.pipeline import InstrumentationOptions, TeapotPipeline
+from teapot.pipeline import TeapotPipeline
 import test_x64_rep_dift as rep_tests
 from test_live_register_preservation import make_module
 from runtime_contract_support import fixture_contract, fixture_layout

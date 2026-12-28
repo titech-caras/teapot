@@ -549,9 +549,9 @@ attributes #0 = {{ "no-builtins" }}
                                                 capture_operands, *, capture_metadata=True):
         """Aggregate register tags, unless an ISA has a selected-value rule.
 
-        Keep the hook in this common builder: enforcing transient replay rebuilds
-        call the builder directly, and must reserve the same capture slots and
-        apply the same instruction semantics as ordinary/eager propagation.
+        Keep the hook in this common builder: the replay on wrong paths calls
+        the builder again for the body that it emits, and must reserve the same
+        capture slots and apply the same semantics as before.
         """
         self._or_register_tags_into_tag(tag, registers)
 

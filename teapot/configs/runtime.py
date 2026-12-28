@@ -101,7 +101,6 @@ X64_VECTOR_STATE_ARGUMENTS = {"xmm0-7": 1, "sse": 2, "avx": 3, "full": 4}
 
 ASAN_TAG_STORAGE_SHADOW = "shadow"
 ASAN_TAG_STORAGE_MTE = "mte"
-ASAN_TAG_STORAGES = (ASAN_TAG_STORAGE_SHADOW, ASAN_TAG_STORAGE_MTE)
 
 # The Sanitizer Coverage hooks. A coverage runtime calls them and the fuzzer's
 # runtime defines them; a program compiled with -fsanitize-coverage calls them

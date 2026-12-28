@@ -10,7 +10,7 @@ import unittest
 
 from teapot.arch import X64Architecture, AArch64Architecture, RISCV64Architecture
 from teapot.pipeline import InstrumentationOptions
-from teapot.runtime_contract import RuntimeContractError, capability_bits
+from teapot.runtime_contract import capability_bits
 from runtime_contract_support import fixture_contract
 from test_nested_checkpoint_execution import probe
 from test_coverage_execution import x64_probe

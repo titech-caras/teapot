@@ -191,11 +191,3 @@ def final_link_flags(profile=DEFAULT):
     """Compiler-driver flags for Teapot-owned final links, not baselines."""
     profile_name(profile)
     return ["-Wl,--no-relax"] + (["-Wl,-z,separate-code"] if profile == PURE else [])
-
-
-def objdump_for(compiler):
-    """Use the selected GCC toolchain's sibling objdump."""
-    compiler = str(compiler)
-    if not compiler.endswith("gcc"):
-        raise RiscvProfileError("specify a GCC toolchain driver for pure components")
-    return compiler[:-3] + "objdump"

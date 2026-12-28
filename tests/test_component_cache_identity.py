@@ -1,8 +1,6 @@
 from pathlib import Path
 import importlib.metadata
-import json
 import importlib.util
-import os
 import sys
 import tempfile
 from types import SimpleNamespace

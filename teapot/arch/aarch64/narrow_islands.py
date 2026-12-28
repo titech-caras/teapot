@@ -3,9 +3,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 import gtirb
-from gtirb_functions import Function
 from gtirb_rewriting import Pass, Patch, patch_constraints
-from gtirb_rewriting._modify import make_modify_cache, split_block
 from gtirb_rewriting._modify.edit import edit_byte_interval
 
 from teapot.arch.aarch64.narrow_lookup import original_lookups

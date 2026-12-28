@@ -10,7 +10,7 @@ from teapot.arch import get_arch
 from gtirb_rewriting.abi import _ABIS
 from teapot.pipeline import InstrumentationOptions
 from teapot.riscv_profile import DEFAULT, PURE, PURE_ABI, RiscvProfileError, validate_flags
-from teapot.runtime_contract import RuntimeContractError, capability_bits, load_runtime_contract
+from teapot.runtime_contract import capability_bits, load_runtime_contract
 from runtime_contract_support import runtime_contract
 from test_runtime_contract import edited_contract
 ARCH = "rv64i2p1_m2p0_a2p1_c2p0_zicond1p0_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0_zca1p0"

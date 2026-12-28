@@ -151,11 +151,10 @@ class TransientDiftReplayMixin:
         return assembly, registers, len(clobbered & live)
 
     def _select_replay(self, block, function, inst_idx, required):
-        """Price immutable eager effects; never build or cache an elided body.
+        """Price immutable effects without the test for unchanged labels; never build or cache the final body.
 
-        The same instruction builder created these effects with elision off.
-        Consequently every legal boundary/prefix has the preceding scheduler's
-        exact operations and register cost, irrespective of the new provider.
+        The same instruction builder creates both, so each boundary and prefix
+        needs the same operations and registers, apart from that test.
         This method does not consume effects or change capture/SSA counters.
         """
         # Captures for instruction i are before i, but ordinarily move a batch
@@ -191,11 +190,11 @@ class TransientDiftReplayMixin:
         return best[1:]
 
     def _rebuild_replay_body(self, effects):
-        """Use the same builder only after the eager placement is frozen.
+        """Use the same builder again, with the test for unchanged labels, once the placement is frozen.
 
         Private emission buffers/counters isolate this rebuild from pending
         effects and from any subsequent prefix's pricing. Capture patches were
-        made once during the eager build; here their original slots are read,
+        made once with the effects; here their original slots are read,
         without resolving relocations or allocating GTIRB nodes/UUIDs again.
         """
         emitter = copy(self)
