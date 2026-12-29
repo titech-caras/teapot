@@ -3,6 +3,8 @@ from gtirb_rewriting import Pass, Patch
 from teapot.parts import LANDING, SHARED_PREFIX
 from teapot.utils.symbol_references import reference_name
 
+INVERSE = {"beq": "bne", "bne": "beq", "blt": "bge", "bge": "blt", "bltu": "bgeu", "bgeu": "bltu"}
+
 
 class RISCV64RelaxUnconditionalBranchesPass(Pass):
     """Relax internal branches/jumps and ABI transfers to external functions."""
@@ -56,6 +58,27 @@ class RISCV64RelaxUnconditionalBranchesPass(Pass):
             if not isinstance(expression, gtirb.SymAddrConst):
                 continue
             target = expression.symbol.referent
+            if (isinstance(target, gtirb.ProxyBlock) and expression.offset == 0 and not is_call and
+                    expression.symbol.name.startswith(SHARED_PREFIX)):
+                # Into another part of the same program, which can be the cold half of a function: t1 may be live.
+                # The part that owns the target has put a restore entry there (teapot/parts.py).
+                if LANDING not in expression.symbol.name:
+                    raise ValueError(f"jump at {instruction.address:#x} into another part, to a place without a "
+                                     f"restore entry: {expression.symbol.name}")
+                condition, skip = self._guard(instruction, is_conditional)
+
+                @self.arch.constraints()
+                def to_other_part(ctx, target_name=expression.symbol.name, guard=condition, end=skip,
+                                  short=instruction.size == 2):
+                    # Growth stays the same modulo four, as below.
+                    padding = ".option push\n.option rvc\nc.nop\n.option pop\n" if short else ""
+                    transfer = padding + self.arch.jump_symbol_with_first_spill_restore(target_name, "t0")
+                    return f"{guard}\n{transfer}\n{end}:" if guard else transfer
+
+                replacements.append((block, instruction.address - block.address, instruction.size,
+                                     Patch.from_function(to_other_part)))
+                self.relaxed += 1
+                continue
             if isinstance(target, gtirb.ProxyBlock) and expression.offset == 0 and not is_conditional:
                 # The final address is unknown in this module (including
                 # selected components). Use the psABI long form: ra for a
@@ -67,22 +90,6 @@ class RISCV64RelaxUnconditionalBranchesPass(Pass):
                 # joins never need half a four-byte ABI padding NOP. Keep the
                 # NOP before the transfer so calls still return past the pair.
                 padding = ".option push\n.option rvc\nc.nop\n.option pop" if instruction.size == 2 else ""
-                if is_tail and name.startswith(SHARED_PREFIX):
-                    # Into another part of the same program, which can be the cold half of a function: t1 may be
-                    # live. The part that owns the target has put a restore entry there (teapot/parts.py).
-                    if LANDING not in name:
-                        raise ValueError(f"jump at {instruction.address:#x} into another part, to a place without a "
-                                         f"restore entry: {name}")
-
-                    @self.arch.constraints()
-                    def to_other_part(ctx, target_name=name, prefix=padding):
-                        return f"{prefix}\n{self.arch.jump_symbol_with_first_spill_restore(target_name, 't0')}"
-
-                    replacements.append((block, instruction.address - block.address, instruction.size,
-                                         Patch.from_function(to_other_part)))
-                    self.relaxed += 1
-                    continue
-
                 @self.arch.constraints()
                 def long_external(ctx, target_name=name, call=is_call, hi_label=anchor, prefix=padding):
                     temporary, link = ("ra", "ra") if call else ("t1", "zero")
@@ -138,14 +145,7 @@ class RISCV64RelaxUnconditionalBranchesPass(Pass):
                 )
                 self.direct_landing_pads += 1
 
-            # GNU as expands a distant conditional into inverse-branch + JAL.
-            # Beyond JAL reach that still overflows; branch over our existing
-            # register-preserving long transfer on the untaken path instead.
-            skip = f".L__rv64_relax_skip_{self.arch.next_label_number('pcrel')}__teapot__"
-            inverse = {"beq":"bne", "bne":"beq", "blt":"bge", "bge":"blt",
-                       "bltu":"bgeu", "bgeu":"bltu"}
-            condition = (self.arch.retarget_last_operand(
-                inverse[instruction.mnemonic], instruction.op_str, skip) if is_conditional else "")
+            condition, skip = self._guard(instruction, is_conditional)
 
             @self.arch.constraints()
             def long_jump(ctx, target_name=landing_name, guard=condition, end=skip):
@@ -162,6 +162,16 @@ class RISCV64RelaxUnconditionalBranchesPass(Pass):
 
         for block, offset, size, patch in replacements:
             rewriting_ctx.replace_at(block, offset, size, patch)
+
+    def _guard(self, instruction, is_conditional):
+        """What stands before a long transfer, and the label behind it.
+
+        GNU as expands a distant conditional into inverse-branch + JAL. Beyond JAL reach that still overflows; branch
+        over the register-preserving long transfer on the untaken path instead.
+        """
+        skip = f".L__rv64_relax_skip_{self.arch.next_label_number('pcrel')}__teapot__"
+        return (self.arch.retarget_last_operand(INVERSE[instruction.mnemonic], instruction.op_str, skip)
+                if is_conditional else ""), skip
 
     def end_module(self, module, functions):
         print(

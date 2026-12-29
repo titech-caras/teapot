@@ -16,6 +16,7 @@ from teapot.parts import PartError, Plan, SHARED_PREFIX
 from teapot.pipeline import TeapotPipeline
 from teapot.utils.reproducible import load_ir
 import linked_places
+import live_registers
 from runtime_contract_support import fixture_contract
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -225,7 +226,7 @@ def functions(objdump, nm, program):
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("ddisasm", "gtirb-pprinter", "cmake")), "needs the image")
 class PartsTests(unittest.TestCase):
-    def build(self, machine, root, cxx, coverage=False):
+    def build(self, machine, root, cxx, coverage=False, texts=None):
         """{number of parts: linked program}, and the original"""
         tools = MACHINES[machine]
         (root / "input").write_bytes(bytes([1, 200, 4, 6, 14, 24, 3]))
@@ -237,9 +238,11 @@ class PartsTests(unittest.TestCase):
         source = root / ("program.cpp" if cxx else "program.c")
         source.write_text(CXX_PROGRAM if cxx else PROGRAM)
         sources = [source]
-        if machine == "riscv64" and not cxx:
+        if texts is not None:
+            source.write_text(texts[0])
+        if texts is not None or machine == "riscv64" and not cxx:
             sources.append(root / "split.S")
-            sources[1].write_text(SPLIT)
+            sources[1].write_text(texts[1] if texts is not None else SPLIT)
         # Position-independent code takes the address of a global function from the GOT on AArch64.
         run(compiler, "-O2", *(["-fPIC"] if machine == "aarch64" else []), "-no-pie", "-Wl,--emit-relocs", *sources,
             "-o", root / "original")
@@ -261,7 +264,7 @@ class PartsTests(unittest.TestCase):
                              "--cache", root / "cache", "--out", f"{out}{again}", "--ddisasm", "ddisasm",
                              "--pprinter", "gtirb-pprinter", "--cc", tools["cc"], "--parts", count, cwd=ROOT)
                 self.assertIn(f'"cache_hits": {int(bool(again))}', result.stdout)
-                if machine == "aarch64" and not cxx and not again:
+                if machine == "aarch64" and not cxx and not again and texts is None:
                     self.assertRegex(result.stdout, r"value translation: [1-9]\d* dispatches")
             objects = sorted(out.glob("component-*.o"))
             self.assertEqual(len(objects), count)
@@ -297,6 +300,21 @@ class PartsTests(unittest.TestCase):
             self.assertTrue(reports[1])
             self.assertEqual(reports[1], reports[3])
             return code
+
+    def test_registers_that_are_live_between_the_halves_of_a_function(self):
+        for machine, tools in MACHINES.items():
+            with self.subTest(machine=machine), tempfile.TemporaryDirectory() as directory:
+                if not shutil.which(tools["cc"]):
+                    self.skipTest("needs the image")
+                root = Path(directory)
+                programs, original = self.build(machine, root, False, texts=live_registers.program(machine))
+                self.assertRegex(run(*tools["run"], original).stdout, "^0 registers wrong")
+                halves = [re.search(rf"^\S+ t {name}$", run(tools["objdump"].replace("objdump", "nm"), part).stdout, re.M | re.I)
+                          for name in ("live", "live_cold") for part in sorted((root / "out3").glob("component-*.o"))]
+                self.assertNotEqual([bool(found) for found in halves[:3]], [bool(found) for found in halves[3:]])
+                for count, program in programs.items():
+                    with self.subTest(machine=machine, parts=count):
+                        self.assertEqual(run(*tools["run"], program).stdout, run(*tools["run"], original).stdout)
 
     def test_coverage(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -23,6 +23,10 @@ def _aarch64_branches(data):
     for index, word in enumerate(array.array("I", data)):
         if word >> 26 & 31 == 5:  # B, BL
             yield 4 * index, 4 * _signed(word & 0x3ffffff, 26)
+        elif word >> 24 == 0x54 or word >> 25 & 63 == 0x1a:  # B.cond, CBZ, CBNZ
+            yield 4 * index, 4 * _signed(word >> 5 & 0x7ffff, 19)
+        elif word >> 25 & 63 == 0x1b:  # TBZ, TBNZ
+            yield 4 * index, 4 * _signed(word >> 5 & 0x3fff, 14)
 
 
 def _riscv_branches(data):
@@ -30,12 +34,18 @@ def _riscv_branches(data):
     while offset + 2 <= len(data):
         half = int.from_bytes(data[offset:offset + 2], "little")
         if half & 3 != 3:
+            if half & 0xc003 == 0xc001:  # C.BEQZ, C.BNEZ
+                bits = ((12, 1, 8), (10, 3, 3), (5, 3, 6), (3, 3, 1), (2, 1, 5))
+                yield offset, _signed(sum((half >> at & mask) << to for at, mask, to in bits), 9)
             if half & 0xe003 == 0xa001:  # C.J
                 bits = ((12, 1, 11), (11, 1, 4), (9, 3, 8), (8, 1, 10), (7, 1, 6), (6, 1, 7), (3, 7, 1), (2, 1, 5))
                 yield offset, _signed(sum((half >> at & mask) << to for at, mask, to in bits), 12)
             offset += 2
             continue
         word = int.from_bytes(data[offset:offset + 4], "little")
+        if word & 0x7f == 0x63:  # BEQ and the like
+            yield offset, _signed(word >> 31 << 12 | (word >> 7 & 1) << 11 | (word >> 25 & 0x3f) << 5 |
+                                  (word >> 8 & 15) << 1, 13)
         if word & 0x7f == 0x6f:  # JAL
             yield offset, _signed(word >> 31 << 20 | (word >> 12 & 0xff) << 12 | (word >> 20 & 1) << 11 |
                                   (word >> 21 & 0x3ff) << 1, 21)

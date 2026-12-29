@@ -54,7 +54,7 @@ def eh_cfi_entries(elf, path):
     this is not a final executable load-address or unwind-execution proof.
     """
     if elf['e_machine'] not in ('EM_RISCV', 'EM_AARCH64') or elf['e_type'] != 'ET_REL':
-        return elf.get_dwarf_info().EH_CFI_entries()
+        return elf.get_dwarf_info().EH_CFI_entries() if elf.get_section_by_name('.eh_frame') is not None else []
     recipes = RISCV_CFI_RELOCATIONS if elf['e_machine'] == 'EM_RISCV' else AARCH64_CFI_RELOCATIONS
     eh_index = elf.get_section_index('.eh_frame')
     if eh_index is None:

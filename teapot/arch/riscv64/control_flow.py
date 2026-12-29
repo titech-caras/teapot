@@ -290,7 +290,9 @@ class RISCV64ControlFlowPatchesMixin:
     @staticmethod
     def is_jump_at(contents, offset) -> bool:
         half = int.from_bytes(contents[offset:offset + 2], "little")
-        return half & 0xfff == 0x6f or half & 0xe003 == 0xa001  # jal zero, c.j
+        if half & 3 == 3:
+            return half & 0xfff == 0x6f or half & 0x7f == 0x63  # jal zero, and conditional branches
+        return half & 3 == 1 and half >> 13 in (5, 6, 7)  # c.j, c.beqz, c.bnez
 
     def is_control_transfer_instruction(self, instruction) -> bool:
         mnemonic = instruction.mnemonic

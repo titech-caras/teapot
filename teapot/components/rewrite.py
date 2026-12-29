@@ -19,6 +19,7 @@ from teapot.arch.riscv64.relocation_audit import audit_branch_relocations
 from teapot.arch.riscv64.skipped_anchors import (PRINTER_SKIPPED_SECTIONS, rebind_skipped_anchors,
                                                  remaining_skipped_highs)
 from teapot.components.common import dump, reject, require, run, sha
+from teapot.components.layout import BRANCH_RANGE, component_executable_span
 from teapot.components.conversion import convert_module, order_startup_arrays, rename_private_export_namesakes
 from teapot.components.exports import component_bindings, exports
 from teapot.components.frontend import frontend_argv, validate_frontend_diagnostics
@@ -232,6 +233,11 @@ def build_parts(args, item, component_id, own_exports, pipeline, count, director
                 "files": {f"{folder.name}/{name}": sha(folder / name) for name in recorded}}
 
     parts = run_parts(pipeline, plan, args.part_jobs, directory, complete)
+    if isa == 'ARM64':
+        size = sum(component_executable_span(dict(cache_path=directory / part["directory"])) for part in parts)
+        if size > BRANCH_RANGE:  # they branch directly into each other and into the runtime
+            reject('PARTS_BEYOND_BRANCH_RANGE', item['path'],
+                   f'{size >> 20} MiB of rewritten code; the parts of an AArch64 program can have {BRANCH_RANGE >> 20}')
     defined = [name for part in parts for name in part["exports"]]
     require(sorted(defined) == sorted(own_exports), "each export has to be in one part")
     for row, *labels in zip(anchor_rebinds, *(part.pop("anchor_labels") for part in parts)):

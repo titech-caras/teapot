@@ -117,7 +117,9 @@ A rewrite needs about 90 KB of memory for each instruction, and one CPU core doe
 
 The processes share the analysis of the whole program, here 1 to 3 GiB, which is contained in these numbers.
 
-Each part becomes an object file of its own in the output folder, so nothing changes for the link. Libraries are not cut. The option does not work together with `--preserve-selected-lifecycle`.
+Each part becomes an object file of its own in the output folder, so nothing changes for the link. An AArch64 program can have 127 MiB of rewritten code in all parts together (else `PARTS_BEYOND_BRANCH_RANGE`), because the parts jump directly into each other. Libraries are not cut. The option does not work together with `--preserve-selected-lifecycle`.
+
+To check the cutting itself with a program that also fits in one part: link both with `-Wl,--emit-relocs`, and compare what `places` of `tests/linked_places.py` returns for the two files, before `validate_linked`. It lists what each function names and uses only the finished files.
 
 ### Others
 

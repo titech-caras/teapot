@@ -10,6 +10,7 @@ from capstone import CS_OP_IMM, CS_OP_REG
 
 from teapot.arch.aarch64.architecture import AArch64Architecture
 from teapot.arch.aarch64.operands import aarch64_register_number
+from teapot.parts import SHARED_PREFIX
 from teapot.passes.mixins import VisitorPassMixin
 from teapot.passes.mixins.visitor_pass_mixin import block_order
 from teapot.passes.common.aarch64_preserving_transfers import (
@@ -113,13 +114,18 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
             return
         if target.symbol.name.startswith('.L__teapot_ip_continue'):
             return  # the fixed, local skip over an eight-byte restore landing
-        if target.address is None:
+        shared = target.symbol.name.startswith(SHARED_PREFIX)
+        if shared and instruction.mnemonic.lower() in ("b", "bl"):
+            # Into another part of the same program (teapot/parts.py), where X16 can be live. All parts together are
+            # small enough for a direct branch; the audit of the linked program refuses a veneer.
+            return
+        if target.address is None and not shared:
             self._relax_external_direct_branch(block, instruction, inst_offset, target)
             return
 
         cross_section = (self.large_image and isinstance(target.symbol.referent, gtirb.CodeBlock)
                          and target.symbol.referent.byte_interval.section is not block.byte_interval.section)
-        if not cross_section and not self._branch_out_of_range(
+        if not shared and not cross_section and not self._branch_out_of_range(
                 block, inst_offset, instruction.mnemonic, target.address):
             return
 
