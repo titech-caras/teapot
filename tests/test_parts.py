@@ -113,6 +113,14 @@ MACHINES = {
         link=["-B/usr/lib/llvm-18/bin", "-Wl,--emit-relocs", "-l:libasan.so.5"],
         run=["qemu-aarch64", "-R", "0x40000000000", "-s", "33554432", "-L", "/usr/aarch64-linux-gnu"],
         external=["/usr/aarch64-linux-gnu/lib/libc.so.6", "/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1"]),
+    "riscv64": dict(
+        cc="riscv64-linux-gnu-gcc", objdump="riscv64-linux-gnu-objdump",
+        cmake=["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=riscv64",
+               "-DCMAKE_C_COMPILER=riscv64-linux-gnu-gcc", "-DCMAKE_ASM_COMPILER=riscv64-linux-gnu-gcc",
+               "-DTEAPOT_DIFT_LAYOUT=riscv64-sv39"],
+        link=["-B/usr/lib/llvm-18/bin", "-Wl,--no-relax", "-lasan"],
+        run=["qemu-riscv64", "-R", "0x4000000000", "-s", "33554432", "-L", "/usr/riscv64-linux-gnu"],
+        external=["/usr/riscv64-linux-gnu/lib/libc.so.6", "/usr/riscv64-linux-gnu/lib/ld-linux-riscv64-lp64d.so.1"]),
 }
 
 
@@ -218,6 +226,12 @@ class PartsTests(unittest.TestCase):
         for cxx in (False, True):
             with self.subTest(cxx=cxx):
                 self.check("aarch64", cxx)
+
+    @unittest.skipUnless(shutil.which("riscv64-linux-gnu-gcc") and shutil.which("qemu-riscv64"), "needs the image")
+    def test_riscv64(self):
+        for cxx in (False, True):
+            with self.subTest(cxx=cxx):
+                self.check("riscv64", cxx)
 
 
 @unittest.skipUnless(shutil.which("ddisasm"), "needs the image")

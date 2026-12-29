@@ -386,6 +386,7 @@ def _cut(pipeline, part):
     pipeline.state.pads.replace(type(pads)(*(frozenset(blocks & alive) for blocks in (
         pads.padded_blocks, pads.copy_blocks, pads.resumptions))))
     pipeline.checkpoint_block_uuids &= alive
+    pipeline.landing_pad_targets &= alive
     pipeline._refresh_register_analysis()
 
 

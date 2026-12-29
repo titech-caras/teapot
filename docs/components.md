@@ -115,7 +115,7 @@ A rewrite needs about 90 KB of memory for each instruction, and one CPU core doe
 
 The processes share the analysis of the whole program, here 1 to 1.5 GiB, which is contained in these numbers.
 
-Each part becomes an object file of its own in the output folder, so nothing changes for the link. Libraries are not cut. The option is not available for RISC-V and not together with `--preserve-selected-lifecycle`.
+Each part becomes an object file of its own in the output folder, so nothing changes for the link. Libraries are not cut. The option does not work together with `--preserve-selected-lifecycle`.
 
 ### Others
 

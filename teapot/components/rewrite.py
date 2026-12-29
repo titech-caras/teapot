@@ -28,7 +28,7 @@ from teapot.components.unwind import eh_cfi_entries
 from teapot.configs.runtime import SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.fault_risc_assembly import emit_fault_risc_scopes, fault_risc_assembler_flags
-from teapot.parts import PartError, Plan, run_parts
+from teapot.parts import Plan, run_parts
 from teapot.passes.mixins.visitor_pass_mixin import block_order
 from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import record_got_relocations
 from teapot.pipeline import TeapotPipeline, refuse_reserved_names
@@ -174,6 +174,19 @@ def name_sections(args, isa, pipeline, component_id):
     return guard_count
 
 
+def check_skipped_anchors(args, item, module, anchor_rebinds):
+    """Refuse an address that the printer would write as 0, and note the printed copies of each rebound one."""
+    skipped = PRINTER_SKIPPED_SECTIONS | ({".init", ".fini"} if item["role"] == "selected" and
+                                          not args.preserve_selected_lifecycle else frozenset())
+    remaining = remaining_skipped_highs(module, skipped)
+    if remaining:
+        reject('RV64_SKIPPED_PCREL_TARGET', item['path'],
+               f'{len(remaining)} PC-relative HI would print as 0, first {remaining[0]}')
+    names = {symbol.name for symbol in module.symbols}
+    for row in anchor_rebinds:  # the printed copies of each site label (normal and transient)
+        row['labels'] = [name for name in (row['label'], row['label'] + SYMBOL_SUFFIX) if name in names]
+
+
 def component_record(args, item, component_id, own_exports, **facts):
     isa, _ = for_machine(item['machine'])
     return {"component_id": component_id, "role": item["role"], "input_sha256": item["sha256"],
@@ -189,11 +202,9 @@ def component_record(args, item, component_id, own_exports, **facts):
             "liveness_contract": "standalone-ddisasm-abi-v1; missing instruction masks all-live", **facts}
 
 
-def build_parts(args, item, component_id, own_exports, pipeline, count, directory, facts):
+def build_parts(args, item, component_id, own_exports, pipeline, count, directory, anchor_rebinds, facts):
     """The program in several parts (teapot/parts.py). Each becomes an object file of its own."""
     isa, _ = for_machine(item['machine'])
-    if isa == 'RISCV64':
-        raise PartError("--parts is not implemented for RISC-V")
     started = time.monotonic()
     unwound = [next(iter(sorted(pipeline.ir.modules[0].code_blocks_at(fde["start"]), key=block_order)), None)
                for fde in item["application_fdes"]]
@@ -204,22 +215,31 @@ def build_parts(args, item, component_id, own_exports, pipeline, count, director
 
     def complete(number, folder):
         part_id = pipeline.linked_component.component_id
+        if isa == 'RISCV64':
+            check_skipped_anchors(args, item, pipeline.module, anchor_rebinds)
         guard_count = name_sections(args, isa, pipeline, part_id)
         order_startup_arrays(args, pipeline.module, item, 0)
         own = {name for name in own_exports
                if any(isinstance(symbol.referent, gtirb.CodeBlock) for symbol in pipeline.module.symbols_named(name))}
         recorded = print_component(args, item, pipeline.ir, folder)
-        validate_object(folder / "component.o", part_id, own, ranges[number], item['machine'], args.target_identification)
+        validate_object(folder / "component.o", part_id, own, ranges[number], item['machine'],
+                        args.target_identification, riscv_profile=args.contract.riscv_profile)
+        if isa == 'RISCV64':
+            dump(folder / 'branch-range-audit.json', audit_branch_relocations(folder / 'component.o'))
+            recorded.append('branch-range-audit.json')
         return {"component_id": part_id, "guard_count": guard_count, "isa": isa, "exports": sorted(own),
-                "directory": folder.name, "files": {f"{folder.name}/{name}": sha(folder / name) for name in recorded}}
+                "directory": folder.name, "anchor_labels": [row.get("labels", []) for row in anchor_rebinds],
+                "files": {f"{folder.name}/{name}": sha(folder / name) for name in recorded}}
 
     parts = run_parts(pipeline, plan, args.part_jobs, directory, complete)
     defined = [name for part in parts for name in part["exports"]]
     require(sorted(defined) == sorted(own_exports), "each export has to be in one part")
+    for row, *labels in zip(anchor_rebinds, *(part.pop("anchor_labels") for part in parts)):
+        row["labels"] = [label for found in labels for label in found]
     files = ["key.json", "lift.gtirb", "selected-version-bindings.json",
              "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json"]
     result = component_record(
-        args, item, component_id, own_exports, **facts, riscv_anchor_rebinds=[], parts=parts,
+        args, item, component_id, own_exports, **facts, riscv_anchor_rebinds=anchor_rebinds, parts=parts,
         guard_count=sum(part["guard_count"] for part in parts), rewrite_seconds=time.monotonic() - started,
         files={**{name: sha(directory / name) for name in files},
                **{name: digest for part in parts for name, digest in part.pop("files").items()}})
@@ -267,22 +287,14 @@ def build_component(args, item, key_data, component_id, selected_symbols, priori
                               runtime_contract=args.contract, value_translation=value_translation)
     parts = key_data.get('context', {}).get('parts', 1) if item['role'] == 'executable' else 1
     if parts > 1:
-        return build_parts(args, item, component_id, own_exports, pipeline, parts, directory, dict(
+        return build_parts(args, item, component_id, own_exports, pipeline, parts, directory, anchor_rebinds, dict(
             private_export_namesakes=private_namesakes, library_tls=library_tls,
             frontend_diagnostics=frontend_diagnostics))
     started = time.monotonic()
     pipeline.run()
     rewrite_seconds = time.monotonic() - started
     if isa == 'RISCV64':
-        skipped = PRINTER_SKIPPED_SECTIONS | ({".init", ".fini"} if item["role"] == "selected" and
-                                              not args.preserve_selected_lifecycle else frozenset())
-        remaining = remaining_skipped_highs(module, skipped)
-        if remaining:
-            reject('RV64_SKIPPED_PCREL_TARGET', item['path'],
-                   f'{len(remaining)} PC-relative HI would print as 0, first {remaining[0]}')
-        names = {symbol.name for symbol in module.symbols}
-        for row in anchor_rebinds:  # the printed copies of each site label (normal and transient)
-            row['labels'] = [name for name in (row['label'], row['label'] + SYMBOL_SUFFIX) if name in names]
+        check_skipped_anchors(args, item, module, anchor_rebinds)
     guard_count = name_sections(args, isa, pipeline, component_id)
     order_startup_arrays(args, module, item, priority)
     del pipeline  # the analyses are done, and the printer needs the memory
