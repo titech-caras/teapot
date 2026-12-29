@@ -15,6 +15,7 @@ from teapot.datacls.linked_component import LinkedComponent
 from teapot.parts import PartError, Plan, SHARED_PREFIX
 from teapot.pipeline import TeapotPipeline
 from teapot.utils.reproducible import load_ir
+import linked_places
 from runtime_contract_support import fixture_contract
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -223,7 +224,7 @@ class PartsTests(unittest.TestCase):
             "-o", root / "original")
         run("cmake", "-S", ROOT / "libcheckpoint", "-B", root / "runtime", "-DBUILD_TESTING=OFF", *tools["cmake"])
         run("cmake", "--build", root / "runtime", "--target", "checkpoint", "-j", "2")
-        programs = {}
+        programs, named = {}, {}
         for count in (1, 3):
             out = root / f"out{count}"
             for again in ("", "-again") if count > 1 else ("",):
@@ -239,9 +240,16 @@ class PartsTests(unittest.TestCase):
             self.assertEqual(len(objects), count)
             programs[count] = root / f"program{count}"
             run(compiler, "-fuse-ld=lld", "-no-pie", "-nostartfiles", f"-Wl,-T,{out / 'layout.ld'}", *objects,
-                f"-L{root / 'runtime'}", "-lcheckpoint", *tools["link"], "-o", programs[count])
+                f"-L{root / 'runtime'}", "-lcheckpoint", "-Wl,--emit-relocs", *tools["link"], "-o", programs[count])
+            if machine != "x64":  # there the code is the same, instruction by instruction
+                named[count] = linked_places.places(programs[count])  # validate_linked can remove the relocations
             run(sys.executable, "-m", "teapot.components.validate_linked", "--inputs", out / "inputs.json",
                 programs[count], cwd=ROOT)
+        if named:
+            self.assertGreater(sum(map(len, named[1].values())), 100)
+            self.assertEqual(set(named[1]), set(named[3]))
+            for function in named[1]:
+                self.assertEqual(named[1][function], named[3][function], function)
         return programs, root / "original"
 
     def check(self, machine, cxx=False):
