@@ -1,3 +1,7 @@
+import io
+import os
+import re
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -31,6 +35,42 @@ class LLVMWorkerTests(unittest.TestCase):
         finally:
             service.close()
         self.assertIsNone(service.process)
+
+    def test_a_forked_process_has_its_own_worker(self):
+        # Several processes that continue after a fork, as the parts of a program do, must never see an answer to
+        # another one. The parent's worker runs before the fork and is still usable after it.
+        obj = object.__new__(TextDiftLLVMBase)
+        obj._init_llvm_target('x86_64-unknown-linux-gnu')
+        pipeline = tuple((name, getattr(obj.pipeline_options, name))
+                         for name, prop in vars(type(obj.pipeline_options)).items() if isinstance(prop, property))
+
+        def constant(number):
+            code = worker.compile_assembly(IR.replace('i64 %x, 1', f'i64 %x, {number}'), obj._llvm_target_key, pipeline)
+            return [int(value) for value in re.findall(r'(\d{4,})\(%rdi\)', code)]
+
+        self.assertEqual(constant(1000), [1000])
+        pid, children = worker._WORKER.process.pid, []
+        for child in range(4):
+            process = os.fork()
+            if not process:
+                code = 1
+                try:
+                    code = int(any(constant(number) != [number]
+                                   for number in range(2000 + child * 1000, 2100 + child * 1000))
+                               or worker._WORKER.process.pid == pid)
+                finally:
+                    os._exit(code)
+            children.append(process)
+        self.assertEqual([os.waitstatus_to_exitcode(os.waitpid(process, 0)[1]) for process in children], [0] * 4)
+        self.assertEqual(constant(9000), [9000])
+        self.assertEqual(worker._WORKER.process.pid, pid)
+
+    def test_an_answer_to_another_request_is_refused(self):
+        service = worker._CompilerWorker()
+        service.process = SimpleNamespace(
+            stdin=io.StringIO(), stdout=io.StringIO('{"request": "1-1", "assembly": "ret"}\n'))
+        with self.assertRaisesRegex(RuntimeError, 'answered 1-1 instead of'):
+            service.compile(IR, (), ())
 
 
 if __name__ == '__main__':

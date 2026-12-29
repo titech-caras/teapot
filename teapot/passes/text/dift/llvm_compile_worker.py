@@ -3,9 +3,14 @@
 llvmlite's per-module pass-builder path retains native memory even after its
 Python owners close. Exit after bounded work to release that memory. Parent
 memoization and all replay selection remain unchanged; there is no parallelism.
+A forked process (teapot/parts.py) gets a worker of its own: with a shared one, it
+could read the answer to a request of another process. The answers carry the
+number of their request, so that this cannot go unnoticed.
 """
 import atexit
+import itertools
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +22,16 @@ class _CompilerWorker:
     def __init__(self):
         self.process = None
         self.compilations = 0
+        self.requests = itertools.count(1)
+
+    def forget(self):
+        """In a forked process: leave the worker to the parent, whose pipes these are."""
+        process, self.process = self.process, None
+        if process is not None:
+            process.stdin.close()  # nothing is buffered between two requests
+            process.stdout.close()
+            process.returncode = 0  # not a child of this process: nothing to wait for
+            self.requests = itertools.count(1)
 
     def close(self):
         if self.process is not None:
@@ -34,7 +49,8 @@ class _CompilerWorker:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                 encoding='utf-8', bufsize=1)
             self.compilations = 0
-        self.process.stdin.write(json.dumps([ir, target, pipeline]) + '\n')
+        request = f'{os.getpid()}-{next(self.requests)}'
+        self.process.stdin.write(json.dumps([request, ir, target, pipeline]) + '\n')
         self.process.stdin.flush()
         line = self.process.stdout.readline()
         if not line:
@@ -43,6 +59,8 @@ class _CompilerWorker:
             raise RuntimeError(f'LLVM compiler worker exited without a result: {code}')
         response = json.loads(line)
         self.compilations += 1
+        if response['request'] != request:
+            raise RuntimeError(f"LLVM compiler worker answered {response['request']} instead of {request}")
         if 'error' in response:
             raise RuntimeError('LLVM compiler worker: ' + response['error'])
         return response['assembly']
@@ -50,6 +68,7 @@ class _CompilerWorker:
 
 _WORKER = _CompilerWorker()
 atexit.register(_WORKER.close)
+os.register_at_fork(after_in_child=_WORKER.forget)
 
 
 def compile_assembly(ir, target, pipeline):
@@ -62,8 +81,9 @@ def _serve():
     llvm.initialize_all_asmprinters()
     settings = {}
     for line in sys.stdin:
+        request = None
         try:
-            ir, target, pipeline = json.loads(line)
+            request, ir, target, pipeline = json.loads(line)
             key = (tuple(target), tuple(tuple(pair) for pair in pipeline))
             if key not in settings:
                 triple, layout, cpu, features, opt, reloc, codemodel, printmc, jit, abi = target
@@ -86,9 +106,9 @@ def _serve():
                     with builder.getModulePassManager() as manager:
                         manager.run(module, builder)
                 assembly = machine.emit_assembly(module)
-            response = {'assembly': assembly}
+            response = {'request': request, 'assembly': assembly}
         except Exception as error:
-            response = {'error': str(error)}
+            response = {'request': request, 'error': str(error)}
         sys.stdout.write(json.dumps(response) + '\n')
         sys.stdout.flush()
 
