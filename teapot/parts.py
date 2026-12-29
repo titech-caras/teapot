@@ -26,6 +26,7 @@ from gtirb_functions import Function
 from teapot.utils.misc import generate_distinct_label_name
 
 SHARED_PREFIX = "__teapot_part_"
+LANDING = "_landing"  # in the name of a place that other parts jump to, on RISC-V: it gives back the registers of a far jump
 
 
 class PartError(ValueError):
@@ -82,7 +83,8 @@ class Plan:
         self.counter_slices = self._slices(self.counters, (".__branch_counter_",), checkpoints)
         self.exception_slices = [(piece, self.part_at(self.text, places[0]))
                                  for piece, places in self._exception_tables]
-        self.shared = self._shared_symbols(pipeline.value_translation)
+        self.jump_targets = set()  # blocks that code of another part jumps to
+        self.shared = self._shared_symbols(pipeline.value_translation, pipeline.arch)
         self._owner = {block.uuid: self.part_of(block) for interval in (self.text, self.copy)
                        for block in interval.blocks}
         self._function = {}
@@ -226,7 +228,7 @@ class Plan:
         """The part of a block that existed when the plan was made, also while code is being inserted."""
         return self._owner.get(block.uuid)
 
-    def _shared_symbols(self, value_translation):
+    def _shared_symbols(self, value_translation, arch):
         """{(block, at its end): its name between the parts} for every place that another part than its own uses."""
         users = {}
         for dispatch in value_translation.dispatches if value_translation is not None else ():
@@ -238,6 +240,9 @@ class Plan:
                 part = self.part_at(interval, offset)
                 for symbol in expression.symbols:
                     users.setdefault(symbol, set()).add(part)
+                    if (interval in (self.text, self.copy) and self.part_of(symbol.referent) not in (None, part) and
+                            arch.is_jump_at(interval.contents, offset)):
+                        self.jump_targets.add(symbol.referent)
                     if symbol in forwarding:  # an entry of the GOT: the printer writes the symbol behind it
                         users.setdefault(forwarding[symbol], set()).add(part)
         cfi = self.module.aux_data.get("cfiDirectives")
@@ -252,8 +257,15 @@ class Plan:
         crossing.sort(key=lambda symbol: (symbol.name, symbol.uuid.bytes))
         names = {}
         for symbol in crossing:  # one name for each place
-            names.setdefault((symbol.referent, symbol.at_end), f"{SHARED_PREFIX}{len(names)}__teapot__")
+            names.setdefault((symbol.referent, symbol.at_end),
+                             f"{SHARED_PREFIX}{len(names)}{self._landing(symbol.referent)}__teapot__")
         return names
+
+    def _landing(self, block):
+        return LANDING if block in self.jump_targets else ""
+
+    def entry_name(self, block):
+        return SHARED_PREFIX + "entry_" + block.uuid.hex + self._landing(block) + "__teapot__"
 
 
 class Part:
@@ -262,23 +274,22 @@ class Part:
     def __init__(self, plan, number):
         self.plan, self.number = plan, number
         self.entries = {}  # label after a pad -> its name between the parts, for callers in other parts
+        self.landings = set()  # own blocks where jumps from other parts arrive
 
     def owns(self, block):
         """Before the cut."""
         return self.plan.part_of_original(block) == self.number
 
-    @staticmethod
-    def _entry_name(block):
-        return SHARED_PREFIX + "entry_" + block.uuid.hex + "__teapot__"
-
     def entry_symbol(self, block):
         """The label after the pad of a block in another part."""
-        return _external(self.plan.module, self._entry_name(block))
+        return _external(self.plan.module, self.plan.entry_name(block))
 
     def share_entry(self, label, block):
         """The label after the pad of an own block: other parts may use it."""
         if any(self.plan.part_of_original(edge.source) not in (None, self.number) for edge in block.incoming_edges):
-            self.entries[label] = self._entry_name(block)
+            self.entries[label] = self.plan.entry_name(block)
+            if block in self.plan.jump_targets:
+                self.landings.add(label.referent)
 
     def restrict_functions(self):
         """The passes visit the functions of these tables."""
@@ -299,6 +310,7 @@ def rewrite_part(pipeline, plan, number):
     part.restrict_functions()
     pipeline.rewrite()
     _cut(pipeline, part)
+    pipeline.add_restore_entries(part.landings)
     pipeline.finish()
 
 
@@ -487,6 +499,7 @@ def _share_symbols(pipeline, part):
             if symbol.module is None or symbol in got and symbol not in forwarding:
                 raise PartError(f"part {part.number} uses {symbol.name}, which leads to something in another part")
     places = [(*place, name) for place, name in plan.shared.items() if not _is_gone(place[0])]
+    part.landings |= {block for block, _, _ in places if block in plan.jump_targets}
     places += [(label.referent, label.at_end, name) for label, name in part.entries.items()]
     for block, at_end, name in places:
         alias = gtirb.Symbol(name=name, payload=block, at_end=at_end, module=module)

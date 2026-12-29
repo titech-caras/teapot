@@ -287,6 +287,11 @@ class RISCV64ControlFlowPatchesMixin:
         """A direct jump without a link: `jal zero, target`, the real form of j and c.j."""
         return instruction.mnemonic == "jal" and riscv64_link_register(instruction) == "zero"
 
+    @staticmethod
+    def is_jump_at(contents, offset) -> bool:
+        half = int.from_bytes(contents[offset:offset + 2], "little")
+        return half & 0xfff == 0x6f or half & 0xe003 == 0xa001  # jal zero, c.j
+
     def is_control_transfer_instruction(self, instruction) -> bool:
         mnemonic = instruction.mnemonic
         return mnemonic in {"jal", "jalr"} or mnemonic.startswith("b")

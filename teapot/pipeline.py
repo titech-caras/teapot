@@ -389,6 +389,13 @@ class TeapotPipeline:
         if not self.arch.run_text_passes_before_transient():
             self._run_text_passes()
 
+    def add_restore_entries(self, blocks):
+        """Own blocks where far jumps from other parts arrive (teapot/parts.py)."""
+        if blocks:
+            pass_manager = PassManager()
+            pass_manager.add(self.arch.restore_entries_pass(blocks, self.text_section))
+            self._run_pass_manager(pass_manager, "restore entries")
+
     def finish(self):
         """What follows the last insertion of code: pads, branch distances, tables, the record and the final checks."""
         # Anchor the pads after every pass that writes to the copy: an indirect

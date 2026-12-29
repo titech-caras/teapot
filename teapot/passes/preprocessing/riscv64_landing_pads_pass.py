@@ -1,5 +1,5 @@
 import gtirb
-from gtirb_rewriting import Patch, RewritingContext
+from gtirb_rewriting import Pass, Patch, RewritingContext
 
 from teapot.datacls.copied_section_mapping import CopiedSectionMapping
 from teapot.passes.mixins import ArchSpecificPassMixin, VisitorPassMixin
@@ -57,3 +57,16 @@ class RISCV64LandingPadsPass(ArchSpecificPassMixin, VisitorPassMixin):
             transient_block, 0, Patch.from_function(
                 self.arch.restore_landing_entry_patch(original_block_uuid)))
         self.padded_blocks.add(original_block_uuid)
+
+
+class RISCV64RestoreEntriesPass(Pass):
+    """The same at blocks that code of other parts of the program jumps to, in normal text and in the copy."""
+
+    def __init__(self, blocks, text_section, arch):
+        self.blocks, self.text_section, self.arch = blocks, text_section, arch
+
+    def begin_module(self, module, functions, rewriting_ctx):
+        for block in sorted(self.blocks, key=lambda block: (block.section.name, block.offset, block.uuid.int)):
+            marker = block.contents[:len(self.arch.nop_bytes)] == self.arch.nop_bytes
+            rewriting_ctx.insert_at(block, 0, Patch.from_function(self.arch.restore_landing_entry_patch(
+                block.uuid, normal_text=block.section is self.text_section, preserve_marker=marker)))

@@ -32,6 +32,10 @@ __attribute__((noinline, noreturn)) void leave(int code) { printf("leaving\n"); 
 __attribute__((noinline)) int add(int a, int b) { return a + b; }
 __attribute__((noinline)) int sub(int a, int b) { if (b > 1000) leave(3); return a - b; }
 __attribute__((noinline)) int twice(int a, int b) { look(a); return add(a, b) + sub(a, b); }
+int split(int x);
+#ifndef __riscv
+__attribute__((noinline)) int split(int x) { return x ? 2 * x + 1007 : 1007; }
+#endif
 int (*const operations[])(int, int) = {add, sub, twice};
 int (*volatile chosen)(int, int);
 __attribute__((noinline)) int choose(int kind, int a) {
@@ -68,12 +72,34 @@ int main(int argc, char **argv) {
     sum += chosen(n, 1);
     for (size_t i = 0; i < n; i++) {
         look(buf[i]);
+        sum += split(buf[i] & 3);
         sum += choose(buf[i] % 20, buf[i]) + operations[buf[i] % 3](sum, buf[i]);
     }
     printf("read %zu bytes, %d\n", n, sum);
     if (n > 8) leave(4);
     return 0;
 }
+"""
+
+# The same split() as compilers write a function with a rare half: far from each other, with registers live over both
+# jumps, here t1, which a far jump between two ordinary functions may change.
+SPLIT = """
+.text
+.globl split
+.type split,@function
+split: li t1,1000
+addi t1,t1,7
+bnez a0,1f
+2: add a0,a0,t1
+ret
+1: jal zero,split_cold
+.size split,.-split
+.section .text.unlikely,"ax",@progbits
+.type split_cold,@function
+split_cold: slli a0,a0,1
+jal zero,2b
+.size split_cold,.-split_cold
+.section .note.GNU-stack,"",@progbits
 """
 
 # Exceptions that cross several functions, with clean-up on the way; one is thrown again.
@@ -188,8 +214,12 @@ class PartsTests(unittest.TestCase):
                 external.append(run(compiler, "-print-file-name=" + name).stdout.strip())
         source = root / ("program.cpp" if cxx else "program.c")
         source.write_text(CXX_PROGRAM if cxx else PROGRAM)
+        sources = [source]
+        if machine == "riscv64" and not cxx:
+            sources.append(root / "split.S")
+            sources[1].write_text(SPLIT)
         # Position-independent code takes the address of a global function from the GOT on AArch64.
-        run(compiler, "-O2", *(["-fPIC"] if machine == "aarch64" else []), "-no-pie", "-Wl,--emit-relocs", source,
+        run(compiler, "-O2", *(["-fPIC"] if machine == "aarch64" else []), "-no-pie", "-Wl,--emit-relocs", *sources,
             "-o", root / "original")
         run("cmake", "-S", ROOT / "libcheckpoint", "-B", root / "runtime", "-DBUILD_TESTING=OFF", *tools["cmake"])
         run("cmake", "--build", root / "runtime", "--target", "checkpoint", "-j", "2")

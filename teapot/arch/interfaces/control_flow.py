@@ -62,6 +62,11 @@ class ArchitectureControlFlowMixin(ABC):
     def is_control_transfer_instruction(self, instruction) -> bool:
         return False
 
+    @staticmethod
+    def is_jump_at(contents, offset) -> bool:
+        """Whether a jump stands there whose far form, into another part of the program, needs registers (teapot/parts.py)."""
+        return False
+
     def is_direct_transfer_instruction(self, instruction) -> bool:
         """True for a branch or call whose target is an immediate operand."""
         return False

@@ -1,5 +1,6 @@
 import gtirb
 from gtirb_rewriting import Pass, Patch
+from teapot.parts import LANDING, SHARED_PREFIX
 from teapot.utils.symbol_references import reference_name
 
 
@@ -66,6 +67,21 @@ class RISCV64RelaxUnconditionalBranchesPass(Pass):
                 # joins never need half a four-byte ABI padding NOP. Keep the
                 # NOP before the transfer so calls still return past the pair.
                 padding = ".option push\n.option rvc\nc.nop\n.option pop" if instruction.size == 2 else ""
+                if is_tail and name.startswith(SHARED_PREFIX):
+                    # Into another part of the same program, which can be the cold half of a function: t1 may be
+                    # live. The part that owns the target has put a restore entry there (teapot/parts.py).
+                    if LANDING not in name:
+                        raise ValueError(f"jump at {instruction.address:#x} into another part, to a place without a "
+                                         f"restore entry: {name}")
+
+                    @self.arch.constraints()
+                    def to_other_part(ctx, target_name=name, prefix=padding):
+                        return f"{prefix}\n{self.arch.jump_symbol_with_first_spill_restore(target_name, 't0')}"
+
+                    replacements.append((block, instruction.address - block.address, instruction.size,
+                                         Patch.from_function(to_other_part)))
+                    self.relaxed += 1
+                    continue
 
                 @self.arch.constraints()
                 def long_external(ctx, target_name=name, call=is_call, hi_label=anchor, prefix=padding):
