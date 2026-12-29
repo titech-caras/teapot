@@ -65,6 +65,10 @@ def component_executable_span(component):
         return total
 
 
+# What a direct AArch64 branch reaches, less some room for the runtime between the sections.
+BRANCH_RANGE = 128 * 1024 * 1024 - 1024 * 1024
+
+
 def aarch64_component_layout(components):
     """Keep every component's code and its transient copy adjacent.
 
@@ -82,12 +86,14 @@ def aarch64_component_layout(components):
     Each selected DT_INIT is reached through an init-array pointer, but its BL
     to the library's own call_weak_fn needs to stay in range.
     """
+    if len(components) < 2:
+        return None  # nothing to keep apart; see runtime_between
     spans = [component_executable_span(component) for component in components]
-    if not components or any(span is None for span in spans):
+    if any(span is None for span in spans):
         return None
     # Below the direct-branch range the original grouping is already safe.
     # Leaving it untouched keeps every smaller closure's final link identical.
-    if sum(spans) <= 134217728 - 1048576:
+    if sum(spans) <= BRANCH_RANGE:
         return None
     order = [0, *sorted(range(1, len(components)), key=spans.__getitem__)]
     layout = ["SECTIONS {",
@@ -112,6 +118,20 @@ def aarch64_component_layout(components):
                "    __teapot_linked_transient_end = .;",
                "  }"]
     return layout
+
+
+def runtime_between(components):
+    """Put the runtime and other native code between the text and the transient copy of one large component.
+
+    In front of them, it is out of reach for the far end of both. The linker would add veneers that overwrite x16,
+    and the audit of the linked program refuses these. The empty description keeps the usual input sections of
+    .text; the INSERT only moves it.
+    """
+    if len(components) != 1 or components[0].get('isa') != 'ARM64':
+        return []
+    if (component_executable_span(components[0]) or 0) <= BRANCH_RANGE:
+        return []
+    return ["SECTIONS {", "  .text : { }", "} INSERT AFTER .teapot_component_text;"]
 
 
 def component_layout(components, target_identification='software', tls=None):
@@ -154,6 +174,8 @@ def component_layout(components, target_identification='software', tls=None):
     # runtime's __start_/__stop_ walk refers to them.
     layout += ["    __guard_end__teapot__ = .; }",
                "  teapot_contract : ALIGN(8) { KEEP(*(teapot_contract)) }", "} INSERT AFTER .data;"]
+    if target_identification == 'software':
+        layout += runtime_between(components)
     if any(component.get('isa') in ('X64', 'ARM64') for component in components):
         layout.append((_ROOT / 'scripts/X64EarlyRuntime.ld').read_text())
     elif any(component.get('isa') == 'RISCV64' for component in components):
