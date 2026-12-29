@@ -103,6 +103,27 @@ jal zero,2b
 .section .note.GNU-stack,"",@progbits
 """
 
+# In place of a fuzzer: prints how often each coverage counter was hit.
+COUNTERS = """
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+static uint32_t *first, *last;
+static unsigned hits[4096];
+static void show(void) {
+    fprintf(stderr, "COUNTERS");
+    for (long i = 0; i < last - first; i++) fprintf(stderr, " %u", hits[i]);
+    fprintf(stderr, "\\n");
+}
+void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *stop) {
+    first = start, last = stop;
+    for (uint32_t i = 0; start + i < stop; i++) start[i] = i + 1;
+    atexit(show);
+}
+void __sanitizer_cov_trace_pc_guard(uint32_t *guard) { hits[guard - first]++; }
+void hfuzz_trace_pc(uintptr_t pc) { (void)pc; }
+"""
+
 # Exceptions that cross several functions, with clean-up on the way; one is thrown again.
 CXX_PROGRAM = r"""
 #include <cstdio>
@@ -204,7 +225,7 @@ def functions(objdump, nm, program):
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("ddisasm", "gtirb-pprinter", "cmake")), "needs the image")
 class PartsTests(unittest.TestCase):
-    def build(self, machine, root, cxx):
+    def build(self, machine, root, cxx, coverage=False):
         """{number of parts: linked program}, and the original"""
         tools = MACHINES[machine]
         (root / "input").write_bytes(bytes([1, 200, 4, 6, 14, 24, 3]))
@@ -222,7 +243,13 @@ class PartsTests(unittest.TestCase):
         # Position-independent code takes the address of a global function from the GOT on AArch64.
         run(compiler, "-O2", *(["-fPIC"] if machine == "aarch64" else []), "-no-pie", "-Wl,--emit-relocs", *sources,
             "-o", root / "original")
-        run("cmake", "-S", ROOT / "libcheckpoint", "-B", root / "runtime", "-DBUILD_TESTING=OFF", *tools["cmake"])
+        run("cmake", "-S", ROOT / "libcheckpoint", "-B", root / "runtime", "-DBUILD_TESTING=OFF",
+            f"-DTEAPOT_ENABLE_COVERAGE={'ON' if coverage else 'OFF'}", *tools["cmake"])
+        counters = []
+        if coverage:
+            (root / "counters.c").write_text(COUNTERS)
+            counters.append(root / "counters.o")
+            run(compiler, "-O2", "-mgeneral-regs-only", "-c", root / "counters.c", "-o", *counters)
         run("cmake", "--build", root / "runtime", "--target", "checkpoint", "-j", "2")
         programs, named = {}, {}
         for count in (1, 3):
@@ -239,7 +266,7 @@ class PartsTests(unittest.TestCase):
             objects = sorted(out.glob("component-*.o"))
             self.assertEqual(len(objects), count)
             programs[count] = root / f"program{count}"
-            run(compiler, "-fuse-ld=lld", "-no-pie", "-nostartfiles", f"-Wl,-T,{out / 'layout.ld'}", *objects,
+            run(compiler, "-fuse-ld=lld", "-no-pie", "-nostartfiles", f"-Wl,-T,{out / 'layout.ld'}", *objects, *counters,
                 f"-L{root / 'runtime'}", "-lcheckpoint", "-Wl,--emit-relocs", *tools["link"], "-o", programs[count])
             if machine != "x64":  # there the code is the same, instruction by instruction
                 named[count] = linked_places.places(programs[count])  # validate_linked can remove the relocations
@@ -270,6 +297,17 @@ class PartsTests(unittest.TestCase):
             self.assertTrue(reports[1])
             self.assertEqual(reports[1], reports[3])
             return code
+
+    def test_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            programs, _ = self.build("x64", root, False, coverage=True)
+            hits = {}
+            for count, program in programs.items():
+                line, = re.findall("^COUNTERS (.*)$", run(program, root / "input").stderr, re.M)
+                hits[count] = sorted(int(number) for number in line.split() if number != "0")
+            self.assertGreater(len(hits[1]), 10)
+            self.assertEqual(hits[1], hits[3])
 
     def test_x64(self):
         for cxx in (False, True):

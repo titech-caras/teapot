@@ -104,16 +104,18 @@ For another architecture, `--cc` names its GCC and `--external` its libraries, f
 
 ### Very large programs
 
-A rewrite needs about 90 KB of memory for each instruction, and one CPU core does the work. `--parts N` cuts the program into N parts and rewrites each in a process of its own, `--part-jobs M` of them at the same time (default 2). The program's code, reports and output stay the same. Two programs of SPEC CPU2006 for x86-64, in one part and in four parts at the same time:
+A rewrite needs about 90 KB of memory for each instruction, and one CPU core does the work. `--parts N` cuts the program into N parts and rewrites each in a process of its own, `--part-jobs M` of them at the same time (default 2). The program computes the same, and the inserted code is the same, except that a call or jump into another part takes a few instructions more on AArch64 and RISC-V. Code and data lie at other addresses, and wrong paths can read addresses as data, so the number of reports can change a little, as it does when the program is linked in another way. Three programs of SPEC CPU2006, in one part and in four parts at the same time:
 
 | Program | Instructions | Parts | Memory of the largest process | Time |
 |---|---|---|---|---|
-| 464.h264ref | 100,000 | 1 | 9.7 GiB | 38 min |
+| 464.h264ref, x86-64 | 100,000 | 1 | 9.7 GiB | 38 min |
 | | | 4 | 2.8 GiB | 12 min |
-| 471.omnetpp (C++) | 119,000 | 1 | 8.7 GiB | 33 min |
+| 471.omnetpp (C++), x86-64 | 119,000 | 1 | 8.7 GiB | 33 min |
 | | | 4 | 3.5 GiB | 12 min |
+| 400.perlbench, AArch64 | 231,000 | 1 | 20.9 GiB | 81 min |
+| | | 4 | 6.8 GiB | 29 min |
 
-The processes share the analysis of the whole program, here 1 to 1.5 GiB, which is contained in these numbers.
+The processes share the analysis of the whole program, here 1 to 3 GiB, which is contained in these numbers.
 
 Each part becomes an object file of its own in the output folder, so nothing changes for the link. Libraries are not cut. The option does not work together with `--preserve-selected-lifecycle`.
 
