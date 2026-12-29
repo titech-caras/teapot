@@ -34,6 +34,8 @@ A program linked with honggfuzz fails, because the fuzzer adds thread-local vari
 
 Everything else is refused with the name in the last column, before anything is disassembled.
 
+One check comes after the rewrite: `PRINTED_WITHOUT_ADDRESS` means that the printer had no address for a symbol and would have written 0.
+
 **Files**
 
 | Rule | Name of the refusal |

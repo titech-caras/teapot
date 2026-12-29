@@ -104,6 +104,14 @@ def lift(args, item, directory):
     return ir, value_translation, frontend_diagnostics
 
 
+def refuse_missing_addresses(path, assembly):
+    """The printer writes 0 and this comment for a symbol that leads nowhere or into a section that it skips."""
+    place = assembly.find("no symbol for address")
+    if place >= 0:
+        line = assembly[assembly.rfind("\n", 0, place) + 1:assembly.find("\n", place)].strip()
+        reject('PRINTED_WITHOUT_ADDRESS', path, f'{assembly.count("no symbol for address")} addresses, first: {line}')
+
+
 def print_component(args, item, ir, directory):
     """Print and assemble the rewritten component as component.o. The result is the names of the files behind it."""
     module, = ir.modules
@@ -135,6 +143,7 @@ def print_component(args, item, ir, directory):
         recorded += [payload.name, receipt.name, json.loads(receipt.read_text())['loader_filename']]
     # The printer emits Teapot's section flags and global guard bounds itself.
     raw_assembly = (directory / "raw.S").read_text()
+    refuse_missing_addresses(item['path'], raw_assembly)
     scoped_assembly = emit_fault_risc_scopes(module, raw_assembly)
     assembly = directory / "raw.S"
     if scoped_assembly != raw_assembly:
