@@ -115,7 +115,7 @@ A rewrite needs about 90 KB of memory for each instruction, and one CPU core doe
 | 400.perlbench, AArch64 | 231,000 | 1 | 20.9 GiB | 81 min |
 | | | 4 | 6.8 GiB | 29 min |
 
-The processes share the analysis of the whole program, here 1 to 3 GiB, which is contained in these numbers.
+The processes share the analysis of the whole program, here 1 to 3 GiB, which is contained in these numbers. The largest process times `--part-jobs`, and one more for the parent, is what a machine needs; the system kills a part for which there is no memory, and the rewrite ends with an error.
 
 Each part becomes an object file of its own in the output folder, so nothing changes for the link. An AArch64 program can have 127 MiB of rewritten code in all parts together (else `PARTS_BEYOND_BRANCH_RANGE`), because the parts jump directly into each other. Libraries are not cut. The option does not work together with `--preserve-selected-lifecycle`.
 

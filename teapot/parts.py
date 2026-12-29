@@ -16,6 +16,7 @@ import gc
 import hashlib
 import json
 import os
+import signal
 import sys
 import traceback
 from typing import NamedTuple
@@ -546,11 +547,17 @@ def run_parts(pipeline, plan, jobs, directory, complete):
             number = running.pop(process)
             if status:
                 failed.append((number, os.waitstatus_to_exitcode(status)))
+                print(f"[teapot] part {number} failed, {len(running)} others are still running", flush=True)
     gc.unfreeze()
     if failed:
         number, code = min(failed)
         error = folders[number] / "error"
-        why = error.read_text() if error.exists() else f"the process ended with status {code}"
+        if error.exists():
+            why = error.read_text()
+        elif code == -signal.SIGKILL:
+            why = "the process was killed, probably for lack of memory: try a smaller --part-jobs"
+        else:
+            why = f"the process ended with status {code}"
         raise PartError(f"part {number}: {why}; its messages are in {folders[number] / 'log'}")
     return [json.loads((folder / "result.json").read_text()) for folder in folders]
 

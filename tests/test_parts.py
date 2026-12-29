@@ -1,7 +1,9 @@
 """A program rewritten in several parts (teapot/parts.py) is the same program: same code, output and reports."""
+import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -407,6 +409,11 @@ class PlanTests(unittest.TestCase):
             with self.assertRaisesRegex(PartError, "part 1: this one fails; its messages are in .*part-1/log"):
                 parts.run_parts(pipeline, plan, 1, directory, lambda number, folder: {"number": number})
         self.assertFalse((directory / "part-2").exists())  # nothing is started after a failure
+        directory = self.root / "killed"
+        directory.mkdir()
+        with patch.object(parts, "rewrite_part", lambda *_: os.kill(os.getpid(), signal.SIGKILL)):
+            with self.assertRaisesRegex(PartError, "part 0: the process was killed, probably for lack of memory"):
+                parts.run_parts(pipeline, plan, 1, directory, lambda *_: None)
         directory = self.root / "good"
         directory.mkdir()
         with patch.object(parts, "rewrite_part", lambda *_: None):
