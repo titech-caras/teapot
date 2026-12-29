@@ -232,11 +232,14 @@ class Plan:
         for dispatch in value_translation.dispatches if value_translation is not None else ():
             # Its lookup is inserted later. The lists belong to the first part.
             users.setdefault(dispatch.label, set()).add(self.part_of(dispatch.block))
+        forwarding = _forwarding(self.module)
         for interval in self.module.byte_intervals:
             for offset, expression in interval.symbolic_expressions.items():
                 part = self.part_at(interval, offset)
                 for symbol in expression.symbols:
                     users.setdefault(symbol, set()).add(part)
+                    if symbol in forwarding:  # an entry of the GOT: the printer writes the symbol behind it
+                        users.setdefault(forwarding[symbol], set()).add(part)
         cfi = self.module.aux_data.get("cfiDirectives")
         for offset, directives in (cfi.data.items() if cfi is not None else ()):
             part = self.part_of(offset.element_id)
@@ -345,6 +348,12 @@ def _reduce(interval, moves):
     interval.symbolic_expressions = expressions
 
 
+def _forwarding(module):
+    """{symbol: the one that the printer writes for it}"""
+    table = module.aux_data.get("symbolForwarding")
+    return table.data if table is not None else {}
+
+
 def _is_gone(node):
     return isinstance(node, gtirb.Node) and not isinstance(node, (gtirb.Module, gtirb.IR)) and node.module is None
 
@@ -421,8 +430,8 @@ def _reduce_tables(module, moves):
 def _share_symbols(pipeline, part):
     plan, module = part.plan, pipeline.module
     info = module.aux_data["elfSymbolInfo"].data
-    forwarding = module.aux_data.get("symbolForwarding")
-    forwarding = forwarding.data if forwarding is not None else {}
+    forwarding = _forwarding(module)
+    got = set(forwarding)
     replaced = {}
 
     def replacement(symbol):
@@ -430,7 +439,7 @@ def _share_symbols(pipeline, part):
         if not _is_gone(symbol.referent):
             return symbol
         if symbol not in replaced:
-            if symbol in forwarding:  # to a library or to the loader's copy: the printer writes that name
+            if symbol in forwarding:  # the printer writes the name behind it
                 symbol.referent = gtirb.ProxyBlock(module=module)
                 replaced[symbol] = symbol
             elif (symbol.referent, symbol.at_end) in plan.shared:
@@ -440,6 +449,11 @@ def _share_symbols(pipeline, part):
                 raise PartError(f"part {part.number} uses {symbol.name}, which its owner does not share")
         return replaced[symbol]
 
+    for symbol in {symbol for interval in module.byte_intervals
+                   for expression in interval.symbolic_expressions.values() for symbol in expression.symbols}:
+        # An entry of the GOT, here or in the first part, for a place in another part.
+        if symbol in forwarding and _is_gone(forwarding[symbol].referent):
+            forwarding[symbol] = replacement(forwarding[symbol])
     for interval in module.byte_intervals:
         for offset, expression in list(interval.symbolic_expressions.items()):
             if not any(_is_gone(symbol.referent) for symbol in expression.symbols):
@@ -465,6 +479,13 @@ def _share_symbols(pipeline, part):
         module.symbols.discard(symbol)
         info.pop(symbol, None)
         forwarding.pop(symbol, None)
+    for symbol in [symbol for symbol, target in forwarding.items() if target.module is None]:
+        del forwarding[symbol]
+    for interval in module.byte_intervals:
+        for symbol in {symbol for expression in interval.symbolic_expressions.values() for symbol in expression.symbols}:
+            # The printer writes 0 for a symbol that leads nowhere.
+            if symbol.module is None or symbol in got and symbol not in forwarding:
+                raise PartError(f"part {part.number} uses {symbol.name}, which leads to something in another part")
     places = [(*place, name) for place, name in plan.shared.items() if not _is_gone(place[0])]
     places += [(label.referent, label.at_end, name) for label, name in part.entries.items()]
     for block, at_end, name in places:

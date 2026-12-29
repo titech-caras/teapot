@@ -33,6 +33,7 @@ __attribute__((noinline)) int add(int a, int b) { return a + b; }
 __attribute__((noinline)) int sub(int a, int b) { if (b > 1000) leave(3); return a - b; }
 __attribute__((noinline)) int twice(int a, int b) { look(a); return add(a, b) + sub(a, b); }
 int (*const operations[])(int, int) = {add, sub, twice};
+int (*volatile chosen)(int, int);
 __attribute__((noinline)) int choose(int kind, int a) {
     switch (kind) {
     case 0: return add(a, 1);
@@ -63,6 +64,8 @@ int main(int argc, char **argv) {
     size_t n = fread(buf, 1, sizeof buf, f);
     int sum = 0;
     table = calloc(size, 1);
+    chosen = argc > 1 ? add : sub;
+    sum += chosen(n, 1);
     for (size_t i = 0; i < n; i++) {
         look(buf[i]);
         sum += choose(buf[i] % 20, buf[i]) + operations[buf[i] % 3](sum, buf[i]);
@@ -185,7 +188,9 @@ class PartsTests(unittest.TestCase):
                 external.append(run(compiler, "-print-file-name=" + name).stdout.strip())
         source = root / ("program.cpp" if cxx else "program.c")
         source.write_text(CXX_PROGRAM if cxx else PROGRAM)
-        run(compiler, "-O2", "-no-pie", "-Wl,--emit-relocs", source, "-o", root / "original")
+        # Position-independent code takes the address of a global function from the GOT on AArch64.
+        run(compiler, "-O2", *(["-fPIC"] if machine == "aarch64" else []), "-no-pie", "-Wl,--emit-relocs", source,
+            "-o", root / "original")
         run("cmake", "-S", ROOT / "libcheckpoint", "-B", root / "runtime", "-DBUILD_TESTING=OFF", *tools["cmake"])
         run("cmake", "--build", root / "runtime", "--target", "checkpoint", "-j", "2")
         programs = {}
