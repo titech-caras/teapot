@@ -50,7 +50,7 @@ def rewrite(work):
         plan.emit(module)
         functions = Function.build_functions(module)
         context = RewritingContext(module, functions)
-        ValueLookupPass(plan, lambda block: block).begin_module(module, functions, context)
+        ValueLookupPass(plan.dispatches, lambda block: block).begin_module(module, functions, context)
         context.apply()
     ir.save_protobuf(work / 'values.gtirb')
     command(['gtirb-pprinter', '--ir', work / 'values.gtirb', '--asm', work / 'values.S', '--policy', 'dynamic'],

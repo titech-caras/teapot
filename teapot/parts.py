@@ -82,7 +82,7 @@ class Plan:
         self.counter_slices = self._slices(self.counters, (".__branch_counter_",), checkpoints)
         self.exception_slices = [(piece, self.part_at(self.text, places[0]))
                                  for piece, places in self._exception_tables]
-        self.shared = self._shared_symbols()
+        self.shared = self._shared_symbols(pipeline.value_translation)
         self._owner = {block.uuid: self.part_of(block) for interval in (self.text, self.copy)
                        for block in interval.blocks}
         self._function = {}
@@ -226,9 +226,12 @@ class Plan:
         """The part of a block that existed when the plan was made, also while code is being inserted."""
         return self._owner.get(block.uuid)
 
-    def _shared_symbols(self):
+    def _shared_symbols(self, value_translation):
         """{(block, at its end): its name between the parts} for every place that another part than its own uses."""
         users = {}
+        for dispatch in value_translation.dispatches if value_translation is not None else ():
+            # Its lookup is inserted later. The lists belong to the first part.
+            users.setdefault(dispatch.label, set()).add(self.part_of(dispatch.block))
         for interval in self.module.byte_intervals:
             for offset, expression in interval.symbolic_expressions.items():
                 part = self.part_at(interval, offset)

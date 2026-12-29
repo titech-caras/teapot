@@ -368,12 +368,12 @@ class ValueLookupPass(Pass):
     """Replace each ADD of one text copy. Runs last in its round, so that every
     other pass sees the program's own ADD: taint follows the loaded value."""
 
-    def __init__(self, translation, block_of, reg_manager=None):
-        self.translation, self.block_of, self.reg_manager = translation, block_of, reg_manager
+    def __init__(self, dispatches, block_of, reg_manager=None):
+        self.dispatches, self.block_of, self.reg_manager = dispatches, block_of, reg_manager
 
     def begin_module(self, module, functions, rewriting_ctx):
         owners = {b: f for f in functions for b in f.get_all_blocks()} if self.reg_manager else {}
-        for d in self.translation.dispatches:
+        for d in self.dispatches:
             block = self.block_of(d.block)
             offset = block.size - d.tail
             if int.from_bytes(block.contents[offset:offset + 4], 'little') != d.word:

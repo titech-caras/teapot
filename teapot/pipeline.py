@@ -992,7 +992,9 @@ class TeapotPipeline:
     def _add_value_lookups(self, pass_manager, block_of):
         if self.value_translation is not None:
             from teapot.arch.aarch64.value_translation import ValueLookupPass
-            pass_manager.add(ValueLookupPass(self.value_translation, block_of, self.reg_manager))
+            dispatches = [dispatch for dispatch in self.value_translation.dispatches
+                          if self.part is None or self.part.owns(dispatch.block)]
+            pass_manager.add(ValueLookupPass(dispatches, block_of, self.reg_manager))
 
     def relaxes_conditional_branches(self):
         """--disable aarch64-relax is for AArch64 only: x64's jcxz and loop have no longer form."""

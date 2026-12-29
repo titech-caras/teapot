@@ -234,7 +234,7 @@ class ValueTranslationTests(unittest.TestCase):
                         functions = Function.build_functions(module)
                         abi = AArch64Architecture().register_abi(_ABIS)
                         context = RewritingContext(module, functions)
-                        ValueLookupPass(plan, lambda b: b, LiveRegisterManager(module, abi)).begin_module(
+                        ValueLookupPass(plan.dispatches, lambda b: b, LiveRegisterManager(module, abi)).begin_module(
                             module, functions, context)
                         context.apply()
                         dispatch, = plan.dispatches

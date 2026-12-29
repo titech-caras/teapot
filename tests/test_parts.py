@@ -42,6 +42,18 @@ __attribute__((noinline)) int choose(int kind, int a) {
     case 4: return a << 3;
     case 5: puts("five"); return 7;
     case 6: return operations[a % 3](a, 4);
+    case 7: return a * 11;
+    case 8: return add(a, 8) ^ 21;
+    case 9: return a - 90;
+    case 10: return sub(a, 6) + 77;
+    case 11: look(a); return a | 64;
+    case 12: return twice(a, 5) - 9;
+    case 13: return a / 3;
+    case 14: puts("fourteen"); return 14;
+    case 15: return operations[a % 3](a, 9);
+    case 16: return a % 7;
+    case 17: return add(a, 100) * 2;
+    case 18: return ~a;
     default: return -1;
     }
 }
@@ -53,7 +65,7 @@ int main(int argc, char **argv) {
     table = calloc(size, 1);
     for (size_t i = 0; i < n; i++) {
         look(buf[i]);
-        sum += choose(buf[i] % 9, buf[i]) + operations[buf[i] % 3](sum, buf[i]);
+        sum += choose(buf[i] % 20, buf[i]) + operations[buf[i] % 3](sum, buf[i]);
     }
     printf("read %zu bytes, %d\n", n, sum);
     if (n > 8) leave(4);
@@ -186,6 +198,8 @@ class PartsTests(unittest.TestCase):
                              "--cache", root / "cache", "--out", f"{out}{again}", "--ddisasm", "ddisasm",
                              "--pprinter", "gtirb-pprinter", "--cc", tools["cc"], "--parts", count, cwd=ROOT)
                 self.assertIn(f'"cache_hits": {int(bool(again))}', result.stdout)
+                if machine == "aarch64" and not cxx and not again:
+                    self.assertRegex(result.stdout, r"value translation: [1-9]\d* dispatches")
             objects = sorted(out.glob("component-*.o"))
             self.assertEqual(len(objects), count)
             programs[count] = root / f"program{count}"
