@@ -108,16 +108,23 @@ class X64OperandMixin:
         needs a linear address must therefore read the segment base and add it
         explicitly instead of emitting ``lea reg, fs:[...]``.
         """
+        def materialize(operand):
+            # MOVABS accesses an absolute address of 64 bits. LEA has 32, and LLVM cuts the address without a message.
+            absolute = re.fullmatch(r"\[(-?(?:0x[0-9a-f]+|\d+))\]", operand.strip(), re.IGNORECASE)
+            value = int(absolute[1], 0) % (1 << 64) if absolute else 0
+            wide = 1 << 31 <= value < (1 << 64) - (1 << 31)
+            return f"movabs {addr_reg}, {value:#x}" if wide else f"lea {addr_reg}, {operand}"
+
         segment = cls.mem_operand_segment(mem_operand_str)
         if segment is None:
-            return f"lea {addr_reg}, {mem_operand_str}\n"
+            return materialize(mem_operand_str) + "\n"
         if segment_reg is None:
             raise ValueError("a scratch register is required for an FS/GS address")
         segmentless, replacements = cls._SEGMENT_OVERRIDE_RE.subn(
             "", mem_operand_str, count=1)
         assert replacements == 1
         return f"""
-            lea {addr_reg}, {segmentless}
+            {materialize(segmentless)}
             rd{segment}base {segment_reg}
             lea {addr_reg}, [{addr_reg} + {segment_reg}]
         """
