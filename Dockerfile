@@ -28,7 +28,7 @@ FROM scratch AS pprinter-src
 ADD --keep-git-dir=true https://github.com/lin-toto/gtirb-pprinter.git#1dd89e8ef7b72c973236382a0fa70967ad7b2dc9 /
 
 FROM scratch AS ddisasm-src
-ADD --keep-git-dir=true https://github.com/lin-toto/ddisasm.git#7beaaf7fc1e9be4d0864fdc87237ab73141353d2 /
+ADD --keep-git-dir=true https://github.com/lin-toto/ddisasm.git#bcc08fc695066162a8d5fa8bca13192909aa4df3 /
 
 FROM --platform=linux/amd64 ubuntu:24.04 AS frontend-build-base
 ENV DEBIAN_FRONTEND=noninteractive
