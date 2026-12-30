@@ -48,7 +48,7 @@ class X64Architecture(
         )
         return SplitOutsideConditionalBranchesPass(text_section, decoder, self)
 
-    def relax_conditional_branches(self, module, *, direct_pads) -> None:
+    def relax_conditional_branches(self, module, *, direct_pads, far_parts=False) -> None:
         from gtirb_capstone.instructions import GtirbInstructionDecoder
         from teapot.utils.decoder import CachedGtirbInstructionDecoder
 

@@ -423,7 +423,8 @@ class TeapotPipeline:
             try:
                 self.arch.relax_conditional_branches(
                     self.module, direct_pads=self.state.direct_entry_pads.get(
-                        "the conditional-branch relaxer", disabled={}))
+                        "the conditional-branch relaxer", disabled={}),
+                    far_parts=self.part is not None and self.part.plan.far)
             finally:
                 _restore_integral_symbol_values(integral_tls_symbols)
                 self._refresh_register_analysis()

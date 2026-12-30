@@ -24,10 +24,13 @@ from typing import NamedTuple
 import gtirb
 from gtirb_functions import Function
 
+from teapot.components import layout
 from teapot.utils.misc import generate_distinct_label_name
 
 SHARED_PREFIX = "__teapot_part_"
-LANDING = "_landing"  # in the name of a place that other parts jump to, on RISC-V: it gives back the registers of a far jump
+LANDING = "_landing"  # in the name of a place that other parts jump to in the far form
+RESTORE = "_restore"  # the same on AArch64 for the code in front of that place, which gives back the register of the jump
+GROWTH = 85  # rewritten AArch64 code has at most so many bytes for each byte of the program (58 to 82 in SPEC CPU2026)
 
 
 class PartError(ValueError):
@@ -66,6 +69,7 @@ class Plan:
         self.trampolines, self.counters = (_single_interval(section) for section in
                                            (pipeline.trampoline_section, pipeline.branch_counter_section))
         self.copies = pipeline.text_transient_mapping.code_blocks_map
+        self.far = self._are_far(pipeline)
         self.functions = [function for function in Function.build_functions(self.module)]
         self.exceptions = next((_single_interval(section) for section in self.module.sections
                                 if section.name == ".gcc_except_table"), None)
@@ -92,6 +96,20 @@ class Plan:
         for function in self.functions:
             for block in function.get_all_blocks():
                 self._function.setdefault(block.uuid, function)
+
+    def _are_far(self, pipeline):
+        """Whether jumps between parts take the far form, which arrives at a landing. The same for the whole program.
+
+        On AArch64 only if the code can become too large for direct branches. This has to be known before the cut, and
+        how large the code will be is not: the estimate is on the safe side.
+        """
+        if pipeline.arch.name != "aarch64":
+            return pipeline.arch.name == "riscv64"
+        if self.text.size * GROWTH <= layout.BRANCH_RANGE:
+            return False
+        if not pipeline.relaxes_conditional_branches() or pipeline.options.target_identification == "aarch64-bti-pac":
+            raise PartError("so large a program needs aarch64-relax and software target identification for its parts")
+        return True
 
     def component_id(self, number):
         return hashlib.sha256(f"{self._identity} part {number} of {self.count}".encode()).hexdigest()
@@ -236,12 +254,16 @@ class Plan:
             # Its lookup is inserted later. The lists belong to the first part.
             users.setdefault(dispatch.label, set()).add(self.part_of(dispatch.block))
         forwarding = _forwarding(self.module)
+        jumping = {self.text, self.copy}  # a trampoline on RISC-V jumps in a way of its own
+        if self.far and arch.name == "aarch64":
+            jumping = {interval for interval in self.module.byte_intervals
+                       if gtirb.Section.Flag.Executable in interval.section.flags}
         for interval in self.module.byte_intervals:
             for offset, expression in interval.symbolic_expressions.items():
                 part = self.part_at(interval, offset)
                 for symbol in expression.symbols:
                     users.setdefault(symbol, set()).add(part)
-                    if (interval in (self.text, self.copy) and self.part_of(symbol.referent) not in (None, part) and
+                    if (self.far and interval in jumping and self.part_of(symbol.referent) not in (None, part) and
                             arch.is_jump_at(interval.contents, offset)):
                         self.jump_targets.add(symbol.referent)
                     if symbol in forwarding:  # an entry of the GOT: the printer writes the symbol behind it
@@ -283,7 +305,7 @@ class Part:
 
     def entry_symbol(self, block):
         """The label after the pad of a block in another part."""
-        return _external(self.plan.module, self.plan.entry_name(block))
+        return external_symbol(self.plan.module, self.plan.entry_name(block))
 
     def share_entry(self, label, block):
         """The label after the pad of an own block: other parts may use it."""
@@ -311,11 +333,12 @@ def rewrite_part(pipeline, plan, number):
     part.restrict_functions()
     pipeline.rewrite()
     _cut(pipeline, part)
-    pipeline.add_restore_entries(part.landings)
+    if pipeline.arch.name == "riscv64":  # on AArch64 the pass that writes the far jumps makes the landings, too
+        pipeline.add_restore_entries(part.landings)
     pipeline.finish()
 
 
-def _external(module, name):
+def external_symbol(module, name):
     """An undefined symbol for something in another part."""
     existing = next(module.symbols_named(name), None)
     if existing is not None:
@@ -457,7 +480,7 @@ def _share_symbols(pipeline, part):
                 replaced[symbol] = symbol
             elif (symbol.referent, symbol.at_end) in plan.shared:
                 # Inserted code can have a second symbol for the place that an instruction of the input names.
-                replaced[symbol] = _external(module, plan.shared[symbol.referent, symbol.at_end])
+                replaced[symbol] = external_symbol(module, plan.shared[symbol.referent, symbol.at_end])
             else:
                 raise PartError(f"part {part.number} uses {symbol.name}, which its owner does not share")
         return replaced[symbol]

@@ -2,8 +2,9 @@
 
 program(machine) gives C and assembly. The hot half fills all registers with random values and jumps, the cold half stores
 what arrives, fills them again and jumps back, where they are stored, too; once with plain jumps, once with conditional
-ones. Then a call of a function that only returns. main() compares, and prints the registers
-that arrived with another value. Used by test_parts.py.
+ones, also with one that is not taken. Then a call of a function that only jumps to one that only returns, whose address
+is in the data. This once for each kind of conditional jump. main() compares, and prints the registers that arrived with
+another value. Used by test_parts.py.
 """
 import random
 
@@ -33,7 +34,7 @@ def _x64():
     leave = "mov FRAME(%rsp),%rdi\nmov %rsp,%rsi\nmov $FRAME/8,%ecx\ncld\nrep movsq\nadd $FRAME+8,%rsp\n" + \
         "\n".join(f"pop %{r}" for r in reversed(saved)) + "\nret"
     return dict(names=registers + vectors + ["flags"], fill=fill, store=store, expected=expected, enter=enter, leave=leave,
-                jump="jmp {}", branch="je {}", call="call {}", changed="flags")
+                jump="jmp {}", branches=[("je {}", None, None)], call="call {}", changed="flags")
 
 
 def _aarch64():
@@ -61,23 +62,26 @@ def _aarch64():
     leave = "ldr x0,[sp,#FRAME+160]\nmov x1,sp\nmov x2,#FRAME\n8: ldr x3,[x1],#8\nstr x3,[x0],#8\nsubs x2,x2,#8\nb.ne 8b\nadd sp,sp,#FRAME\n" + \
         "\n".join(f"ldp {a},{b},[sp,#{16 * i}]" for i, (a, b) in enumerate(pairs)) + "\nadd sp,sp,#176\nret"
     return dict(names=registers + vectors + ["nzcv"], fill=fill, store=store, expected=expected, enter=enter, leave=leave,
-                jump="b {}", branch="b.eq {}", call="bl {}", changed="x30")
+                jump="b {}", call="bl {}", changed="x30",
+                # The register that decides, and what it has to be for the jump and against it. X16 and X17 are what a linker uses.
+                branches=[("b.eq {}", None, None), ("cbz x16,{}", "x16", (0, 5)), ("cbnz w17,{}", "x17", (7, 1 << 32)),
+                          ("tbz x30,#40,{}", "x30", (5, 1 << 40)), ("tbnz w16,#3,{}", "x16", (8, 1 << 35))])
 
 
 def _riscv64():
     registers = ["ra"] + [f"t{n}" for n in range(7)] + [f"s{n}" for n in range(12)] + [f"a{n}" for n in range(8)]
     vectors = [f"f{n}" for n in range(16)]  # not all: an offset from sp has 12 bits
 
-    def fill(values, taken):  # a7 is zero where a conditional jump has to be taken
+    def fill(values, taken):
         text = [f"li t0,{values[v]:#x}\nfmv.d.x {v},t0" for v in vectors]
-        return "\n".join(text + [f"li {r},{0 if r == 'a7' and taken else values[r]:#x}" for r in registers])
+        return "\n".join(text + [f"li {r},{values[r]:#x}" for r in registers])
 
     def store(at):
         return "\n".join([f"sd {r},{at + 8 * i}(sp)" for i, r in enumerate(registers)] +
                          [f"fsd {v},{at + 8 * (len(registers) + i)}(sp)" for i, v in enumerate(vectors)])
 
     def expected(values, taken):
-        return [0 if r == "a7" and taken else values[r] for r in registers + vectors]
+        return [values[r] for r in registers + vectors]
 
     saved = ["ra"] + [f"s{n}" for n in range(12)]
     saved_vectors = ["f8", "f9"]
@@ -87,7 +91,7 @@ def _riscv64():
         "\n".join(f"ld {r},{8 * i}(sp)" for i, r in enumerate(saved)) + "\n" + \
         "\n".join(f"fld {v},{8 * (13 + i)}(sp)" for i, v in enumerate(saved_vectors)) + "\naddi sp,sp,224\nret"
     return dict(names=registers + vectors, fill=fill, store=store, expected=expected, enter=enter, leave=leave,
-                jump="jal zero,{}", branch="beqz a7,{}", call="jal ra,{}", changed="ra")
+                jump="jal zero,{}", branches=[("beqz a7,{}", "a7", (0, 5))], call="jal ra,{}", changed="ra")
 
 
 def program(machine, seed=1):
@@ -95,19 +99,30 @@ def program(machine, seed=1):
     rng = random.Random(seed)
     m = {"x64": _x64, "aarch64": _aarch64, "riscv64": _riscv64}[machine]()
     size = 8 * (len(m["names"]) + len(m["names"]) % 2)
-    values = [{name: rng.getrandbits(64) for name in m["names"] + ["flags"]} for _ in range(5)]
     fill, store = m["fill"], m["store"]
-    hot = [m["enter"], fill(values[0], 0), m["jump"].format("live_cold"), "live_back1:", store(size), fill(values[2], 1),
-           m["branch"].format("live_cold2"), "live_back2:", store(3 * size), fill(values[4], 0), m["call"].format("live_leaf"),
-           store(4 * size), m["leave"]]
-    cold = ["live_cold:", store(0), fill(values[1], 0), m["jump"].format("live_back1"), "live_cold2:", store(2 * size),
-            fill(values[3], 1), m["branch"].format("live_back2"), m["jump"].format("live_cold")]
+    hot, cold, expected = [], [], []
+    for kind, (branch, decides, value) in enumerate(m["branches"]):
+        values = [{name: rng.getrandbits(64) for name in m["names"] + ["flags"]} for _ in range(ROUNDS)]
+        if decides:
+            for n in range(ROUNDS):
+                values[n][decides] = value[n not in (2, 3)]
+        name = f"live{kind}"
+        hot += [f".globl {name}", f".type {name},%function", f"{name}:",
+                m["enter"], fill(values[0], 0), branch.format(f"{name}_cold2"), m["jump"].format(f"{name}_cold"),
+                f"{name}_back1:", store(size), fill(values[2], 1), branch.format(f"{name}_cold2"),
+                f"{name}_back2:", store(3 * size), fill(values[4], 0), m["call"].format("live_tail"),
+                store(4 * size), m["leave"], f".size {name},.-{name}"]
+        cold += [f".type {name}_cold,%function",
+                 f"{name}_cold:", store(0), fill(values[1], 0), branch.format(f"{name}_back2"), m["jump"].format(f"{name}_back1"),
+                 f"{name}_cold2:", store(2 * size), fill(values[3], 1), branch.format(f"{name}_back2"),
+                 m["jump"].format(f"{name}_cold"), f".size {name}_cold,.-{name}_cold"]
+        expected += [m["expected"](values[n], n in (2, 3)) for n in range(ROUNDS)]
     assembly = "\n".join([
-        f".equ FRAME,{ROUNDS * size}", ".text", ".globl live", ".type live,%function", "live:", *hot, ".size live,.-live",
-        '.section .text.unlikely,"ax",%progbits', ".type live_cold,%function", *cold, ".size live_cold,.-live_cold",
-        ".globl live_leaf", ".type live_leaf,%function", "live_leaf:", "ret", ".size live_leaf,.-live_leaf",
-        '.section .note.GNU-stack,"",%progbits', ""])
-    expected = [m["expected"](values[n], n in (2, 3)) for n in range(5)]
+        f".equ FRAME,{ROUNDS * size}", ".text", ".globl live_leaf", ".type live_leaf,%function", "live_leaf:", "ret",
+        ".size live_leaf,.-live_leaf", *hot, '.section .text.unlikely,"ax",%progbits', *cold,
+        ".globl live_tail", ".type live_tail,%function", "live_tail:", m["jump"].format("live_leaf"),
+        ".size live_tail,.-live_tail", '.section .note.GNU-stack,"",%progbits', ""])
+    kinds = len(m["branches"])
     rows = ",\n".join("{" + ", ".join(f"{value:#x}ull" for value in row) + "}" for row in expected)
     names = ", ".join(f'"{name}"' for name in m["names"])
     changed = m["names"].index(m["changed"])  # by a call: the link register; no compiler relies on x64's flags behind one
@@ -116,17 +131,20 @@ def program(machine, seed=1):
     return f"""
 #include <stdint.h>
 #include <stdio.h>
-void live(uint64_t *);
-static const uint64_t expected[{ROUNDS}][{len(m['names'])}] = {{{rows}}};
+{" ".join(f"void live{kind}(uint64_t *);" for kind in range(kinds))}
+void live_leaf(void);
+void (*const volatile leaf)(void) = live_leaf;
+static const uint64_t expected[{ROUNDS * kinds}][{len(m['names'])}] = {{{rows}}};
 static const char *const names[] = {{{names}}};
-static uint64_t found[{ROUNDS}][{size // 8}];
+static uint64_t found[{ROUNDS * kinds}][{size // 8}];
 {filler}
 int main(void) {{
     int wrong = 0;
-    live(&found[0][0]);
-    for (int round = 0; round < {ROUNDS}; round++)
+    {" ".join(f"live{kind}(&found[{ROUNDS * kind}][0]);" for kind in range(kinds))}
+    leaf();
+    for (int round = 0; round < {ROUNDS * kinds}; round++)
         for (int i = 0; i < {len(m['names'])}; i++)
-            if (found[round][i] != expected[round][i] && !(round == 4 && i == {changed})) {{
+            if (found[round][i] != expected[round][i] && !(round % {ROUNDS} == 4 && i == {changed})) {{
                 printf("round %d: %s\\n", round, names[i]);
                 wrong++;
             }}

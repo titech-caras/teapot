@@ -1,17 +1,23 @@
-"""What the code of a linked program names: for each function and its copy, the places in order, with repetitions left out.
+"""What the code of a linked program names: for each function, and for the whole copy, which has no names of functions, the
+places in order, with repetitions left out.
 
 Read from the finished file: the relocations that the linker applied (link with --emit-relocs), and direct branches, which
 have none if the assembler knew the distance. Names between the parts of a program are resolved to addresses first, so
-nothing here depends on how it was cut. Used by test_parts.py.
+nothing here depends on how it was cut. A landing of a long AArch64 jump stands for the place behind it.
+Used by test_parts.py.
 """
 import array
 import bisect
+import re
 import struct
 
 from elftools.elf.elffile import ELFFile
 
-CODE = (".teapot_component_text", ".teapot_transient")
+from teapot.passes.common.aarch64_preserving_transfers import TRANSFER_SLOT
+
+TEXT, COPY = CODE = (".teapot_component_text", ".teapot_transient")
 # Direct branches (decoded instead), and the halves of differences, which name no place of their own.
+NOP = bytes.fromhex("1f2003d5")
 AARCH64_BRANCHES, RISCV_OTHERS = {279, 280, 282, 283}, {16, 17, 35, 36, 37, 38, 39, 40, 44, 45, 51, 60, 61}
 
 
@@ -52,9 +58,28 @@ def _riscv_branches(data):
         offset += 4
 
 
-def places(path):
+def _split(section, objects):
+    """[(start, end, name)]: in a large AArch64 program a section .teapot_component_NNN has the three of one object file."""
+    start, size = section["sh_addr"], section["sh_size"]
+    number = re.fullmatch(r"\.teapot_component_(\d+)", section.name)
+    if number is None:
+        return [(start, start + size, section.name)]
+    found, at = [], start
+    with open(objects[int(number[1])], "rb") as stream:
+        elf = ELFFile(stream)
+        for name in (".teapot_component_text", ".teapot_trampolines", ".teapot_transient"):
+            piece = elf.get_section_by_name(name)
+            if piece is not None:
+                at += -at % piece["sh_addralign"]
+                found.append((at, at + piece["sh_size"], name))
+                at += piece["sh_size"]
+    assert at <= start + size, (section.name, at, start + size)  # behind it the linker can put something of its own
+    return found
+
+
+def places(path, objects=()):
     """{(section, function): [place]}: a function; an object of a library by its name; a constant by its first bytes, as the
-    linker can move and merge constants; other data by section and offset."""
+    linker can move and merge constants; other data by section and offset. objects: the files of the parts, for a large program."""
     with open(path, "rb") as stream:
         elf = ELFFile(stream)
         sections = list(elf.iter_sections())
@@ -64,14 +89,38 @@ def places(path):
         functions = sorted({(value, names.get_string(name)) for name, info, _, section, value, _ in symbols
                             if info & 15 == 2 and section and "843419" not in names.get_string(name)})  # linkers' own
         starts = [address for address, _ in functions]
-        known = sorted((s["sh_addr"], s["sh_addr"] + s["sh_size"], s.name, bool(s["sh_flags"] & 4)) for s in sections
-                       if s["sh_flags"] & 2 and not s["sh_flags"] & 0x400 and s["sh_size"])
+        known = sorted((*piece, bool(s["sh_flags"] & 4)) for s in sections
+                       if s["sh_flags"] & 2 and not s["sh_flags"] & 0x400 and s["sh_size"] for piece in _split(s, objects))
         constants = {s.name: s.data() for s in sections if s["sh_type"] == "SHT_PROGBITS" and s["sh_flags"] & 7 == 2}
         imported = {symbol["st_value"]: symbol.name for symbol in elf.get_section_by_name(".dynsym").iter_symbols()
                     if symbol["st_info"]["type"] == "STT_OBJECT" and symbol["st_value"]}
 
+        code = [(s["sh_addr"], s.data()) for s in sections if s["sh_flags"] & 4 and s["sh_size"]]
+
+        def behind_landing(address):
+            """The place behind ADRP x16; LDR x16, [x16, #...], see teapot/passes/common/aarch64_preserving_transfers.py"""
+            start, data = next(((start, data) for start, data in code if start <= address < start + len(data) - 7), (0, None))
+            if elf["e_machine"] != "EM_AARCH64" or data is None:
+                return address
+            first, second = struct.unpack_from("<2I", data, address - start)
+            if first & 0x9f00001f != 0x90000010 or second & 0xffc003ff != 0xf9400210:
+                return address
+            address += 8
+            while data[address - start:address - start + 4] == NOP:
+                address += 4
+            return address
+
+        # The code in the order of the parts. One can begin inside of a function, whose name is at the end of the part before.
+        texts = [piece for s in sorted(sections, key=lambda s: s.name) if s["sh_size"] for piece in _split(s, objects)
+                 if piece[2] == TEXT]
+
         def function(address):
-            return functions[bisect.bisect_right(starts, address) - 1][1]
+            own = next((number for number, (start, end, _) in enumerate(texts) if start <= address < end), None)
+            last = bisect.bisect_right(starts, address) - 1
+            while own is not None and starts[last] < texts[own][0]:
+                own = own - 1 if own else None
+                last = bisect.bisect_left(starts, texts[own][1]) - 1 if own is not None else last
+            return functions[last][1]
 
         def place(address, follow=True):
             index = bisect.bisect_right(known, (address, 1 << 64, "", True)) - 1
@@ -81,7 +130,9 @@ def places(path):
             if address > end or index < 0:
                 return "outside", address
             if is_code:
-                return ("trampoline",) if name == ".teapot_trampolines" else ("code", function(address))
+                if name in (".teapot_trampolines", COPY):
+                    return (name,)
+                return "code", function(behind_landing(address))
             if name in constants:
                 first = bisect.bisect_left(tables, address)
                 if follow and first < len(tables) and tables[first] < address + 16:  # a table: where its first entry leads
@@ -97,23 +148,27 @@ def places(path):
         tables = sorted(targets)
 
         result, machine = {}, elf["e_machine"]
-        for section, relocations in applied:
-            if section.name not in CODE:
-                continue
-            start, found = section["sh_addr"], []
+        saved = {value + TRANSFER_SLOT for name, _, _, _, value, _ in symbols if names.get_string(name) == "scratchpad"}
+        # In the order of the parts, which is not the one of their addresses.
+        for (start, end, area), section, applied_here in [
+                (piece, section, relocations) for section, relocations in sorted(applied, key=lambda item: item[0].name)
+                for piece in _split(section, objects) if piece[2] in CODE]:
+            relocations, found = [entry for entry in applied_here if start <= entry[0] < end], []
+            data = section.data()[start - section["sh_addr"]:end - section["sh_addr"]]
             skipped, branches = ((AARCH64_BRANCHES, _aarch64_branches) if machine == "EM_AARCH64" else
                                  (RISCV_OTHERS, _riscv_branches))
             for address, (_, _, _, defined_in, value, _), kind, addend in relocations:
-                if kind not in skipped and defined_in:
+                if kind not in skipped and defined_in and value + addend not in saved:
                     absolute = defined_in == 0xfff1
                     found.append((address, ("absolute", value + addend) if absolute else place(value + addend)))
-            found += [(start + at, place(start + at + distance)) for at, distance in branches(section.data())]
+            found += [(start + at, place(start + at + distance)) for at, distance in branches(data)
+                      if behind_landing(start + at + 4) == start + at + 4]  # else it is the jump over a landing
             for address, what in sorted(found, key=lambda item: item[0]):
-                name = function(address)
-                own = result.setdefault((section.name, name), [])
+                name = function(address) if area == TEXT else ""
+                own = result.setdefault((area, name), [])
                 # Not the program's: the runtime, and jumps inside of a function.
                 if what[0].startswith("teapot_") or what[0].startswith((".teapot_branch", ".teapot_component_guards")) or (
-                        what in (("code", name), ("trampoline",)) or own and own[-1] == what):
+                        what in (("code", name), (area,), (".teapot_trampolines",)) or own and own[-1] == what):
                     continue
                 own.append(what)
-    return result
+    return {function: own for function, own in result.items() if own}

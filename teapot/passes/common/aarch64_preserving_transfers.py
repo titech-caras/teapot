@@ -8,6 +8,7 @@ from teapot.configs.slots import (
     AARCH64_SHADOW_STACK_INDIRECT_TARGET_OFFSET, AARCH64_SHADOW_STACK_SIZE,
     SCRATCHPAD_FIRST_SPILL_OFFSET,
 )
+from teapot.parts import LANDING, RESTORE, SHARED_PREFIX, external_symbol
 from teapot.utils.misc import new_label_name
 
 
@@ -37,8 +38,13 @@ class PreservingTransfers:
 
     def landing(self, target):
         block = target.symbol.referent
+        if isinstance(block, gtirb.ProxyBlock) and not target.addend and self._is_shared(target.symbol):
+            return external_symbol(self.module, target.symbol.name.replace(LANDING, RESTORE))
         if target.addend or target.symbol.at_end or not isinstance(block, gtirb.CodeBlock):
-            raise ValueError('long internal AArch64 transfer must name a code-block entry')
+            raise ValueError(f'long internal AArch64 transfer must name a code-block entry: {target.symbol.name}')
+        return self._own_landing(block)
+
+    def _own_landing(self, block):
         if block not in self.landings:
             landing = gtirb.CodeBlock(size=8)
             symbol = gtirb.Symbol(
@@ -46,6 +52,28 @@ class PreservingTransfers:
                 payload=landing, module=self.module)
             self.landings[block] = symbol
         return self.landings[block]
+
+    @staticmethod
+    def _is_shared(symbol):
+        return symbol.name.startswith(SHARED_PREFIX) and LANDING in symbol.name
+
+    def shared_landings(self):
+        """{name: own block} for the landings that other parts of the program need and that do not exist yet."""
+        found = {}
+        for symbol in sorted(filter(self._is_shared, self.module.symbols), key=lambda symbol: symbol.name):
+            name = symbol.name.replace(LANDING, RESTORE)
+            if (isinstance(symbol.referent, gtirb.CodeBlock) and
+                    next(self.module.symbols_named(name), None) is None):
+                if symbol.at_end:
+                    raise ValueError(f'{symbol.name}: another part jumps to the end of a block')
+                found[name] = symbol.referent
+                self._own_landing(symbol.referent)
+        return found
+
+    def share(self, landings):
+        for name, block in landings.items():
+            symbol = gtirb.Symbol(name=name, payload=self.landings[block].referent, module=self.module)
+            self.module.aux_data['elfSymbolInfo'].data[symbol] = (0, 'NOTYPE', 'GLOBAL', 'HIDDEN', 0)
 
     def apply(self, replacements_by_interval):
         # Source replacements have already moved all existing blocks. Anchor
@@ -182,6 +210,12 @@ def return_pad_predecessor(site, ends):
     return ends.get(position), pads
 
 
+def _in_another_part(symbol):
+    """A landing of another part of the program. That it is one is checked in the linked program (transfer_audit.py)."""
+    return (isinstance(symbol.referent, gtirb.ProxyBlock) and symbol.name.startswith(SHARED_PREFIX) and
+            RESTORE in symbol.name)
+
+
 def is_relaxed_call_to_pad(block, pad_interval, pad_offsets):
     """Check the exact explicit-LR internal-call recipe, never a generic RET."""
     if block is None or block.size < 24:
@@ -203,7 +237,7 @@ def is_relaxed_call_to_pad(block, pad_interval, pad_offsets):
             target_hi.symbol is target_lo.symbol and target_hi.offset == target_lo.offset == 0 and
             target_hi.attributes == {gtirb.SymbolicExpression.Attribute.PAGE} and
             target_lo.attributes == {gtirb.SymbolicExpression.Attribute.LO12} and
-            isinstance(target_hi.symbol.referent, gtirb.CodeBlock) and
+            (isinstance(target_hi.symbol.referent, gtirb.CodeBlock) or _in_another_part(target_hi.symbol)) and
             not ret.offset and not ret.attributes and not ret.symbol.at_end and
             isinstance(destination, gtirb.CodeBlock) and destination.byte_interval is pad_interval and
             destination.offset in pad_offsets)

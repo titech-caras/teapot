@@ -59,7 +59,7 @@ class AArch64Architecture(
         )
         return [NormalizeAArch64GotAnchorsPass(decoder)]
 
-    def relax_conditional_branches(self, module, *, direct_pads) -> None:
+    def relax_conditional_branches(self, module, *, direct_pads, far_parts=False) -> None:
         from gtirb_capstone.instructions import GtirbInstructionDecoder
         from teapot.utils.decoder import CachedGtirbInstructionDecoder
 
@@ -72,7 +72,7 @@ class AArch64Architecture(
         for iteration in range(1, self.MAX_BRANCH_RELAXATION_ITERATIONS + 1):
             relax = AArch64RelaxConditionalBranchesPass(
                 GtirbInstructionDecoder(module.isa),
-                direct_pads=direct_pads,
+                direct_pads=direct_pads, far_parts=far_parts,
             )
             relax.begin_module(module, [], None)
             adjusted_by_iteration.append(relax.relaxed_instructions)

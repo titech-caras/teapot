@@ -11,7 +11,7 @@ from gtirb_rewriting import Assembler
 from elftools.elf.elffile import ELFFile
 
 from teapot.arch.aarch64.architecture import AArch64Architecture
-from teapot.arch.aarch64.transfer_audit import audit_binary, audit_transfers
+from teapot.arch.aarch64.transfer_audit import audit_binary, audit_span, audit_transfers
 from teapot.passes.common.aarch64_preserving_transfers import TRANSFER_SLOT
 from teapot.preprocess.copy_section import set_elf_section_properties
 
@@ -176,6 +176,22 @@ class PreservingTransfersTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'without an IP restore'):
                             audit_binary(path, strip_relocs=True)
                         self.assertEqual(path.read_bytes(), original)
+
+    @unittest.skipUnless(shutil.which('aarch64-linux-gnu-gcc') and shutil.which('aarch64-linux-gnu-ld'), 'needs the image')
+    def test_a_program_beyond_signed_distances_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, program = Path(directory) / 'far.S', Path(directory) / 'far'
+            source.write_text('.globl _start\n_start: ret\n.section .list,"a"\n.word 1\n.section .bss\n.skip 64\n')
+            self.command(['aarch64-linux-gnu-gcc', '-c', source, '-o', f'{program}.o'])
+            for text, bss, refused in ((0x7ff00000, 0x90000000, False), (0x80200000, 0x90000000, True)):
+                self.command(['aarch64-linux-gnu-ld', '--section-start=.list=0x100000', f'--section-start=.text={text:#x}',
+                              f'--section-start=.bss={bss:#x}', f'{program}.o', '-o', program])
+                with program.open('rb') as stream:
+                    if refused:
+                        with self.assertRaisesRegex(ValueError, 'can have 2048'):
+                            audit_span(ELFFile(stream))
+                    else:
+                        audit_span(ELFFile(stream))
 
 
 if __name__ == '__main__':

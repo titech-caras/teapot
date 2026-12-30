@@ -53,8 +53,9 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
     ADR_SAFETY_MARGIN = 32768
     LITERAL_LOAD_SAFETY_MARGIN = 32768
 
-    def __init__(self, decoder: GtirbInstructionDecoder, *, direct_pads):
+    def __init__(self, decoder: GtirbInstructionDecoder, *, direct_pads, far_parts=False):
         self.decoder = decoder
+        self.far_parts = far_parts
         # Kept in the pass API for callers. Trusted continuations retain the
         # exact original direct target, including entries after marker pads.
         self.relaxed_instructions = 0
@@ -83,7 +84,10 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
             if gtirb.Section.Flag.Executable in section.flags:
                 self.visit_code_blocks(section)
         self._apply_replacements()
+        shared = self.preserving.shared_landings() if self.far_parts else {}
         self.preserving.apply(self.replacements_by_interval)
+        self.preserving.share(shared)
+        self.relaxed_instructions += len(shared)  # they take room, too: one more round
         print(
             f"[teapot] AArch64RelaxConditionalBranchesPass relaxed {self.relaxed_instructions} instructions",
             flush=True,
@@ -116,8 +120,10 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
             return  # the fixed, local skip over an eight-byte restore landing
         shared = target.symbol.name.startswith(SHARED_PREFIX)
         if shared and instruction.mnemonic.lower() in ("b", "bl"):
-            # Into another part of the same program (teapot/parts.py), where X16 can be live. All parts together are
-            # small enough for a direct branch; the audit of the linked program refuses a veneer.
+            # Into another part of the same program (teapot/parts.py), where X16 can be live. If all parts together are
+            # small enough for a direct branch, it stays; the audit of the linked program refuses a veneer.
+            if self.far_parts:
+                self._relax_direct_branch(block, instruction, inst_offset, target)
             return
         if target.address is None and not shared:
             self._relax_external_direct_branch(block, instruction, inst_offset, target)
@@ -161,7 +167,7 @@ class AArch64RelaxConditionalBranchesPass(VisitorPassMixin):
         mnemonic = instruction.mnemonic.lower()
         if mnemonic not in ("b", "bl"):
             return False
-        if not isinstance(target.symbol.referent, gtirb.CodeBlock):
+        if not isinstance(target.symbol.referent, gtirb.CodeBlock) and not target.symbol.name.startswith(SHARED_PREFIX):
             return False
         if self.preserving.scratchpad is None:
             # The production pipeline imports this runtime symbol. Small

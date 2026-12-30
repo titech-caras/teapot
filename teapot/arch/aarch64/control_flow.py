@@ -224,6 +224,13 @@ class AArch64ControlFlowPatchesMixin:
     def is_control_transfer_instruction(self, instruction) -> bool:
         return instruction.mnemonic in {"b", "bl", "blr", "br", "ret"} | AARCH64_PAC_BRANCHES
 
+    @staticmethod
+    def is_jump_at(contents, offset) -> bool:
+        word = int.from_bytes(contents[offset:offset + 4], "little")
+        return (word & 0x7c000000 == 0x14000000 or  # b, bl
+                word & 0xff000010 == 0x54000000 or  # b.cond
+                word & 0x7c000000 == 0x34000000)  # cbz, cbnz, tbz, tbnz
+
     def is_direct_transfer_instruction(self, instruction) -> bool:
         """A direct branch or call takes its target as an immediate operand."""
         mnemonic = instruction.mnemonic.lower()

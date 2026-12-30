@@ -94,8 +94,10 @@ class Architecture(
         """Input instructions this ISA's rewrite cannot handle, as "mnemonic at address" strings."""
         return []
 
-    def relax_conditional_branches(self, module: gtirb.Module, *, direct_pads) -> None:
-        """Relax out-of-range branches; ``direct_pads`` maps each direct-entry label to its pad."""
+    def relax_conditional_branches(self, module: gtirb.Module, *, direct_pads, far_parts=False) -> None:
+        """Relax out-of-range branches; ``direct_pads`` maps each direct-entry label to its pad.
+
+        ``far_parts``: jumps to other parts of the program take the far form (teapot/parts.py)."""
         return None
 
     def create_text_dift_pass(self, reg_manager, section, decoder, dift_layout):

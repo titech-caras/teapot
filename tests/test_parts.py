@@ -10,12 +10,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from elftools.elf.elffile import ELFFile
 import gtirb
 
 from teapot import parts
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.parts import PartError, Plan, SHARED_PREFIX
 from teapot.pipeline import TeapotPipeline
+from teapot.arch.aarch64.transfer_audit import audit_landings
 from teapot.utils.reproducible import load_ir
 import linked_places
 import live_registers
@@ -24,7 +26,8 @@ from runtime_contract_support import fixture_contract
 ROOT = Path(__file__).resolve().parents[1]
 
 # Calls and jumps between functions in both directions, a call that does not return, functions named only in data, a
-# jump table, private functions with the same name as others get in other files, and two gadgets.
+# jump table, private functions with the same name as others get in other files, two gadgets in a function, and two whose
+# wrong path goes through a function at the other end of the program: there and back, and there only.
 PROGRAM = r"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +35,10 @@ unsigned size = 16;
 unsigned char *table, probe[256 * 512];
 volatile unsigned char sink;
 __attribute__((noinline)) void look(unsigned char x) { if (x < size) sink &= probe[table[x] * 512]; }
+__attribute__((noinline)) unsigned char fetch(unsigned char x);
+__attribute__((noinline)) void touch(unsigned char x);
+__attribute__((noinline)) void around(unsigned char x) { if (x < size) sink &= probe[fetch(x) * 512]; }
+__attribute__((noinline)) void beyond(unsigned char x) { if (x < size) touch(x); }
 __attribute__((noinline, noreturn)) void leave(int code) { printf("leaving\n"); exit(code); }
 __attribute__((noinline)) int add(int a, int b) { return a + b; }
 __attribute__((noinline)) int sub(int a, int b) { if (b > 1000) leave(3); return a - b; }
@@ -66,6 +73,8 @@ __attribute__((noinline)) int choose(int kind, int a) {
     default: return -1;
     }
 }
+__attribute__((noinline)) unsigned char fetch(unsigned char x) { return table[x]; }
+__attribute__((noinline)) void touch(unsigned char x) { sink &= probe[table[x] * 512]; }
 int main(int argc, char **argv) {
     unsigned char buf[16];
     FILE *f = fopen(argv[1], "rb");
@@ -76,6 +85,8 @@ int main(int argc, char **argv) {
     sum += chosen(n, 1);
     for (size_t i = 0; i < n; i++) {
         look(buf[i]);
+        around(buf[i]);
+        beyond(buf[i]);
         sum += split(buf[i] & 3);
         sum += choose(buf[i] % 20, buf[i]) + operations[buf[i] % 3](sum, buf[i]);
     }
@@ -127,7 +138,8 @@ void __sanitizer_cov_trace_pc_guard(uint32_t *guard) { hits[guard - first]++; }
 void hfuzz_trace_pc(uintptr_t pc) { (void)pc; }
 """
 
-# Exceptions that cross several functions, with clean-up on the way; one is thrown again.
+# Exceptions that cross several functions, with clean-up on the way; one is thrown again. A part can begin behind apart(),
+# not behind a function whose last instruction calls _Unwind_Resume.
 CXX_PROGRAM = r"""
 #include <cstdio>
 #include <stdexcept>
@@ -146,11 +158,13 @@ __attribute__((noinline)) int fail(int kind) {
     look(kind);
     return kind;
 }
+__attribute__((noinline)) int apart(int x) { return 3 * x + 1; }
 __attribute__((noinline)) int middle(int kind) {
     Guard guard(closed);
     try { return fail(kind) + 1; }
     catch (int value) { if (kind == 2) throw; return value; }
 }
+__attribute__((noinline)) int apart(int x, int y) { return x ^ 5 * y; }
 __attribute__((noinline)) int outer(int kind) {
     try { return middle(kind); }
     catch (const std::exception &e) { printf("caught %s\n", e.what()); return -1; }
@@ -163,7 +177,7 @@ int main(int argc, char **argv) {
     size_t n = fread(buf, 1, sizeof buf, f);
     int sum = 0;
     table = new unsigned char[size]();
-    for (size_t i = 0; i < n; i++) { look(buf[i]); sum += outer(buf[i] % 6); }
+    for (size_t i = 0; i < n; i++) { look(buf[i]); sum += outer(buf[i] % 6) + apart(i) + apart(i, n); }
     printf("read %zu bytes, %d, closed %d\n", n, sum, closed);
 }
 """
@@ -198,6 +212,15 @@ def run(*command, status=0, **options):
     return result
 
 
+# The driver, for a program whose code is too large for direct branches between its parts, although it is small.
+FAR_DRIVER = """
+import teapot.components.layout, teapot.parts
+teapot.components.layout.BRANCH_RANGE = 1 << 14
+from teapot.components.__main__ import main
+main()
+"""
+
+
 def functions(objdump, nm, program):
     """{function or copy: instructions without the addresses, which depend on the place in the program}"""
     names = {}
@@ -228,8 +251,9 @@ def functions(objdump, nm, program):
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("ddisasm", "gtirb-pprinter", "cmake")), "needs the image")
 class PartsTests(unittest.TestCase):
-    def build(self, machine, root, cxx, coverage=False, texts=None):
-        """{number of parts: linked program}, and the original"""
+    def build(self, machine, root, cxx, coverage=False, texts=None, far=False, driver=FAR_DRIVER):
+        """{number of parts: linked program}, and the original. far: driver makes the parts; every second one lies at least
+        128 MiB behind the one before."""
         tools = MACHINES[machine]
         (root / "input").write_bytes(bytes([1, 200, 4, 6, 14, 24, 3]))
         compiler, external = tools["cc"], list(tools["external"])
@@ -246,7 +270,9 @@ class PartsTests(unittest.TestCase):
             sources.append(root / "split.S")
             sources[1].write_text(texts[1] if texts is not None else SPLIT)
         # Position-independent code takes the address of a global function from the GOT on AArch64.
-        run(compiler, "-O2", *(["-fPIC"] if machine == "aarch64" else []), "-no-pie", "-Wl,--emit-relocs", *sources,
+        # In a far program the functions stay in the order of the source, with their rare halves.
+        order = ["-fno-toplevel-reorder", "-fno-reorder-blocks-and-partition"] if far else []
+        run(compiler, "-O2", *(["-fPIC"] if machine == "aarch64" else []), *order, "-no-pie", "-Wl,--emit-relocs", *sources,
             "-o", root / "original")
         run("cmake", "-S", ROOT / "libcheckpoint", "-B", root / "runtime", "-DBUILD_TESTING=OFF",
             f"-DTEAPOT_ENABLE_COVERAGE={'ON' if coverage else 'OFF'}", *tools["cmake"])
@@ -257,10 +283,12 @@ class PartsTests(unittest.TestCase):
             run(compiler, "-O2", "-mgeneral-regs-only", "-c", root / "counters.c", "-o", *counters)
         run("cmake", "--build", root / "runtime", "--target", "checkpoint", "-j", "2")
         programs, named = {}, {}
-        for count in (1, 3):
+        # Far: nearly every function in a part of its own.
+        for count in (1, 3 if not far else 16 if texts is None else 8):
             out = root / f"out{count}"
             for again in ("", "-again") if count > 1 else ("",):
-                result = run(sys.executable, "-m", "teapot.components", "--executable", root / "original",
+                command = ["-c", driver] if far and count > 1 else ["-m", "teapot.components"]
+                result = run(sys.executable, *command, "--executable", root / "original",
                              *(option for path in external for option in ("--external", path)),
                              "--runtime-contract", root / "runtime/libcheckpoint.contract.json",
                              "--cache", root / "cache", "--out", f"{out}{again}", "--ddisasm", "ddisasm",
@@ -269,53 +297,67 @@ class PartsTests(unittest.TestCase):
                 if machine == "aarch64" and not cxx and not again and texts is None:
                     self.assertRegex(result.stdout, r"value translation: [1-9]\d* dispatches")
             objects = sorted(out.glob("component-*.o"))
-            self.assertEqual(len(objects), count)
+            if far and count > 1:
+                self.assertGreater(len(objects), 5)
+            else:
+                self.assertEqual(len(objects), count)
             programs[count] = root / f"program{count}"
+            if far and count > 1:
+                pieces = re.split(r"(?<=teapot_component_\d\d\d) ALIGN\(16\)", (out / "layout.ld").read_text())
+                self.assertEqual(len(pieces) - 1, len(list(out.glob("component-*.o"))))
+                layout = pieces[0] + "".join((" ALIGN(16)", " ALIGN(0x10000000)")[number % 2 == 0] + piece
+                                             for number, piece in enumerate(pieces[1:]))
+                (out / "layout.ld").write_text(layout)
             run(compiler, "-fuse-ld=lld", "-no-pie", "-nostartfiles", f"-Wl,-T,{out / 'layout.ld'}", *objects, *counters,
                 f"-L{root / 'runtime'}", "-lcheckpoint", "-Wl,--emit-relocs", *tools["link"], "-o", programs[count])
-            if machine != "x64":  # there the code is the same, instruction by instruction
-                named[count] = linked_places.places(programs[count])  # validate_linked can remove the relocations
+            if machine != "x64" and driver == FAR_DRIVER:  # there the code is the same, instruction by instruction
+                named[count] = linked_places.places(programs[count], objects)  # validate_linked can remove the relocations
             run(sys.executable, "-m", "teapot.components.validate_linked", "--inputs", out / "inputs.json",
                 programs[count], cwd=ROOT)
         if named:
             self.assertGreater(sum(map(len, named[1].values())), 100)
-            self.assertEqual(set(named[1]), set(named[3]))
-            for function in named[1]:
-                self.assertEqual(named[1][function], named[3][function], function)
+            whole, cut = named.values()
+            self.assertEqual(set(whole), set(cut))
+            for function in whole:
+                self.assertEqual(whole[function], cut[function], function)
         return programs, root / "original"
 
-    def check(self, machine, cxx=False):
+    def check(self, machine, cxx=False, far=False):
         tools = MACHINES[machine]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            programs, original = self.build(machine, root, cxx)
+            programs, original = self.build(machine, root, cxx, far=far)
             expected = run(*tools["run"], original, root / "input")
             code = {count: functions(tools["objdump"], tools["objdump"].replace("objdump", "nm"), program)
-                    for count, program in programs.items()}
-            self.assertEqual(set(code[1]), set(code[3]))
+                    for count, program in programs.items() if not far}
+            if not far:
+                self.assertEqual(set(code[1]), set(code[3]))
             reports = {}
             for count, program in programs.items():
                 result = run(*tools["run"], program, root / "input")
                 self.assertEqual(result.stdout, expected.stdout)
                 reports[count] = [line.split(",")[1].strip() for line in result.stderr.splitlines()
                                   if line.startswith("[teapot], 4")]
-            self.assertTrue(reports[1])
-            self.assertEqual(reports[1], reports[3])
+            whole, cut = reports.values()
+            self.assertTrue(whole)
+            self.assertEqual(whole, cut)
             return code
 
     def test_registers_that_are_live_between_the_halves_of_a_function(self):
-        for machine, tools in MACHINES.items():
-            with self.subTest(machine=machine), tempfile.TemporaryDirectory() as directory:
+        for machine, far in [*((machine, False) for machine in MACHINES), ("aarch64", True)]:
+            tools = MACHINES[machine]
+            with self.subTest(machine=machine, far=far), tempfile.TemporaryDirectory() as directory:
                 if not shutil.which(tools["cc"]):
                     self.skipTest("needs the image")
                 root = Path(directory)
-                programs, original = self.build(machine, root, False, texts=live_registers.program(machine))
+                programs, original = self.build(machine, root, False, texts=live_registers.program(machine), far=far)
                 self.assertRegex(run(*tools["run"], original).stdout, "^0 registers wrong")
                 halves = [re.search(rf"^\S+ t {name}$", run(tools["objdump"].replace("objdump", "nm"), part).stdout, re.M | re.I)
-                          for name in ("live", "live_cold") for part in sorted((root / "out3").glob("component-*.o"))]
-                self.assertNotEqual([bool(found) for found in halves[:3]], [bool(found) for found in halves[3:]])
+                          for name in ("live0", "live0_cold") for part in sorted((root / f"out{max(programs)}").glob("component-*.o"))]
+                middle = len(halves) // 2
+                self.assertNotEqual([bool(found) for found in halves[:middle]], [bool(found) for found in halves[middle:]])
                 for count, program in programs.items():
-                    with self.subTest(machine=machine, parts=count):
+                    with self.subTest(machine=machine, far=far, parts=count):
                         self.assertEqual(run(*tools["run"], program).stdout, run(*tools["run"], original).stdout)
 
     def test_coverage(self):
@@ -341,6 +383,45 @@ class PartsTests(unittest.TestCase):
         for cxx in (False, True):
             with self.subTest(cxx=cxx):
                 self.check("aarch64", cxx)
+
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-gcc") and shutil.which("qemu-aarch64"), "needs the image")
+    def test_aarch64_with_parts_that_are_far_apart(self):
+        for cxx in (False, True):
+            with self.subTest(cxx=cxx):
+                self.check("aarch64", cxx, far=True)
+
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-gcc") and shutil.which("qemu-aarch64"), "needs the image")
+    def test_a_wrong_way_into_a_far_part_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(AssertionError, "veneer paths enter"):
+            # Direct branches, as in a small program: the linker adds veneers, which overwrite x16.
+            self.build("aarch64", Path(directory), False, far=True,
+                       driver="import teapot.components.rewrite, teapot.parts\nteapot.parts.GROWTH = 0" + FAR_DRIVER)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = self.build("aarch64", root, False, far=True)[0][16]
+
+            def audit():
+                with program.open("rb") as stream:
+                    return audit_landings(ELFFile(stream))
+            self.assertGreater(audit()["long_jumps"], 10)
+            landings = [int(line.split()[0], 16) for line in run("aarch64-linux-gnu-nm", program).stdout.splitlines()
+                        if "_restore__teapot__" in line]
+            with program.open("r+b") as stream:
+                sections = list(ELFFile(stream).iter_sections())
+                places = [section["sh_offset"] + address - section["sh_addr"] + 4 for address in landings
+                          for section in sections if section["sh_addr"] <= address < section["sh_addr"] + section["sh_size"]]
+                self.assertEqual(len(places), len(landings))
+                stream.seek(places[0])
+                load = int.from_bytes(stream.read(4), "little")
+                for word, message in ((0xd503201f, "arrive where nothing gives it back"),  # NOP
+                                      (load + (1 << 10), "use 2 places for x16")):
+                    with self.subTest(message=message):
+                        for place in places:
+                            stream.seek(place)
+                            stream.write(word.to_bytes(4, "little"))
+                        stream.flush()
+                        with self.assertRaisesRegex(ValueError, message):
+                            audit()
 
     @unittest.skipUnless(shutil.which("riscv64-linux-gnu-gcc") and shutil.which("qemu-riscv64"), "needs the image")
     def test_riscv64(self):
