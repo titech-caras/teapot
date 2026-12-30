@@ -430,6 +430,121 @@ class PartsTests(unittest.TestCase):
                 self.check("riscv64", cxx)
 
 
+# The driver for a machine on which the parts DOOMED find no memory. With OTHER_CUT the same command cuts the program
+# in other places.
+KILLING_DRIVER = """
+import os, signal
+import teapot.parts as parts
+rewrite, cuts = parts.rewrite_part, parts.Plan._cuts
+
+def rewrite_or_die(pipeline, plan, number):
+    if str(number) in os.environ["DOOMED"].split():
+        os.kill(os.getpid(), signal.SIGKILL)
+    rewrite(pipeline, plan, number)
+
+parts.rewrite_part = rewrite_or_die
+if "OTHER_CUT" in os.environ:
+    parts.Plan._cuts = lambda plan, count: cuts(plan, count)[1:]
+from teapot.components.__main__ import main
+main()
+"""
+
+
+@unittest.skipUnless(all(shutil.which(tool) for tool in ("ddisasm", "gtirb-pprinter", "cmake")), "needs the image")
+class RestartTests(unittest.TestCase):
+    """An attempt that failed leaves finished parts. A new attempt takes them if, and only if, they fit."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.root = root = Path(cls.directory.name)
+        cls.tools = MACHINES["x64"]
+        (root / "input").write_bytes(bytes([1, 200, 4, 6, 14, 24, 3]))
+        (root / "program.c").write_text(PROGRAM)
+        run(cls.tools["cc"], "-O2", "-no-pie", "-Wl,--emit-relocs", root / "program.c", "-o", root / "original")
+        run("cmake", "-S", ROOT / "libcheckpoint", "-B", root / "runtime", "-DBUILD_TESTING=OFF",
+            "-DTEAPOT_ENABLE_COVERAGE=OFF", *cls.tools["cmake"])
+        run("cmake", "--build", root / "runtime", "--target", "checkpoint", "-j", "2")
+        failed = cls.rewrite(root / "failed", "none", doomed="2", status=1)
+        assert "part 2: the process was killed, probably for lack of memory" in failed.stderr, failed.stderr
+        cls.attempt = next((root / "failed").glob("*.building-*")).name
+        assert (root / "failed" / cls.attempt / "part-1/result.json").exists()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    @classmethod
+    def rewrite(cls, cache, out, doomed="", status=0, options=(), **environment):
+        return run(sys.executable, "-c", KILLING_DRIVER, "--executable", cls.root / "original",
+                   *(option for path in cls.tools["external"] for option in ("--external", path)),
+                   "--runtime-contract", cls.root / "runtime/libcheckpoint.contract.json", "--cache", cache,
+                   "--out", cls.root / out, "--ddisasm", "ddisasm", "--pprinter", "gtirb-pprinter",
+                   "--cc", cls.tools["cc"], "--parts", 4, "--part-jobs", 1, *options, cwd=ROOT, status=status,
+                   env={**os.environ, "DOOMED": doomed, **environment})
+
+    def cache(self):
+        """A copy of the cache that the failed attempt has left, and the folder of the attempt."""
+        cache = self.root / self.id().rsplit(".", 1)[1]
+        shutil.copytree(self.root / "failed", cache)
+        return cache, cache / self.attempt
+
+    def runs(self, out):
+        """The parts are linked, the audit accepts the program, and it does what the original does."""
+        out = self.root / out
+        program = out.with_suffix(".linked")
+        run(self.tools["cc"], "-fuse-ld=lld", "-no-pie", "-nostartfiles", f"-Wl,-T,{out / 'layout.ld'}",
+            *sorted(out.glob("component-*.o")), f"-L{self.root / 'runtime'}", "-lcheckpoint", "-Wl,--emit-relocs",
+            *self.tools["link"], "-o", program)
+        run(sys.executable, "-m", "teapot.components.validate_linked", "--inputs", out / "inputs.json", program, cwd=ROOT)
+        expected = run(*self.tools["run"], self.root / "original", self.root / "input").stdout
+        result = run(*self.tools["run"], program, self.root / "input")
+        self.assertEqual(result.stdout, expected)
+        self.assertIn("[teapot], 4", result.stderr)
+
+    def test_finished_parts_are_taken_and_only_the_others_are_made(self):
+        cache, attempt = self.cache()
+        before = {number: (attempt / f"part-{number}/component.o").read_bytes() for number in (0, 1)}
+        result = self.rewrite(cache, "again", doomed="0 1")  # these two would die if they were made again
+        self.assertIn("2 of 4 parts are taken from an earlier attempt", result.stdout)
+        entry, = (path for path in cache.iterdir() if path.is_dir() and ".building-" not in path.name)
+        for number, content in before.items():
+            self.assertEqual((entry / f"part-{number}/component.o").read_bytes(), content)
+        self.runs("again")
+        # The entry is as good as one that was made in one go.
+        self.assertIn('"cache_hits": 1', self.rewrite(cache, "third", doomed="0 1 2 3").stdout)
+
+    def test_parts_of_another_plan_are_never_mixed_in(self):
+        cache, attempt = self.cache()
+        result = self.rewrite(cache, "other", OTHER_CUT="1")  # the same command and key, but cut in other places
+        self.assertNotIn("are taken", result.stdout)
+        old = {path.read_bytes() for path in attempt.glob("part-*/component.o")}
+        new = {path.read_bytes() for path in (self.root / "other").glob("component-*.o")}
+        self.assertEqual(len(new), 3)
+        self.assertFalse(old & new)
+        self.runs("other")
+
+    def test_a_part_with_a_changed_file_or_record_is_made_again(self):
+        cache, attempt = self.cache()
+        with (attempt / "part-0/component.o").open("r+b") as file:  # one bit
+            file.seek(1000)
+            byte = file.read(1)[0]
+            file.seek(1000)
+            file.write(bytes([byte ^ 1]))
+        record = attempt / "part-1/result.json"
+        record.write_text(record.read_text()[:-20])  # killed while it wrote
+        result = self.rewrite(cache, "changed")
+        self.assertNotIn("are taken", result.stdout)
+        self.runs("changed")
+
+    def test_another_option_or_lift_has_no_use_for_them(self):
+        cache, attempt = self.cache()
+        self.assertNotIn("are taken", self.rewrite(cache, "option", options=("--no-fault-continue",)).stdout)
+        (attempt / "lift.gtirb").unlink()  # a new lift names everything in another way
+        self.assertNotIn("are taken", self.rewrite(cache, "lift").stdout)
+        self.runs("lift")
+
+
 @unittest.skipUnless(shutil.which("ddisasm"), "needs the image")
 class PlanTests(unittest.TestCase):
     @classmethod

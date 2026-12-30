@@ -29,7 +29,7 @@ from teapot.components.unwind import eh_cfi_entries
 from teapot.configs.runtime import SYMBOL_SUFFIX
 from teapot.datacls.linked_component import LinkedComponent
 from teapot.fault_risc_assembly import emit_fault_risc_scopes, fault_risc_assembler_flags
-from teapot.parts import Plan, run_parts
+from teapot.parts import Plan, digests, run_parts, take_over
 from teapot.passes.mixins.visitor_pass_mixin import block_order
 from teapot.passes.preprocessing.normalize_aarch64_got_anchors_pass import record_got_relocations
 from teapot.pipeline import TeapotPipeline, refuse_reserved_names
@@ -86,10 +86,45 @@ def printer_options(args, item):
     return options
 
 
-def lift(args, item, directory):
-    """Disassemble an input file. The result is the lift and what was read from it before anything is changed."""
+LIFT = ("lift.gtirb", "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json")
+
+
+def earlier_attempts(cache, key, key_data):
+    """The folders of attempts at this entry that failed, the last one first."""
+    found = []
+    for folder in cache.glob(key + ".building-*"):
+        try:
+            if json.loads((folder / "key.json").read_text()) == key_data:
+                found.append(folder)
+        except (OSError, ValueError):  # it failed before the file was complete
+            continue
+    return sorted(found, key=lambda folder: folder.stat().st_mtime, reverse=True)
+
+
+def lift_again(args, item, directory, attempts):
+    """The lift of a program in parts: that of an attempt that failed, for only the same lift gives the same parts."""
+    record = "lift.finished.json"
+    for attempt in attempts:
+        try:
+            if take_over(attempt, directory, json.loads((attempt / record).read_text())):
+                break
+        except (OSError, ValueError):
+            continue
+    else:
+        run(directory, "lift", frontend_argv(args, item, directory / "lift.gtirb"))
+    (directory / record).write_text(json.dumps(digests(directory, LIFT)))
+
+
+def lift(args, item, directory, attempts=None):
+    """Disassemble an input file. The result is the lift and what was read from it before anything is changed.
+
+    attempts: for a program in parts, the folders of the attempts that failed.
+    """
     lifted = directory / "lift.gtirb"
-    run(directory, "lift", frontend_argv(args, item, lifted))
+    if attempts is None:
+        run(directory, "lift", frontend_argv(args, item, lifted))
+    else:
+        lift_again(args, item, directory, attempts)
     ir = load_ir(lifted)
     require(len(ir.modules) == 1, f"{item['path']}: DDisasm gave {len(ir.modules)} modules")
     module = ir.modules[0]
@@ -203,7 +238,7 @@ def component_record(args, item, component_id, own_exports, **facts):
             "liveness_contract": "standalone-ddisasm-abi-v1; missing instruction masks all-live", **facts}
 
 
-def build_parts(args, item, component_id, own_exports, pipeline, count, directory, anchor_rebinds, facts):
+def build_parts(args, item, component_id, own_exports, pipeline, count, directory, anchor_rebinds, facts, attempts):
     """The program in several parts (teapot/parts.py). Each becomes an object file of its own."""
     isa, _ = for_machine(item['machine'])
     started = time.monotonic()
@@ -232,7 +267,7 @@ def build_parts(args, item, component_id, own_exports, pipeline, count, director
                 "directory": folder.name, "anchor_labels": [row.get("labels", []) for row in anchor_rebinds],
                 "files": {f"{folder.name}/{name}": sha(folder / name) for name in recorded}}
 
-    parts = run_parts(pipeline, plan, args.part_jobs, directory, complete)
+    parts = run_parts(pipeline, plan, args.part_jobs, directory, complete, attempts)
     if isa == 'ARM64':
         size = sum(component_executable_span(dict(cache_path=directory / part["directory"])) for part in parts)
         if size > BRANCH_RANGE and not plan.far:  # they branch directly into each other
@@ -242,8 +277,7 @@ def build_parts(args, item, component_id, own_exports, pipeline, count, director
     require(sorted(defined) == sorted(own_exports), "each export has to be in one part")
     for row, *labels in zip(anchor_rebinds, *(part.pop("anchor_labels") for part in parts)):
         row["labels"] = [label for found in labels for label in found]
-    files = ["key.json", "lift.gtirb", "selected-version-bindings.json",
-             "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json"]
+    files = ["key.json", "selected-version-bindings.json", *LIFT]
     result = component_record(
         args, item, component_id, own_exports, **facts, riscv_anchor_rebinds=anchor_rebinds, parts=parts,
         guard_count=sum(part["guard_count"] for part in parts), rewrite_seconds=time.monotonic() - started,
@@ -260,8 +294,10 @@ def linked_objects(components):
 
 
 def build_component(args, item, key_data, component_id, selected_symbols, priority, directory):
+    parts = key_data.get('context', {}).get('parts', 1) if item['role'] == 'executable' else 1
+    attempts = earlier_attempts(args.cache, component_id, key_data) if parts > 1 else None
     dump(directory / "key.json", key_data)
-    ir, value_translation, frontend_diagnostics = lift(args, item, directory)
+    ir, value_translation, frontend_diagnostics = lift(args, item, directory, attempts)
     module = ir.modules[0]
     isa, _ = for_machine(item['machine'])
     # The complete preflight of TeapotPipeline.run, on the untouched input: the runtime names of the selected mode,
@@ -291,11 +327,10 @@ def build_component(args, item, key_data, component_id, selected_symbols, priori
     context = LinkedComponent(component_id, selected_symbols, own_exports)
     pipeline = TeapotPipeline(ir, args.instrumentation_options, linked_component=context,
                               runtime_contract=args.contract, value_translation=value_translation)
-    parts = key_data.get('context', {}).get('parts', 1) if item['role'] == 'executable' else 1
     if parts > 1:
         return build_parts(args, item, component_id, own_exports, pipeline, parts, directory, anchor_rebinds, dict(
             private_export_namesakes=private_namesakes, library_tls=library_tls,
-            frontend_diagnostics=frontend_diagnostics))
+            frontend_diagnostics=frontend_diagnostics), attempts)
     started = time.monotonic()
     pipeline.run()
     rewrite_seconds = time.monotonic() - started
@@ -304,8 +339,7 @@ def build_component(args, item, key_data, component_id, selected_symbols, priori
     guard_count = name_sections(args, isa, pipeline, component_id)
     order_startup_arrays(args, module, item, priority)
     del pipeline  # the analyses are done, and the printer needs the memory
-    recorded = ["key.json", "lift.gtirb", "selected-version-bindings.json",
-                "lift/command.json", "lift/stderr", "lift/stdout", "lift/result.json"]
+    recorded = ["key.json", "selected-version-bindings.json", *LIFT]
     recorded += print_component(args, item, ir, directory)
     validate_object(directory / "component.o", component_id, own_exports, len(item["application_fdes"]),
                     item['machine'], args.target_identification,

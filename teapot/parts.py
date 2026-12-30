@@ -16,6 +16,7 @@ import gc
 import hashlib
 import json
 import os
+import shutil
 import signal
 import sys
 import traceback
@@ -110,6 +111,38 @@ class Plan:
         if not pipeline.relaxes_conditional_branches() or pipeline.options.target_identification == "aarch64-bti-pac":
             raise PartError("so large a program needs aarch64-relax and software target identification for its parts")
         return True
+
+    def identity(self, pipeline):
+        """A hash of all that a part begins with. Parts of two attempts with the same identity fit together.
+
+        Two attempts on the same lift get here with the same module, see teapot/utils/reproducible.py.
+        """
+        digest = hashlib.sha256()
+
+        def add(kind, rows):  # in any order, and without a list of all of them: there are many millions
+            count = total = 0
+            for row in rows:
+                count += 1
+                total += int.from_bytes(hashlib.sha256(repr(row).encode()).digest(), "big")
+            digest.update(f"{kind} {count} {total}\n".encode())
+
+        def node(referent):
+            return referent.uuid.hex if isinstance(referent, gtirb.Node) else str(referent)
+
+        add("plan", [(self.count, self.far, self._identity, self._text_offsets, self._copy_offsets)])
+        add("shared", ((name, node(block), at_end) for (block, at_end), name in self.shared.items()))
+        add("jumps", map(node, self.jump_targets))
+        add("checkpoints", (uuid.hex for uuid in pipeline.checkpoint_block_uuids))
+        for interval in sorted(self.module.byte_intervals, key=node):
+            digest.update(f"{node(interval)} {interval.section.name} {interval.size}\n".encode() + interval.contents)
+            add("blocks", ((block.offset, block.size, type(block).__name__, node(block)) for block in interval.blocks))
+            add("expressions", ((offset, type(expression).__name__, getattr(expression, "offset", 0),
+                                 [symbol.name for symbol in expression.symbols], sorted(map(str, expression.attributes)))
+                                for offset, expression in interval.symbolic_expressions.items()))
+        add("symbols", ((node(symbol), symbol.name, node(symbol.referent or symbol.value), symbol.at_end)
+                        for symbol in self.module.symbols))
+        add("edges", ((node(edge.source), node(edge.target), str(edge.label)) for edge in self.module.ir.cfg))
+        return digest.hexdigest()
 
     def component_id(self, number):
         return hashlib.sha256(f"{self._identity} part {number} of {self.count}".encode()).hexdigest()
@@ -543,14 +576,59 @@ def _reduce_cfg(module):
             cfg.add(gtirb.Edge(edge.source, elsewhere, edge.label))
 
 
-def run_parts(pipeline, plan, jobs, directory, complete):
+def take_over(source, target, digests):
+    """Whether these files are in source with these hashes: then they are in target, too."""
+    for name, digest in digests.items():
+        if not (source / name).is_file() or _digest(source / name) != digest:
+            return False
+    for name in digests:
+        (target / name).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(source / name, target / name)
+        except OSError:  # another file system
+            shutil.copyfile(source / name, target / name)
+    return True
+
+
+def digests(folder, names):
+    return {name: _digest(folder / name) for name in names}
+
+
+def _digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _finished(folder, identity):
+    """The record of a part that an earlier attempt has finished with the same plan, or None."""
+    try:
+        record = json.loads((folder / "result.json").read_text())
+        return record if record["plan"] == identity else None
+    except (OSError, ValueError, KeyError, TypeError):  # killed before or while it was written
+        return None
+
+
+def run_parts(pipeline, plan, jobs, directory, complete, attempts=()):
     """Rewrite every part in a process of its own, at most jobs at the same time.
 
     Each process gets the folder part-NUMBER, with its messages in log. complete(number, folder) runs in it after the
     rewrite; its results are returned in the order of the parts.
+
+    attempts are the directories of earlier calls that failed. A part that one of them has finished is taken from there
+    if the whole plan has the same identity and all its files are unchanged.
     """
     folders = [directory / f"part-{number}" for number in range(plan.count)]
     waiting, running, failed = list(range(plan.count)), {}, []
+    identity = plan.identity(pipeline)
+    for number in list(waiting):
+        for attempt in attempts:
+            record = _finished(attempt / folders[number].name, identity)
+            if record is not None and take_over(attempt / folders[number].name, folders[number], record["files"]):
+                (folders[number] / "result.json").write_text(json.dumps(record))
+                waiting.remove(number)
+                break
+    if len(waiting) < plan.count:
+        print(f"[teapot] {plan.count - len(waiting)} of {plan.count} parts are taken from an earlier attempt", flush=True)
     gc.collect()
     gc.freeze()  # a collection in a child would write to every object that it shares
     while waiting or running:
@@ -561,7 +639,7 @@ def run_parts(pipeline, plan, jobs, directory, complete):
             sys.stderr.flush()
             process = os.fork()
             if not process:
-                _child(pipeline, plan, number, folders[number], complete)
+                _child(pipeline, plan, number, folders[number], complete, identity)
             running[process] = number
         if not running:
             break
@@ -582,10 +660,10 @@ def run_parts(pipeline, plan, jobs, directory, complete):
         else:
             why = f"the process ended with status {code}"
         raise PartError(f"part {number}: {why}; its messages are in {folders[number] / 'log'}")
-    return [json.loads((folder / "result.json").read_text()) for folder in folders]
+    return [json.loads((folder / "result.json").read_text())["result"] for folder in folders]
 
 
-def _child(pipeline, plan, number, folder, complete):
+def _child(pipeline, plan, number, folder, complete, identity):
     code = 1
     try:
         with (folder / "log").open("w") as log:
@@ -593,7 +671,11 @@ def _child(pipeline, plan, number, folder, complete):
             os.dup2(log.fileno(), 2)
             try:
                 rewrite_part(pipeline, plan, number)
-                (folder / "result.json").write_text(json.dumps(complete(number, folder)))
+                result = complete(number, folder)
+                names = [path.relative_to(folder).as_posix() for path in sorted(folder.rglob("*")) if path.is_file()]
+                record = {"plan": identity, "files": digests(folder, [name for name in names if name != "log"]),
+                          "result": result}
+                (folder / "result.json").write_text(json.dumps(record))
                 code = 0
             except BaseException as error:  # the parent reports it
                 traceback.print_exc()
