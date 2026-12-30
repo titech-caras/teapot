@@ -60,5 +60,8 @@ def run(root, name, command):
     dump(directory / "result.json", {"status": completed.returncode,
                                     "seconds": time.monotonic() - start})
     if completed.returncode:
-        raise RuntimeError(f"{argv[0]} ended with status {completed.returncode}; its messages are in {directory}")
+        said = (directory / "stderr").read_bytes().decode(errors="replace").strip() or "It said nothing."
+        if len(said) > 2000:
+            said = said[:1000] + "\n...\n" + said[-1000:]
+        raise RuntimeError(f"{argv[0]} ended with status {completed.returncode}; its messages are in {directory}\n{said}")
     return directory
