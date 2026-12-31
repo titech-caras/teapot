@@ -272,7 +272,7 @@ scratchpad_t scratchpad;
 struct teapot_shadow_range teapot_shadow_registry[TEAPOT_SHADOW_REGISTRY_CAPACITY];
 uint64_t teapot_shadow_registry_count, teapot_shadow_mapping_ready;
 
-static unsigned char area[512];
+static unsigned char area[0x1010];  /* The table, and the access at 0x1000. */
 static int initialized, no_replay;
 
 static void relative(int32_t *field, uintptr_t value) {
@@ -291,6 +291,7 @@ static struct teapot_fc_site *setup(uintptr_t access, uintptr_t after, int kind,
     s->base = 1; s->index = 2; s->scale = 1; s->addr0 = 1; s->addr1 = 2;
     s->dest0 = 0; s->dest1 = TEAPOT_FC_DEST_NONE; s->size = 16; s->slot = 64;
     if (no_replay) s->slot = 0;
+    memcpy(area + 0x1000, "\x48\x8b\x04\x0b", 4);  /* mov (%rbx,%rcx), %rax */
     struct teapot_fc_gen *g = (void *)(area + 64);
     relative(&g->begin_pc, gen_begin); relative(&g->end_pc, gen_end); g->site = 0;
     g->flags = gen_flags;
